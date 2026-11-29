@@ -24,13 +24,14 @@
 - **双主题光学对比度校准**：内置 **Antigravity 纯白**（`#FAFAFB` / `#FFFFFF`）与 **`claude cut` 黑曜深色**（`#16161A` / `#242629`，前景文字与填充色分轨提亮，满足 WCAG AAA 对比度）。
 
 ### 2. 对话工作台与配额驾驶舱增强
-- **输入坞快捷能力常驻**：输入栏右侧常驻 `btw`（独立切片旁路快问，不污染主线上下文）、`Swarm`（`/swarm` 多智能体协同）与 `Goal` 胶囊。
+- **输入坞快捷能力常驻**：输入栏右侧常驻 `btw`（独立切片旁路快问，不污染主线上下文；支持在当前旁问内直接多轮连续追问，点击右上角 **`+`** 或历史栏 **`＋ 新旁问`** 才会显式新开旁问）、`Swarm`（`/swarm` 多智能体协同）与 `Goal` 胶囊。
 - **推理强度与运行态增强**：新增多色系 Gemini / Cosmic 渐变推理强度（Reasoning Effort）滑块，按模型家族独立隔离并持久化推理强度设置；顶部右上角新增闪电图标运行中任务抽屉（Running Tasks Drawer），并引入 120Hz `MeshGradient` 液态流光与流式输出动效（已校准边界锚点消除侧边暗角）。
 - **双环配额表盘与自然倒计时**：支持 `5h` / `7d` 独立焦点切换、均速游标以及自然中文恢复倒计时（`X天Y小时后恢复` / `X小时Y分后恢复`）。
 - **媒体、附件上传与本地文件管理**：
   - 补齐全屏相册查看器、Windows `file:///` 路径兼容归一（避免 Windows 网关生成无效媒体 URI），以及主机无关的图片/视频/文档持久化磁盘缓存与手动清理。
   - 修复 iOS 大于 16 KB 文件上传时的流死锁与嵌套文件选择器竞态；面向自签沙盒改用 UIKit `UIDocumentPicker`（`asCopy = true`）并补充 E2EE 上传回退。
   - 新增会话产物（Artifacts）自动下载缓存，并在 Tab 4（连接/系统）提供本地存储文件管理视图。
+  - **大文件并发分片下载提速**：针对 `≥ 4 MB` 且支持 `Accept-Ranges: bytes` 的文件，iOS 端自动切换为 **4 路并发 2 MB `Range` 分片下载 + 单分片 3 次自动重试**，显著提升经由 Cloudflare Tunnel 等高延迟隧道下载大文件的速度，并避免单流中断（如 `http2: stream closed`）导致整文件重下。
 
 ### 3. iOS 本机独立能力与系统扩展
 - **免第三方推送保活与本地通知引擎**：支持在关闭外部 APNs 中转的自托管场景下，通过本机连接实现 1:1 本地通知、灵动岛实时活动推进与自动消警。
@@ -40,8 +41,10 @@
 ### 4. Go 网关（`mgy`）稳定性与超长对话修复
 - **解除本地大对话体积截断上限**：`GetCascadeTrajectory` 超过 8 MB 时自动切换为 `json.NewDecoder` 流式解码（解码后即时压缩大媒体字段，避免整包缓存在内存中），彻底移除原先 64 MB 截断上限与 10 秒短超时限制，并同步移除 `GetAllCascadeTrajectories` 的 64 MB 截断，修复超长会话返回 `502 Bad Gateway` 导致移动端无法刷新的问题。
 - **修复断连空指针 Panic 与并发竞态**：`readBodyToPool` 读取失败时返回安全空回调，避免客户端中途断连触发 `defer cleanup()` 空指针崩溃；为 `handleGetAllCascadeTrajectories` 超时汇总阶段的 `actionMap` / `errorMap` / `clearedErrorMap` 补齐互斥锁保护。
+- **旁问多轮追问与大文件直出优化**：新增 `POST /gateway/btw/reply` 多轮追问接口并在 `GET /gateway/btw/status` 返回隔离父会话历史的 `turns` 数组；`GzipHandler` 跳过 `HEAD` 探测以及 `.docx/.xlsx/.pptx` / 二进制文件，保留原始 `Content-Length` 以完整支持移动端并发 `Range` 分片下载。
 
-### 近期版本更新日志（v4.0.2 – v4.0.8 + Gateway）
+### 近期版本更新日志（v4.0.2 – v4.0.9 + Gateway）
+- **v4.0.9**：修复 `/btw` 旁路快问回复时误开新旁问的问题，支持单旁问内多轮对话并新增右上角 **`+`** / **`＋ 新旁问`** 新建按钮（iOS / Web / Gateway 同步）；新增 iOS 大文件（`≥ 4 MB`）4 路并发 2 MB `Range` 分片下载与单分片自动重试，并优化网关 `HEAD`/Office/二进制文件的 gzip 跳过逻辑。
 - **Gateway 稳定性更新**：解除本地超长对话 64 MB 截断上限（改为 >8 MB 流式解码 + 无硬上限），修复客户端断连 `readBodyToPool` 空指针 Panic 与汇总 Map 并发竞态，新增单元测试覆盖。
 - **v4.0.8**：修复 Windows 网关上传附件时产生无效 `file://` 媒体 URI 的问题。
 - **v4.0.7**：新增会话产物自动下载与 Tab 4 本地存储文件管理面板。
@@ -71,7 +74,7 @@ go build -o mgy ./cmd/gateway
 
 ### 2. iOS 无签名包（GitHub Actions 自动构建）
 本仓库通过 [.github/workflows/build_ios_ipa.yml](.github/workflows/build_ios_ipa.yml) 自动编译产出无签名测试包（发布于本仓库 [Releases](../../releases)），仅供个人自签或本地开发测试：
-- `Multigravity-v4.0-ios-only-unsigned.ipa` / `Multigravity-v4.0.8-build408-ios.ipa`：纯手机端 + 桌面小组件扩展（适用于常规个人证书自签工具导入安装）。
+- `Multigravity-v4.0-ios-only-unsigned.ipa` / `Multigravity-v4.0.9-build409-ios.ipa`：纯手机端 + 桌面小组件扩展（适用于常规个人证书自签工具导入安装）。
 - `Multigravity-v4.0-unsigned.ipa`：完整包（额外内嵌 `MultigravityWatch.app` 手表端，需配合包含手表设备 UDID 的开发证书或 Mac Xcode 真机签名方可同步至 Apple Watch）。
 
 ---
