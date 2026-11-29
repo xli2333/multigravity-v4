@@ -236,6 +236,107 @@ func TestBtwSideQuestionLifecycleAndHiddenFromMainList(t *testing.T) {
 	}
 }
 
+func TestBtwMultiTurnReplyAndParentIsolation(t *testing.T) {
+	startCount := 0
+	var sentMsgs []struct {
+		CascadeID string
+		Text      string
+	}
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/StartCascade"):
+			startCount++
+			_, _ = w.Write([]byte(`{"cascadeId":"side-mt-1"}`))
+		case strings.HasSuffix(r.URL.Path, "/SendUserCascadeMessage"):
+			var body struct {
+				CascadeID string `json:"cascadeId"`
+				Items     []struct {
+					Text string `json:"text"`
+				} `json:"items"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Items) > 0 {
+				sentMsgs = append(sentMsgs, struct {
+					CascadeID string
+					Text      string
+				}{CascadeID: body.CascadeID, Text: body.Items[0].Text})
+			}
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
+			// Inherited parent turn + 2 BTW turns
+			_, _ = w.Write([]byte(`{
+				"trajectory": {
+					"cascadeId": "side-mt-1",
+					"steps": [
+						{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"Parent secret prompt"}]}},
+						{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","plannerResponse":{"response":"Parent secret answer"}},
+						{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"First btw question"}]}},
+						{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","plannerResponse":{"response":"First btw answer"}},
+						{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"Follow-up btw question"}]}},
+						{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","plannerResponse":{"response":"Follow-up btw answer"}}
+					]
+				},
+				"status": "CASCADE_RUN_STATUS_IDLE"
+			}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	startRec := httptest.NewRecorder()
+	p.ServeHTTP(startRec, httptest.NewRequest(http.MethodPost, "/gateway/btw/start", strings.NewReader(`{
+		"parentCascadeId": "main-conv",
+		"question": "First btw question"
+	}`)))
+	if startRec.Code != http.StatusOK || startCount != 1 {
+		t.Fatalf("btw/start failed: code=%d startCount=%d body=%s", startRec.Code, startCount, startRec.Body.String())
+	}
+
+	// Reply in the same BTW: must NOT call StartCascade again.
+	replyRec := httptest.NewRecorder()
+	p.ServeHTTP(replyRec, httptest.NewRequest(http.MethodPost, "/gateway/btw/reply", strings.NewReader(`{
+		"cascadeId": "side-mt-1",
+		"question": "Follow-up btw question"
+	}`)))
+	if replyRec.Code != http.StatusOK {
+		t.Fatalf("btw/reply failed: code=%d body=%s", replyRec.Code, replyRec.Body.String())
+	}
+	if startCount != 1 {
+		t.Fatalf("expected StartCascade to be called once, got %d", startCount)
+	}
+	if len(sentMsgs) != 2 || sentMsgs[1].CascadeID != "side-mt-1" || sentMsgs[1].Text != "Follow-up btw question" {
+		t.Fatalf("unexpected sentMsgs: %+v", sentMsgs)
+	}
+
+	// Status must return both BTW turns and exclude inherited parent messages.
+	statusRec := httptest.NewRecorder()
+	p.ServeHTTP(statusRec, httptest.NewRequest(http.MethodGet, "/gateway/btw/status?cascadeId=side-mt-1", nil))
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("btw/status failed: code=%d body=%s", statusRec.Code, statusRec.Body.String())
+	}
+	var st struct {
+		Question string    `json:"question"`
+		Answer   string    `json:"answer"`
+		Turns    []BtwTurn `json:"turns"`
+	}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &st); err != nil {
+		t.Fatalf("unmarshal status failed: %v", err)
+	}
+	if len(st.Turns) != 2 {
+		t.Fatalf("expected 2 BTW turns (excluding parent), got %d: %+v", len(st.Turns), st.Turns)
+	}
+	if st.Turns[0].Question != "First btw question" || st.Turns[0].Answer != "First btw answer" {
+		t.Fatalf("unexpected turn 0: %+v", st.Turns[0])
+	}
+	if st.Turns[1].Question != "Follow-up btw question" || st.Turns[1].Answer != "Follow-up btw answer" {
+		t.Fatalf("unexpected turn 1: %+v", st.Turns[1])
+	}
+	if st.Question != "Follow-up btw question" || st.Answer != "Follow-up btw answer" {
+		t.Fatalf("expected top-level question/answer from latest turn, got q=%q a=%q", st.Question, st.Answer)
+	}
+}
+
 func TestLargeMedia200MBLimitsAndAMR(t *testing.T) {
 	setupInbox(t)
 	// Without explicit MGY_MAX_UPLOAD_MB override, audio/video allows 200 MB while docs stay 50 MB.

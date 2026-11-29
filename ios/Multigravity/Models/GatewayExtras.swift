@@ -101,6 +101,24 @@ public struct BtwStartResponse: Codable, Sendable {
     public let createdAt: String?
 }
 
+public struct BtwReplyResponse: Codable, Sendable {
+    public let ok: Bool?
+    public let cascadeId: String
+    public let question: String?
+}
+
+public struct BtwTurn: Codable, Sendable, Hashable {
+    public let question: String
+    public let thinking: String?
+    public let answer: String?
+
+    public init(question: String, thinking: String? = nil, answer: String? = nil) {
+        self.question = question
+        self.thinking = thinking
+        self.answer = answer
+    }
+}
+
 public struct BtwListResponse: Codable, Sendable {
     public let parentCascadeId: String?
     public let items: [BtwSideQuestionEntry]?
@@ -118,6 +136,7 @@ public struct BtwStatusResponse: Codable, Sendable {
     public let quote: String?
     public let thinking: String?
     public let answer: String?
+    public let turns: [BtwTurn]?
     public let insertText: String?
     public let totalSteps: Int?
 }

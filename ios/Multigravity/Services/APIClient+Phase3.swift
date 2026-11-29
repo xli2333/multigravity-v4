@@ -551,6 +551,16 @@ extension APIClient {
         return try await p3PostJSON(path: "gateway/btw/start", payload: payload, baseURL: baseURL, timeout: 20)
     }
 
+    public func replyBtwSideQuestion(cascadeId: String, question: String, quote: String? = nil, model: String? = nil, baseURL: URL) async throws -> BtwReplyResponse {
+        var payload: [String: JSONValue] = [
+            "cascadeId": .string(cascadeId),
+            "question": .string(question)
+        ]
+        if let quote, !quote.isEmpty { payload["quote"] = .string(quote) }
+        if let model, !model.isEmpty { payload["model"] = .string(model) }
+        return try await p3PostJSON(path: "gateway/btw/reply", payload: payload, baseURL: baseURL, timeout: 20)
+    }
+
     public func listBtwSideQuestions(cascadeId: String, baseURL: URL) async throws -> [BtwSideQuestionEntry] {
         let q = cascadeId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cascadeId
         let res: BtwListResponse = try await p3Get(pathAndQuery: "gateway/btw/list?cascadeId=\(q)", baseURL: baseURL, timeout: 10)

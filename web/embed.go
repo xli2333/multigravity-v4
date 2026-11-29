@@ -80,7 +80,10 @@ func alreadyCompressedType(ct string) bool {
 	case strings.HasPrefix(ct, "application/zip"), strings.HasPrefix(ct, "application/gzip"),
 		strings.HasPrefix(ct, "application/x-gzip"), strings.HasPrefix(ct, "application/pdf"),
 		strings.HasPrefix(ct, "application/x-7z"), strings.HasPrefix(ct, "application/x-rar"),
-		strings.HasPrefix(ct, "application/x-xz"), strings.HasPrefix(ct, "application/zstd"):
+		strings.HasPrefix(ct, "application/x-xz"), strings.HasPrefix(ct, "application/zstd"),
+		strings.HasPrefix(ct, "application/vnd.openxmlformats-officedocument."),
+		strings.HasPrefix(ct, "application/x-iwork-"),
+		strings.HasPrefix(ct, "application/octet-stream"):
 		return true
 	}
 	return false
@@ -246,7 +249,8 @@ func Handler() http.Handler {
 // GzipHandler compresses HTTP responses with gzip if the client supports it.
 func GzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+		if r.Method == http.MethodHead ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
 			r.Header.Get("Range") != "" || // a compressed body would not match the requested byte range
 			strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket") ||
 			r.Header.Get("Sec-WebSocket-Key") != "" ||

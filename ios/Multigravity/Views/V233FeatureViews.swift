@@ -395,12 +395,16 @@ public struct BtwSideQuestionSheet: View {
     @State private var entries: [BtwSideQuestionEntry] = []
     @State private var activeSideId: String? = nil
     @State private var activeStatus: BtwStatusResponse? = nil
+    @State private var sideTurns: [BtwTurn] = []
     @State private var resolvedSideAnswer: String = ""
     @State private var resolvedSideThinking: String = ""
     @State private var resolvedSideRunning: Bool = false
     @State private var isStarting: Bool = false
     @State private var errorMsg: String? = nil
-    @State private var showThinking: Bool = false
+    @State private var expandedThinkingTurns: Set<Int> = []
+    @State private var pollNonce: Int = 0
+    @State private var pendingTurnMinCount: Int = 0
+    @FocusState private var isInputFocused: Bool
 
     public init(
         parentCascadeId: String,
@@ -431,138 +435,240 @@ public struct BtwSideQuestionSheet: View {
         return "**\(header)**\n\(quoted)"
     }
 
+    private func startNewBtwDraft() {
+        activeSideId = nil
+        activeStatus = nil
+        sideTurns = []
+        resolvedSideAnswer = ""
+        resolvedSideThinking = ""
+        resolvedSideRunning = false
+        expandedThinkingTurns = []
+        pendingTurnMinCount = 0
+        errorMsg = nil
+        isInputFocused = true
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if !quoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Label("引用片段", systemImage: "text.quote")
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundColor(AGPalette.accentText(colorScheme))
-                                    Spacer()
-                                    Button("清除") { quoteText = "" }
-                                        .font(.system(size: 11.5))
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 14) {
+                            if !quoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack {
+                                        Label("引用片段", systemImage: "text.quote")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundColor(AGPalette.accentText(colorScheme))
+                                        Spacer()
+                                        Button("清除") { quoteText = "" }
+                                            .font(.system(size: 11.5))
+                                            .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                    }
+                                    Text(quoteText)
+                                        .font(.system(size: 12.5))
                                         .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                        .lineLimit(5)
+                                        .padding(10)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .background(AGPalette.recessedWell(colorScheme))
+                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
-                                Text(quoteText)
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(AGPalette.textSecondary(colorScheme))
-                                    .lineLimit(5)
-                                    .padding(10)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(AGPalette.recessedWell(colorScheme))
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
-                        }
 
-                        if !entries.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack(spacing: 8) {
-                                    ForEach(entries) { entry in
-                                        let isCurrent = activeSideId == entry.cascadeId
+                            if !entries.isEmpty {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 8) {
+                                        let isNewMode = activeSideId == nil
                                         Button {
-                                            if activeSideId != entry.cascadeId {
-                                                resolvedSideAnswer = ""
-                                                resolvedSideThinking = ""
-                                                activeStatus = nil
-                                                activeSideId = entry.cascadeId
-                                            }
+                                            startNewBtwDraft()
                                         } label: {
-                                            HStack(spacing: 5) {
-                                                Circle()
-                                                    .fill(entry.status == "CASCADE_RUN_STATUS_RUNNING" ? AGPalette.emeraldFill(colorScheme) : AGPalette.accentFill(colorScheme))
-                                                    .frame(width: 6, height: 6)
-                                                Text(entry.title ?? entry.question ?? "Side question")
-                                                    .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
-                                                    .foregroundColor(isCurrent ? AGPalette.accentText(colorScheme) : AGPalette.textSecondary(colorScheme))
-                                                    .lineLimit(1)
-                                                    .frame(maxWidth: 165, alignment: .leading)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "plus")
+                                                    .font(.system(size: 11.5, weight: .bold))
+                                                Text("新旁问")
+                                                    .font(.system(size: 12, weight: isNewMode ? .semibold : .medium))
                                             }
+                                            .foregroundColor(isNewMode ? AGPalette.accentText(colorScheme) : AGPalette.textSecondary(colorScheme))
                                             .padding(.horizontal, 10)
                                             .padding(.vertical, 6)
-                                            .background(isCurrent ? AGPalette.accentSoft(colorScheme) : AGPalette.cardBackground(colorScheme))
+                                            .background(isNewMode ? AGPalette.accentSoft(colorScheme) : AGPalette.cardBackground(colorScheme))
                                             .clipShape(Capsule())
                                             .overlay(
                                                 Capsule()
-                                                    .stroke(isCurrent ? AGPalette.accentFill(colorScheme).opacity(0.42) : AGPalette.border(colorScheme), lineWidth: 1)
+                                                    .stroke(isNewMode ? AGPalette.accentFill(colorScheme).opacity(0.45) : AGPalette.border(colorScheme), lineWidth: 1)
                                             )
                                         }
                                         .buttonStyle(.plain)
+                                        .accessibilityLabel("新建旁路快问")
+
+                                        ForEach(entries) { entry in
+                                            let isCurrent = activeSideId == entry.cascadeId
+                                            Button {
+                                                if activeSideId != entry.cascadeId {
+                                                    sideTurns = []
+                                                    resolvedSideAnswer = ""
+                                                    resolvedSideThinking = ""
+                                                    expandedThinkingTurns = []
+                                                    pendingTurnMinCount = 0
+                                                    activeStatus = nil
+                                                    errorMsg = nil
+                                                    activeSideId = entry.cascadeId
+                                                }
+                                            } label: {
+                                                HStack(spacing: 5) {
+                                                    Circle()
+                                                        .fill(entry.status == "CASCADE_RUN_STATUS_RUNNING" ? AGPalette.emeraldFill(colorScheme) : AGPalette.accentFill(colorScheme))
+                                                        .frame(width: 6, height: 6)
+                                                    Text(entry.title ?? entry.question ?? "Side question")
+                                                        .font(.system(size: 12, weight: isCurrent ? .semibold : .medium))
+                                                        .foregroundColor(isCurrent ? AGPalette.accentText(colorScheme) : AGPalette.textSecondary(colorScheme))
+                                                        .lineLimit(1)
+                                                        .frame(maxWidth: 165, alignment: .leading)
+                                                }
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(isCurrent ? AGPalette.accentSoft(colorScheme) : AGPalette.cardBackground(colorScheme))
+                                                .clipShape(Capsule())
+                                                .overlay(
+                                                    Capsule()
+                                                        .stroke(isCurrent ? AGPalette.accentFill(colorScheme).opacity(0.42) : AGPalette.border(colorScheme), lineWidth: 1)
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if let st = activeStatus {
-                            let effectiveQuestion = entries.first(where: { $0.cascadeId == st.cascadeId })?.question ?? st.question
-                            let effectiveAnswer = resolvedSideAnswer
-                            let effectiveThinking = resolvedSideThinking
-                            let effectiveRunning = resolvedSideRunning || (st.isRunning == true)
-
-                            VStack(alignment: .leading, spacing: 10) {
-                                if let q = effectiveQuestion, !q.isEmpty {
-                                    Text(q)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                                        .padding(11)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .background(AGPalette.accentSoft(colorScheme))
-                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .stroke(AGPalette.accentFill(colorScheme).opacity(0.28), lineWidth: 1)
-                                        )
-                                }
-
-                                if !effectiveThinking.isEmpty {
-                                    DisclosureGroup("深度思考", isExpanded: $showThinking) {
-                                        Text(effectiveThinking)
-                                            .font(.system(size: 12))
-                                            .foregroundColor(AGPalette.textSecondary(colorScheme))
-                                            .padding(.top, 4)
+                            if let sid = activeSideId, !sid.isEmpty {
+                                let st = activeStatus
+                                let effectiveRunning = resolvedSideRunning || (st?.isRunning == true)
+                                let displayTurns: [BtwTurn] = {
+                                    if !sideTurns.isEmpty { return sideTurns }
+                                    let fallbackQ = entries.first(where: { $0.cascadeId == sid })?.question ?? st?.question ?? ""
+                                    if !fallbackQ.isEmpty || !resolvedSideAnswer.isEmpty || !resolvedSideThinking.isEmpty {
+                                        return [BtwTurn(
+                                            question: fallbackQ,
+                                            thinking: resolvedSideThinking.isEmpty ? nil : resolvedSideThinking,
+                                            answer: resolvedSideAnswer.isEmpty ? nil : resolvedSideAnswer
+                                        )]
                                     }
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(AGPalette.textSecondary(colorScheme))
-                                    .padding(10)
-                                    .agCard(cornerRadius: 10)
-                                }
+                                    return []
+                                }()
+                                let latestAnswer = displayTurns.last(where: { !($0.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) })?.answer ?? resolvedSideAnswer
+                                let latestQuestion = displayTurns.last?.question ?? entries.first(where: { $0.cascadeId == sid })?.question ?? st?.question
 
-                                if let err = st.errorMessage, st.hasError == true, !err.isEmpty {
-                                    Text(err)
-                                        .font(.system(size: 13))
-                                        .foregroundColor(AGPalette.roseText(colorScheme))
-                                        .padding(10)
-                                        .background(AGPalette.roseSoft(colorScheme))
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                }
+                                VStack(alignment: .leading, spacing: 12) {
+                                    ForEach(Array(displayTurns.enumerated()), id: \.offset) { idx, turn in
+                                        let isLastTurn = idx == displayTurns.count - 1
+                                        let turnThinking = turn.thinking?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                        let turnAnswer = turn.answer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-                                if !effectiveAnswer.isEmpty {
-                                    MarkdownContentView(content: effectiveAnswer)
-                                        .padding(13)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .agCard(cornerRadius: 13)
+                                        VStack(alignment: .leading, spacing: 8) {
+                                            if !turn.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                                Text(turn.question)
+                                                    .font(.system(size: 14, weight: .semibold))
+                                                    .foregroundColor(AGPalette.textPrimary(colorScheme))
+                                                    .padding(11)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .background(AGPalette.accentSoft(colorScheme))
+                                                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                                    .overlay(
+                                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                            .stroke(AGPalette.accentFill(colorScheme).opacity(0.28), lineWidth: 1)
+                                                    )
+                                            }
 
-                                    if effectiveRunning {
-                                        HStack(spacing: 6) {
-                                            ProgressView().controlSize(.mini)
-                                            Text("正在补充生成...")
-                                                .font(.system(size: 11.5))
+                                            if !turnThinking.isEmpty {
+                                                let expandedBinding = Binding<Bool>(
+                                                    get: { expandedThinkingTurns.contains(idx) },
+                                                    set: { open in
+                                                        if open { expandedThinkingTurns.insert(idx) } else { expandedThinkingTurns.remove(idx) }
+                                                    }
+                                                )
+                                                DisclosureGroup("深度思考", isExpanded: expandedBinding) {
+                                                    Text(turnThinking)
+                                                        .font(.system(size: 12))
+                                                        .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                                        .padding(.top, 4)
+                                                }
+                                                .font(.system(size: 12.5, weight: .medium))
                                                 .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                                .padding(10)
+                                                .agCard(cornerRadius: 10)
+                                            }
+
+                                            if !turnAnswer.isEmpty {
+                                                MarkdownContentView(content: turnAnswer)
+                                                    .padding(13)
+                                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                                    .agCard(cornerRadius: 13)
+
+                                                if isLastTurn && effectiveRunning {
+                                                    HStack(spacing: 6) {
+                                                        ProgressView().controlSize(.mini)
+                                                        Text("正在补充生成...")
+                                                            .font(.system(size: 11.5))
+                                                            .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                                    }
+                                                }
+                                            } else if isLastTurn && effectiveRunning {
+                                                HStack(spacing: 9) {
+                                                    ProgressView().controlSize(.small)
+                                                        .tint(AGPalette.accentText(colorScheme))
+                                                    Text("旁路快问正在检索上下文并生成回复...")
+                                                        .font(.system(size: 13, weight: .medium))
+                                                        .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                                }
+                                                .padding(14)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                                .agCard(cornerRadius: 12)
+                                            }
                                         }
-                                    } else {
+                                        .id("btw-turn-\(idx)")
+                                    }
+
+                                    if let err = st?.errorMessage, st?.hasError == true, !err.isEmpty {
+                                        Text(err)
+                                            .font(.system(size: 13))
+                                            .foregroundColor(AGPalette.roseText(colorScheme))
+                                            .padding(10)
+                                            .background(AGPalette.roseSoft(colorScheme))
+                                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    }
+
+                                    if displayTurns.isEmpty {
+                                        if effectiveRunning {
+                                            HStack(spacing: 9) {
+                                                ProgressView().controlSize(.small)
+                                                    .tint(AGPalette.accentText(colorScheme))
+                                                Text("旁路快问正在检索上下文并生成回复...")
+                                                    .font(.system(size: 13, weight: .medium))
+                                                    .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                            }
+                                            .padding(14)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .agCard(cornerRadius: 12)
+                                        } else {
+                                            Text("暂无旁路回复内容")
+                                                .font(.system(size: 12.5))
+                                                .foregroundColor(AGPalette.textTertiary(colorScheme))
+                                                .padding(.vertical, 8)
+                                        }
+                                    }
+
+                                    if !effectiveRunning && !latestAnswer.isEmpty {
                                         HStack(spacing: 10) {
                                             Button {
                                                 let cleanInsert = buildCleanInsertText(
-                                                    cascadeId: st.cascadeId,
-                                                    title: st.title,
-                                                    question: effectiveQuestion,
-                                                    answer: effectiveAnswer
+                                                    cascadeId: sid,
+                                                    title: st?.title ?? entries.first(where: { $0.cascadeId == sid })?.title,
+                                                    question: latestQuestion,
+                                                    answer: latestAnswer
                                                 )
                                                 dismiss()
-                                                onInsertIntoMain(cleanInsert.isEmpty ? effectiveAnswer : cleanInsert)
+                                                onInsertIntoMain(cleanInsert.isEmpty ? latestAnswer : cleanInsert)
                                             } label: {
                                                 HStack(spacing: 6) {
                                                     Image(systemName: "arrow.turn.down.left")
@@ -580,7 +686,7 @@ public struct BtwSideQuestionSheet: View {
                                             if let onOpenStandalone {
                                                 Button {
                                                     dismiss()
-                                                    onOpenStandalone(st.cascadeId)
+                                                    onOpenStandalone(sid)
                                                 } label: {
                                                     Image(systemName: "arrow.up.right.square")
                                                         .font(.system(size: 15, weight: .semibold))
@@ -593,49 +699,42 @@ public struct BtwSideQuestionSheet: View {
                                             }
                                         }
                                     }
-                                } else if effectiveRunning {
-                                    HStack(spacing: 9) {
-                                        ProgressView().controlSize(.small)
-                                            .tint(AGPalette.accentText(colorScheme))
-                                        Text("旁路快问正在检索上下文并生成回复...")
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                }
+                            } else if !isStarting {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        SlashCommandIconView(name: "btw", size: 15)
+                                            .foregroundColor(AGPalette.accentText(colorScheme))
+                                        Text(entries.isEmpty ? "旁路快问（不打断主对话流）" : "新建旁路快问")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(AGPalette.textPrimary(colorScheme))
                                     }
-                                    .padding(14)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .agCard(cornerRadius: 12)
-                                } else {
-                                    Text("暂无旁路回复内容")
+                                    Text("继承当前会话完整上下文发起独立快问（可调工具查文件），支持在同一个旁问内连续追问；需要另起话题时点右上角「+」即可。")
                                         .font(.system(size: 12.5))
-                                        .foregroundColor(AGPalette.textTertiary(colorScheme))
-                                        .padding(.vertical, 8)
+                                        .foregroundColor(AGPalette.textSecondary(colorScheme))
                                 }
+                                .padding(13)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .agCard(cornerRadius: 12)
                             }
-                        } else if !isStarting && entries.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    SlashCommandIconView(name: "btw", size: 15)
-                                        .foregroundColor(AGPalette.accentText(colorScheme))
-                                    Text("旁路快问（不打断主对话流）")
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                                }
-                                Text("继承当前会话完整上下文发起独立快问（可调工具查文件），回答完成后可一键将结论引用插入主对话输入框。")
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(AGPalette.textSecondary(colorScheme))
-                            }
-                            .padding(13)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .agCard(cornerRadius: 12)
-                        }
 
-                        if let err = errorMsg {
-                            Text(err)
-                                .font(.system(size: 12.5))
-                                .foregroundColor(AGPalette.roseText(colorScheme))
+                            if let err = errorMsg {
+                                Text(err)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(AGPalette.roseText(colorScheme))
+                            }
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id("btw-bottom-anchor")
+                        }
+                        .padding(16)
+                    }
+                    .onChange(of: sideTurns.count) { _, _ in
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            scrollProxy.scrollTo("btw-bottom-anchor", anchor: .bottom)
                         }
                     }
-                    .padding(16)
                 }
 
                 Rectangle()
@@ -643,8 +742,10 @@ public struct BtwSideQuestionSheet: View {
                     .frame(height: 0.75)
 
                 let canSubmit = !isStarting && (!questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !quoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                let inputPlaceholder = activeSideId != nil ? "在当前旁问中继续追问..." : "输入旁路快问（/btw）..."
                 HStack(spacing: 8) {
-                    TextField("输入旁路快问（/btw）...", text: $questionText, axis: .vertical)
+                    TextField(inputPlaceholder, text: $questionText, axis: .vertical)
+                        .focused($isInputFocused)
                         .lineLimit(1...4)
                         .font(.system(size: 14.5))
                         .foregroundColor(AGPalette.textPrimary(colorScheme))
@@ -687,6 +788,19 @@ public struct BtwSideQuestionSheet: View {
             .background(AGPageBackgroundView())
             .navigationTitle("/btw 旁路快问")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        startNewBtwDraft()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(activeSideId != nil ? AGPalette.accentText(colorScheme) : AGPalette.textTertiary(colorScheme))
+                    }
+                    .disabled(activeSideId == nil && sideTurns.isEmpty)
+                    .accessibilityLabel("新建旁路快问")
+                }
+            }
             .onAppear {
                 if let q = initialQuote, !q.isEmpty {
                     quoteText = q
@@ -696,15 +810,14 @@ public struct BtwSideQuestionSheet: View {
                 guard let baseURL = AppSettings.shared.gatewayURL, !parentCascadeId.isEmpty else { return }
                 if let list = try? await APIClient.shared.listBtwSideQuestions(cascadeId: parentCascadeId, baseURL: baseURL) {
                     entries = list
-                    if activeSideId == nil {
+                    let hasInitialQuote = !(initialQuote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                    if activeSideId == nil && !hasInitialQuote {
                         activeSideId = list.last?.cascadeId
                     }
                 }
             }
-            .task(id: activeSideId) {
-                guard let sid = activeSideId, let baseURL = AppSettings.shared.gatewayURL else { return }
-                resolvedSideAnswer = ""
-                resolvedSideThinking = ""
+            .task(id: "\(activeSideId ?? ""):\(pollNonce)") {
+                guard let sid = activeSideId, !sid.isEmpty, let baseURL = AppSettings.shared.gatewayURL else { return }
                 resolvedSideRunning = true
                 var emptyPollCount = 0
                 while !Task.isCancelled {
@@ -716,15 +829,26 @@ public struct BtwSideQuestionSheet: View {
                         activeStatus = st
                     }
 
-                    if let tailRes {
-                        let msgs = tailRes.messages
-                        let isRun = tailRes.status == "CASCADE_RUN_STATUS_RUNNING" || (st?.isRunning == true)
-                        resolvedSideRunning = isRun
+                    let isRun = (tailRes?.status == "CASCADE_RUN_STATUS_RUNNING") || (st?.isRunning == true)
+                    resolvedSideRunning = isRun
 
-                        // Strictly isolate ONLY messages belonging to the /btw question turn (after the last .user message)
-                        // so inherited parent conversation history never bleeds into the /btw answer card.
+                    if let serverTurns = st?.turns, !serverTurns.isEmpty {
+                        if serverTurns.count >= pendingTurnMinCount || !isRun {
+                            sideTurns = serverTurns
+                            pendingTurnMinCount = min(pendingTurnMinCount, serverTurns.count)
+                        }
+                        if let lastAns = serverTurns.last?.answer?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            resolvedSideAnswer = lastAns
+                        }
+                        if let lastThink = serverTurns.last?.thinking?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                            resolvedSideThinking = lastThink
+                        }
+                    } else if let tailRes {
+                        let msgs = tailRes.messages
+                        // Legacy gateway fallback: isolate the last user turn only
                         if let lastUserIdx = msgs.lastIndex(where: { $0.sender == .user }) {
                             let sideSlice = msgs[(lastUserIdx + 1)...]
+                            let qText = msgs[lastUserIdx].content.trimmingCharacters(in: .whitespacesAndNewlines)
                             let ansParts = sideSlice
                                 .filter { $0.sender == .agent }
                                 .map { $0.content.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -734,32 +858,39 @@ public struct BtwSideQuestionSheet: View {
                                 .filter { !$0.isEmpty }
                             resolvedSideAnswer = ansParts.joined(separator: "\n\n")
                             resolvedSideThinking = thinkParts.joined(separator: "\n\n")
-                        } else {
-                            resolvedSideAnswer = ""
-                            resolvedSideThinking = ""
-                        }
-
-                        if let idx = entries.firstIndex(where: { $0.cascadeId == sid }) {
-                            let updated = BtwSideQuestionEntry(
-                                cascadeId: entries[idx].cascadeId,
-                                parentCascadeId: entries[idx].parentCascadeId,
-                                title: entries[idx].title,
-                                question: entries[idx].question,
-                                quote: entries[idx].quote,
-                                status: tailRes.status,
-                                createdAt: entries[idx].createdAt
+                            let fallbackTurn = BtwTurn(
+                                question: qText,
+                                thinking: resolvedSideThinking.isEmpty ? nil : resolvedSideThinking,
+                                answer: resolvedSideAnswer.isEmpty ? nil : resolvedSideAnswer
                             )
-                            entries[idx] = updated
-                        }
-
-                        if !isRun {
-                            if !resolvedSideAnswer.isEmpty || (st?.hasError == true) || emptyPollCount >= 3 {
-                                break
+                            if sideTurns.isEmpty {
+                                sideTurns = [fallbackTurn]
+                            } else {
+                                sideTurns[sideTurns.count - 1] = fallbackTurn
                             }
-                            emptyPollCount += 1
                         }
-                    } else if let st, st.isRunning != true {
-                        break
+                    }
+
+                    if let idx = entries.firstIndex(where: { $0.cascadeId == sid }) {
+                        let newStatus = tailRes?.status ?? st?.status ?? entries[idx].status
+                        let updated = BtwSideQuestionEntry(
+                            cascadeId: entries[idx].cascadeId,
+                            parentCascadeId: entries[idx].parentCascadeId,
+                            title: entries[idx].title,
+                            question: entries[idx].question,
+                            quote: entries[idx].quote,
+                            status: newStatus,
+                            createdAt: entries[idx].createdAt
+                        )
+                        entries[idx] = updated
+                    }
+
+                    if !isRun {
+                        let lastHasAnswer = !(sideTurns.last?.answer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                        if lastHasAnswer || !resolvedSideAnswer.isEmpty || (st?.hasError == true) || emptyPollCount >= 3 {
+                            break
+                        }
+                        emptyPollCount += 1
                     }
                     try? await Task.sleep(nanoseconds: 850_000_000)
                 }
@@ -779,30 +910,66 @@ public struct BtwSideQuestionSheet: View {
         errorMsg = nil
         defer { isStarting = false }
 
+        let displayQuestion = q.isEmpty ? qt : q
+
         do {
-            let res = try await APIClient.shared.startBtwSideQuestion(
-                parentCascadeId: parentCascadeId,
-                question: q,
-                quote: qt.isEmpty ? nil : qt,
-                model: activeModel,
-                baseURL: baseURL
-            )
-            questionText = ""
-            quoteText = ""
-            resolvedSideAnswer = ""
-            resolvedSideThinking = ""
-            resolvedSideRunning = true
-            let entry = BtwSideQuestionEntry(
-                cascadeId: res.cascadeId,
-                parentCascadeId: parentCascadeId,
-                title: res.title,
-                question: res.question,
-                quote: res.quote,
-                status: "CASCADE_RUN_STATUS_RUNNING",
-                createdAt: res.createdAt
-            )
-            entries.append(entry)
-            activeSideId = res.cascadeId
+            if let existingSideId = activeSideId, !existingSideId.isEmpty {
+                _ = try await APIClient.shared.replyBtwSideQuestion(
+                    cascadeId: existingSideId,
+                    question: q,
+                    quote: qt.isEmpty ? nil : qt,
+                    model: activeModel,
+                    baseURL: baseURL
+                )
+                questionText = ""
+                quoteText = ""
+                sideTurns.append(BtwTurn(question: displayQuestion, thinking: nil, answer: nil))
+                pendingTurnMinCount = sideTurns.count
+                resolvedSideAnswer = ""
+                resolvedSideThinking = ""
+                resolvedSideRunning = true
+                if let idx = entries.firstIndex(where: { $0.cascadeId == existingSideId }) {
+                    let old = entries[idx]
+                    entries[idx] = BtwSideQuestionEntry(
+                        cascadeId: old.cascadeId,
+                        parentCascadeId: old.parentCascadeId,
+                        title: old.title,
+                        question: old.question,
+                        quote: old.quote,
+                        status: "CASCADE_RUN_STATUS_RUNNING",
+                        createdAt: old.createdAt
+                    )
+                }
+                pollNonce &+= 1
+            } else {
+                let res = try await APIClient.shared.startBtwSideQuestion(
+                    parentCascadeId: parentCascadeId,
+                    question: q,
+                    quote: qt.isEmpty ? nil : qt,
+                    model: activeModel,
+                    baseURL: baseURL
+                )
+                questionText = ""
+                quoteText = ""
+                sideTurns = [BtwTurn(question: displayQuestion, thinking: nil, answer: nil)]
+                pendingTurnMinCount = 1
+                resolvedSideAnswer = ""
+                resolvedSideThinking = ""
+                resolvedSideRunning = true
+                expandedThinkingTurns = []
+                let entry = BtwSideQuestionEntry(
+                    cascadeId: res.cascadeId,
+                    parentCascadeId: parentCascadeId,
+                    title: res.title,
+                    question: res.question,
+                    quote: res.quote,
+                    status: "CASCADE_RUN_STATUS_RUNNING",
+                    createdAt: res.createdAt
+                )
+                entries.append(entry)
+                activeSideId = res.cascadeId
+                pollNonce &+= 1
+            }
         } catch {
             errorMsg = error.localizedDescription
         }

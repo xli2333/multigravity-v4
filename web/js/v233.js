@@ -27,6 +27,7 @@
   let activeBtwCascadeId = "";
   let activeBtwQuote = "";
   let activeBtwInsertText = "";
+  let activeBtwTurns = [];
   let btwPollTimer = 0;
 
   function fileExt(nameOrUrl) {
@@ -496,32 +497,70 @@
     }
   }
 
+  function updateBtwComposerState() {
+    const input = document.getElementById("btw-question-input");
+    if (input) {
+      input.placeholder = activeBtwCascadeId ? "在当前旁问中继续追问…" : "输入想顺便确认的问题…";
+    }
+  }
+
+  function resetBtwToNewDraft() {
+    stopBtwPoll();
+    activeBtwCascadeId = "";
+    activeBtwInsertText = "";
+    activeBtwTurns = [];
+    renderBtwStatusView(null);
+    updateBtwComposerState();
+    refreshBtwHistory(activeBtwParentId);
+    const input = document.getElementById("btw-question-input");
+    setTimeout(() => input?.focus(), 40);
+  }
+
   function renderBtwStatusView(st) {
     const statusArea = document.getElementById("btw-status-area");
     const insertWrap = document.getElementById("btw-insert-actions");
     if (!statusArea) return;
     if (!st) {
-      statusArea.innerHTML = `<div style="color:var(--ios-secondary-label);">在下方输入临时问题，独立旁路求解；解答完成后可一键插入主对话或作为独立会话继续。</div>`;
+      statusArea.innerHTML = `<div style="color:var(--ios-secondary-label);">在下方输入临时问题，独立旁路求解；支持在同一个旁问内多轮追问，需要新开旁问时点右上角「＋」。</div>`;
       insertWrap?.classList.add("hidden");
       return;
     }
-    const thinkingHtml = st.thinking
-      ? `<details class="thought-box" style="margin-bottom:10px;"><summary>🧠 推理过程 (${st.thinking.length} 字)</summary><div class="thought-content">${escapeHtmlLocal(st.thinking)}</div></details>`
+    const turns = Array.isArray(st.turns) && st.turns.length
+      ? st.turns
+      : (st.question || st.answer || st.thinking || st.isRunning
+          ? [{ question: st.question || "", thinking: st.thinking || "", answer: st.answer || "" }]
+          : []);
+    if (turns.length) {
+      activeBtwTurns = turns;
+    }
+
+    const turnsHtml = turns.map((turn, idx) => {
+      const isLast = idx === turns.length - 1;
+      const qHtml = turn.question
+        ? `<div style="font-weight:600;margin-bottom:8px;">Q: ${escapeHtmlLocal(turn.question)}</div>`
+        : "";
+      const thinkingHtml = turn.thinking
+        ? `<details class="thought-box" style="margin-bottom:10px;"><summary>🧠 推理过程 (${turn.thinking.length} 字)</summary><div class="thought-content">${escapeHtmlLocal(turn.thinking)}</div></details>`
+        : "";
+      const answerHtml = turn.answer && typeof window.renderMarkdown === "function"
+        ? `<div class="markdown-body">${window.renderMarkdown(turn.answer)}</div>`
+        : (isLast && st.isRunning)
+        ? `<div style="display:flex;align-items:center;gap:8px;color:var(--ios-secondary-label);"><div class="ios-spinner small"></div><span>正在思考旁问…</span></div>`
+        : "";
+      return `<div style="${idx > 0 ? "margin-top:14px;padding-top:12px;border-top:1px solid var(--ios-separator);" : ""}">${qHtml}${thinkingHtml}${answerHtml}</div>`;
+    }).join("");
+
+    const errHtml = st.errorMessage
+      ? `<div style="color:var(--ios-red);margin-top:8px;">${escapeHtmlLocal(st.errorMessage)}</div>`
       : "";
-    const answerHtml = st.answer && typeof window.renderMarkdown === "function"
-      ? `<div class="markdown-body">${window.renderMarkdown(st.answer)}</div>`
-      : st.isRunning
-      ? `<div style="display:flex;align-items:center;gap:8px;color:var(--ios-secondary-label);"><div class="ios-spinner small"></div><span>正在思考旁问…</span></div>`
-      : st.errorMessage
-      ? `<div style="color:var(--ios-red);">${escapeHtmlLocal(st.errorMessage)}</div>`
-      : "";
-    statusArea.innerHTML = `
-      ${st.question ? `<div style="font-weight:600;margin-bottom:8px;">Q: ${escapeHtmlLocal(st.question)}</div>` : ""}
-      ${thinkingHtml}
-      ${answerHtml}
-    `;
-    if (st.answer) {
-      activeBtwInsertText = st.insertText || `> ${st.question || ""}\n\n${st.answer}`;
+
+    statusArea.innerHTML = `${turnsHtml}${errHtml}`;
+    const bodyEl = document.getElementById("btw-dialog-body");
+    if (bodyEl) bodyEl.scrollTop = bodyEl.scrollHeight;
+
+    const latestAnswer = st.answer || (turns.length ? turns[turns.length - 1].answer : "");
+    if (latestAnswer) {
+      activeBtwInsertText = st.insertText || `> ${st.question || ""}\n\n${latestAnswer}`;
       insertWrap?.classList.remove("hidden");
     } else if (!st.isRunning && activeBtwCascadeId) {
       insertWrap?.classList.remove("hidden");
@@ -537,6 +576,9 @@
       if (!res.ok) return;
       const st = await res.json();
       if (cascadeId !== activeBtwCascadeId) return;
+      if (Array.isArray(st.turns) && st.turns.length < activeBtwTurns.length && st.isRunning) {
+        st.turns = activeBtwTurns;
+      }
       renderBtwStatusView(st);
       if (!st.isRunning) {
         stopBtwPoll();
@@ -544,7 +586,7 @@
     } catch (_) {}
   }
 
-  async function refreshBtwHistory(parentId) {
+  async function refreshBtwHistory(parentId, { autoSelectLast = false } = {}) {
     const bar = document.getElementById("btw-history-bar");
     if (!bar || !parentId) {
       bar?.classList.add("hidden");
@@ -560,8 +602,20 @@
         bar.innerHTML = "";
         return;
       }
+      if (autoSelectLast && !activeBtwCascadeId && !activeBtwQuote) {
+        const lastId = items[items.length - 1]?.cascadeId || "";
+        if (lastId) {
+          activeBtwCascadeId = lastId;
+          updateBtwComposerState();
+          stopBtwPoll();
+          pollBtwStatus(lastId);
+          btwPollTimer = setInterval(() => pollBtwStatus(lastId), 1200);
+        }
+      }
       bar.classList.remove("hidden");
-      bar.innerHTML = items
+      const newActive = !activeBtwCascadeId ? " active" : "";
+      const newChip = `<button type="button" class="v233-btw-hist-chip${newActive}" data-btw-new="1">＋ 新旁问</button>`;
+      bar.innerHTML = newChip + items
         .map((it) => {
           const cid = escapeHtmlLocal(it.cascadeId || "");
           const title = escapeHtmlLocal(it.title || it.question || cid.slice(0, 8));
@@ -569,11 +623,16 @@
           return `<button type="button" class="v233-btw-hist-chip${active}" data-btw-id="${cid}">${title}</button>`;
         })
         .join("");
+      bar.querySelector("[data-btw-new]")?.addEventListener("click", () => {
+        resetBtwToNewDraft();
+      });
       bar.querySelectorAll("[data-btw-id]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const cid = btn.getAttribute("data-btw-id");
           if (!cid) return;
           activeBtwCascadeId = cid;
+          activeBtwTurns = [];
+          updateBtwComposerState();
           refreshBtwHistory(parentId);
           stopBtwPoll();
           pollBtwStatus(cid);
@@ -585,30 +644,58 @@
 
   async function startBtwQuestion(question) {
     const q = String(question || "").trim();
-    if (!q || !activeBtwParentId) return;
+    if ((!q && !activeBtwQuote) || !activeBtwParentId) return;
     const sendBtn = document.getElementById("btn-btw-send");
     const input = document.getElementById("btw-question-input");
     if (sendBtn) sendBtn.disabled = true;
     try {
-      const res = await fetch("/gateway/btw/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          parentCascadeId: activeBtwParentId,
-          question: q,
-          quote: activeBtwQuote || "",
-          model: typeof activeModel !== "undefined" ? activeModel : "",
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.cascadeId) throw new Error(data.error || "发起 /btw 失败");
-      activeBtwCascadeId = data.cascadeId;
-      if (input) input.value = "";
-      renderBtwStatusView({ question: q, isRunning: true });
-      refreshBtwHistory(activeBtwParentId);
-      stopBtwPoll();
-      pollBtwStatus(data.cascadeId);
-      btwPollTimer = setInterval(() => pollBtwStatus(data.cascadeId), 1200);
+      const displayQ = q || activeBtwQuote;
+      if (activeBtwCascadeId) {
+        const res = await fetch("/gateway/btw/reply", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            cascadeId: activeBtwCascadeId,
+            question: q,
+            quote: activeBtwQuote || "",
+            model: typeof activeModel !== "undefined" ? activeModel : "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "旁问回复失败");
+        activeBtwQuote = "";
+        renderBtwQuote();
+        if (input) input.value = "";
+        activeBtwTurns = [...activeBtwTurns, { question: displayQ, thinking: "", answer: "" }];
+        renderBtwStatusView({ question: displayQ, turns: activeBtwTurns, isRunning: true });
+        stopBtwPoll();
+        pollBtwStatus(activeBtwCascadeId);
+        btwPollTimer = setInterval(() => pollBtwStatus(activeBtwCascadeId), 1200);
+      } else {
+        const res = await fetch("/gateway/btw/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            parentCascadeId: activeBtwParentId,
+            question: q,
+            quote: activeBtwQuote || "",
+            model: typeof activeModel !== "undefined" ? activeModel : "",
+          }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.cascadeId) throw new Error(data.error || "发起 /btw 失败");
+        activeBtwCascadeId = data.cascadeId;
+        activeBtwQuote = "";
+        renderBtwQuote();
+        updateBtwComposerState();
+        if (input) input.value = "";
+        activeBtwTurns = [{ question: displayQ, thinking: "", answer: "" }];
+        renderBtwStatusView({ question: displayQ, turns: activeBtwTurns, isRunning: true });
+        refreshBtwHistory(activeBtwParentId);
+        stopBtwPoll();
+        pollBtwStatus(data.cascadeId);
+        btwPollTimer = setInterval(() => pollBtwStatus(data.cascadeId), 1200);
+      }
     } catch (err) {
       window.showToast?.(err.message || "发起 /btw 失败", 2800);
     } finally {
@@ -628,11 +715,14 @@
     activeBtwQuote = String(quote || "").trim();
     activeBtwCascadeId = "";
     activeBtwInsertText = "";
+    activeBtwTurns = [];
     stopBtwPoll();
 
     renderBtwQuote();
     renderBtwStatusView(null);
-    refreshBtwHistory(parentId);
+    updateBtwComposerState();
+    const shouldAutoSelect = !activeBtwQuote && !(initialQuestion && initialQuestion.trim());
+    refreshBtwHistory(parentId, { autoSelectLast: shouldAutoSelect });
 
     const input = document.getElementById("btw-question-input");
     if (input) input.value = initialQuestion || "";
@@ -647,6 +737,9 @@
 
   function initBtwDialog() {
     const dlg = document.getElementById("dialog-btw");
+    document.getElementById("btn-btw-new")?.addEventListener("click", () => {
+      resetBtwToNewDraft();
+    });
     document.getElementById("btn-btw-dialog-close")?.addEventListener("click", () => {
       stopBtwPoll();
       dlg?.close();

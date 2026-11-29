@@ -566,6 +566,17 @@ public final class NetworkTransport: Sendable {
             return try await downloadCleartextHTTP(request: req, onProgress: onProgress)
         }
 
+        // For large files (>= 4 MB) over HTTP(S) when the server supports HTTP Range requests,
+        // download concurrently in 2 MB chunks with per-chunk retries. This dramatically improves
+        // throughput over high-latency tunnels (e.g. Cloudflare Tunnel) and recovers from transient
+        // HTTP/2 stream resets without restarting the entire file.
+        if (req.httpMethod ?? "GET").uppercased() == "GET",
+           req.value(forHTTPHeaderField: "Range") == nil,
+           let chunked = try await downloadChunkedIfSupported(req, onProgress: onProgress) {
+            let decorated = (decorateResponse(chunked.1, url: req.url) as? HTTPURLResponse) ?? chunked.1
+            return (chunked.0, decorated)
+        }
+
         let (tempURL, httpResp) = try await downloadViaURLSession(req, onProgress: onProgress)
         // Auto-recover if a custom relay domain enforces E2EE with HTTP 426 Upgrade Required
         if useE2EE,
@@ -662,6 +673,180 @@ public final class NetworkTransport: Sendable {
         }
 
         return (latest.fileURL, latest.response)
+    }
+
+    private final class LockedChunkFileWriter: @unchecked Sendable {
+        private let lock = NSLock()
+        private let handle: FileHandle
+
+        init(url: URL) throws {
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            self.handle = try FileHandle(forWritingTo: url)
+        }
+
+        func write(_ data: Data, at offset: UInt64) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            try handle.seek(toOffset: offset)
+            try handle.write(contentsOf: data)
+        }
+
+        func close() {
+            lock.lock()
+            defer { lock.unlock() }
+            try? handle.close()
+        }
+    }
+
+    /// Probes the target with HEAD; if it reports `Accept-Ranges: bytes` and `Content-Length >= 4 MB`,
+    /// downloads the file using 4 concurrent 2 MB range workers with per-chunk retries.
+    /// Returns `nil` when range chunking is not applicable so the caller falls back to `downloadViaURLSession`.
+    private func downloadChunkedIfSupported(
+        _ request: URLRequest,
+        onProgress: (@Sendable (Double, Int64, Int64) -> Void)?
+    ) async throws -> (URL, HTTPURLResponse)? {
+        try Task.checkCancellation()
+        guard let url = request.url else { return nil }
+
+        let minChunkedBytes: Int64 = 4 * 1024 * 1024 // 4 MB
+        let chunkSize: Int64 = 2 * 1024 * 1024       // 2 MB per range request
+        let maxConcurrency = 4
+        let maxChunkAttempts = 3
+
+        let config = URLSessionConfiguration.default
+        let reqTimeout = request.timeoutInterval > 0 ? request.timeoutInterval : 60
+        config.timeoutIntervalForRequest = min(max(reqTimeout, 30), 90)
+        config.timeoutIntervalForResource = max(reqTimeout * 8, 600)
+        config.httpMaximumConnectionsPerHost = max(6, maxConcurrency + 2)
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.protocolClasses = [DemoURLProtocol.self] + (config.protocolClasses ?? [])
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+
+        var headReq = request
+        headReq.httpMethod = "HEAD"
+        headReq.timeoutInterval = 12
+        headReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+
+        let headResp: HTTPURLResponse
+        do {
+            let (_, resp) = try await session.data(for: headReq)
+            guard let http = resp as? HTTPURLResponse else { return nil }
+            headResp = http
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            return nil
+        }
+
+        guard headResp.statusCode == 200 else { return nil }
+        let acceptRanges = (headResp.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased()
+        guard acceptRanges.contains("bytes") else { return nil }
+        if let ce = headResp.value(forHTTPHeaderField: "Content-Encoding")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !ce.isEmpty && ce != "identity" {
+            return nil
+        }
+        let contentLenHeader = headResp.value(forHTTPHeaderField: "Content-Length") ?? ""
+        let totalBytes = Int64(contentLenHeader) ?? headResp.expectedContentLength
+        guard totalBytes >= minChunkedBytes else { return nil }
+
+        var ranges: [(Int64, Int64)] = []
+        var offset: Int64 = 0
+        while offset < totalBytes {
+            let end = min(offset + chunkSize - 1, totalBytes - 1)
+            ranges.append((offset, end))
+            offset = end + 1
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let writer = try LockedChunkFileWriter(url: tempURL)
+        let receivedLock = OSAllocatedUnfairLock<Int64>(initialState: 0)
+        let nextIdxLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let allRanges = ranges
+        let baseRequest = request
+
+        onProgress?(0.0, 0, totalBytes)
+
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                let workerCount = min(maxConcurrency, allRanges.count)
+                for _ in 0..<workerCount {
+                    group.addTask {
+                        while true {
+                            try Task.checkCancellation()
+                            let idx = nextIdxLock.withLock { current -> Int in
+                                let v = current
+                                current += 1
+                                return v
+                            }
+                            if idx >= allRanges.count { break }
+                            let (start, end) = allRanges[idx]
+                            let expectedLen = Int(end - start + 1)
+
+                            var lastErr: Error? = nil
+                            var chunkData: Data? = nil
+                            for attempt in 1...maxChunkAttempts {
+                                try Task.checkCancellation()
+                                var chunkReq = baseRequest
+                                chunkReq.httpMethod = "GET"
+                                chunkReq.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+                                chunkReq.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                                do {
+                                    let (data, resp) = try await session.data(for: chunkReq)
+                                    guard let http = resp as? HTTPURLResponse else {
+                                        throw URLError(.badServerResponse)
+                                    }
+                                    if http.statusCode == 206 && data.count == expectedLen {
+                                        chunkData = data
+                                        break
+                                    }
+                                    if http.statusCode == 200 && start == 0 && Int64(data.count) == totalBytes {
+                                        chunkData = data.prefix(expectedLen)
+                                        break
+                                    }
+                                    throw URLError(.badServerResponse)
+                                } catch {
+                                    if Task.isCancelled { throw CancellationError() }
+                                    lastErr = error
+                                    if attempt < maxChunkAttempts {
+                                        try? await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
+                                    }
+                                }
+                            }
+
+                            guard let validData = chunkData else {
+                                throw lastErr ?? URLError(.cannotLoadFromNetwork)
+                            }
+                            try writer.write(validData, at: UInt64(start))
+                            let totalRec = receivedLock.withLock { current -> Int64 in
+                                current += Int64(validData.count)
+                                return current
+                            }
+                            let progress = min(1.0, Double(totalRec) / Double(totalBytes))
+                            onProgress?(progress, totalRec, totalBytes)
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            writer.close()
+            onProgress?(1.0, totalBytes, totalBytes)
+            let finalHeaders = headResp.allHeaderFields.reduce(into: [String: String]()) { acc, pair in
+                acc["\(pair.key)"] = "\(pair.value)"
+            }
+            let synthResp = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: finalHeaders
+            ) ?? headResp
+            return (tempURL, synthResp)
+        } catch {
+            writer.close()
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
     }
 
     private func downloadViaURLSession(

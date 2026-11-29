@@ -13,13 +13,23 @@ import (
 
 // BtwSideQuestionEntry stores metadata about a /btw side-question cascade linked to a parent chat.
 type BtwSideQuestionEntry struct {
-	CascadeID       string `json:"cascadeId"`
-	ParentCascadeID string `json:"parentCascadeId"`
-	Title           string `json:"title"`
-	Question        string `json:"question"`
-	Quote           string `json:"quote,omitempty"`
-	Status          string `json:"status,omitempty"`
-	CreatedAt       string `json:"createdAt,omitempty"`
+	CascadeID        string `json:"cascadeId"`
+	ParentCascadeID  string `json:"parentCascadeId"`
+	Title            string `json:"title"`
+	Question         string `json:"question"`
+	Quote            string `json:"quote,omitempty"`
+	Status           string `json:"status,omitempty"`
+	CreatedAt        string `json:"createdAt,omitempty"`
+	FirstPrompt     string `json:"-"`
+	BaseMsgStart    int    `json:"-"`
+	BaseMsgStartSet bool   `json:"-"`
+}
+
+// BtwTurn represents one user question and its corresponding agent response inside a /btw side-question cascade.
+type BtwTurn struct {
+	Question string `json:"question"`
+	Thinking string `json:"thinking,omitempty"`
+	Answer   string `json:"answer,omitempty"`
 }
 
 type btwTracker struct {
@@ -169,12 +179,15 @@ func formatBtwInsertText(cascadeID, title, question, answer string) string {
 
 // HandleBtw handles:
 //   - POST /gateway/btw/start
+//   - POST /gateway/btw/reply
 //   - GET  /gateway/btw/list?cascadeId=...
 //   - GET  /gateway/btw/status?cascadeId=...
 func (p *Proxy) HandleBtw(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/gateway/btw/start":
 		p.handleBtwStart(w, r)
+	case "/gateway/btw/reply":
+		p.handleBtwReply(w, r)
 	case "/gateway/btw/list":
 		p.handleBtwList(w, r)
 	case "/gateway/btw/status":
@@ -309,6 +322,7 @@ func (p *Proxy) handleBtwStart(w http.ResponseWriter, r *http.Request) {
 		Quote:           strings.TrimSpace(req.Quote),
 		Status:          "CASCADE_RUN_STATUS_RUNNING",
 		CreatedAt:       time.Now().UTC().Format(time.RFC3339),
+		FirstPrompt:     promptText,
 	}
 	defaultBtwTracker.record(entry)
 
@@ -345,6 +359,114 @@ func (p *Proxy) handleBtwStart(w http.ResponseWriter, r *http.Request) {
 		"question":        entry.Question,
 		"quote":           entry.Quote,
 		"createdAt":       entry.CreatedAt,
+	})
+}
+
+func (p *Proxy) handleBtwReply(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		CascadeID   string        `json:"cascadeId"`
+		Question    string        `json:"question"`
+		Quote       string        `json:"quote"`
+		Model       string        `json:"model"`
+		Attachments []interface{} `json:"attachments"`
+		Media       []interface{} `json:"media"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+		writeRPCError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	sideID := strings.TrimSpace(req.CascadeID)
+	if sideID == "" {
+		writeRPCError(w, http.StatusBadRequest, "cascadeId is required")
+		return
+	}
+	promptText := formatBtwPrompt(req.Question, req.Quote)
+	if strings.TrimSpace(promptText) == "" && len(req.Attachments) == 0 && len(req.Media) == 0 {
+		writeRPCError(w, http.StatusBadRequest, "question or quote is required")
+		return
+	}
+
+	port, token := p.ActiveUpstream()
+	msgMap := map[string]interface{}{
+		"cascadeId": sideID,
+		"items":     []interface{}{map[string]interface{}{"text": promptText}},
+	}
+	if len(req.Attachments) > 0 {
+		msgMap["attachments"] = req.Attachments
+		if _, err := applyAttachmentsToMessage(msgMap); err != nil {
+			writeRPCError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if len(req.Media) > 0 {
+		if existing, ok := msgMap["media"].([]interface{}); ok {
+			msgMap["media"] = append(existing, req.Media...)
+		} else {
+			msgMap["media"] = req.Media
+		}
+	}
+
+	// Preserve model & cascadeConfig from this side cascade (falling back to parent/requested model)
+	p.ensureLiveModels(r.Context())
+	targetModel := strings.TrimSpace(req.Model)
+	entry, hasEntry := defaultBtwTracker.getSide(sideID)
+	var cfgObj interface{}
+	if port > 0 {
+		if cfg := p.GetCascadeConfig(sideID, port, token); len(cfg) > 0 {
+			_ = json.Unmarshal(cfg, &cfgObj)
+		} else if hasEntry && entry.ParentCascadeID != "" {
+			if cfg := p.GetCascadeConfig(entry.ParentCascadeID, port, token); len(cfg) > 0 {
+				_ = json.Unmarshal(cfg, &cfgObj)
+			}
+		}
+	}
+	if targetModel == "" {
+		targetModel, _ = GetCascadeModel(sideID)
+	}
+	if targetModel == "" && hasEntry && entry.ParentCascadeID != "" {
+		targetModel, _ = GetCascadeModel(entry.ParentCascadeID)
+	}
+	if targetModel == "" {
+		targetModel = "gemini-3.8-flash-high"
+	}
+	if modelEnum := resolveModelEnum(targetModel); modelEnum != "" {
+		canonicalName := canonicalModelName(targetModel)
+		if canonicalName == "" {
+			canonicalName = targetModel
+		}
+		cfgObj = applyModelToCascadeConfig(cfgObj, modelEnum, canonicalName)
+		if cfgBytes, err := json.Marshal(cfgObj); err == nil {
+			SetCascadeModel(sideID, canonicalName, cfgBytes)
+		}
+	}
+	if cfgObj != nil {
+		msgMap["cascadeConfig"] = cfgObj
+	}
+
+	sendRaw, sendCode, sendErr := p.callUpstreamRPC(r.Context(), "SendUserCascadeMessage", msgMap)
+	if sendErr != nil {
+		writeRPCError(w, sendCode, sendErr.Error())
+		return
+	}
+	if sendCode != http.StatusOK {
+		writeRPCError(w, sendCode, strings.TrimSpace(string(sendRaw)))
+		return
+	}
+
+	if hasEntry {
+		entry.Status = "CASCADE_RUN_STATUS_RUNNING"
+		defaultBtwTracker.record(entry)
+	}
+
+	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+		"ok":        true,
+		"cascadeId": sideID,
+		"question":  strings.TrimSpace(req.Question),
 	})
 }
 
@@ -444,47 +566,96 @@ func (p *Proxy) handleBtwStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	details := p.ParseTrajectoryDetailsCached(rawResp)
-	entry, _ := defaultBtwTracker.getSide(sideID)
+	entry, hasEntry := defaultBtwTracker.getSide(sideID)
 
-	var question, thinking, answer string
 	lastUserIdx := -1
 	for i := len(details.AllMessages) - 1; i >= 0; i-- {
 		if details.AllMessages[i].Type == "user" {
 			lastUserIdx = i
-			question = strings.TrimSpace(details.AllMessages[i].Content)
 			break
 		}
 	}
-	tailStart := 0
-	if lastUserIdx >= 0 {
-		tailStart = lastUserIdx + 1
+
+	// Determine where this /btw side-question's own turns begin so inherited parent history never bleeds in.
+	sideStartIdx := -1
+	if hasEntry && entry.BaseMsgStartSet && entry.BaseMsgStart >= 0 && entry.BaseMsgStart < len(details.AllMessages) &&
+		details.AllMessages[entry.BaseMsgStart].Type == "user" {
+		sideStartIdx = entry.BaseMsgStart
+	} else {
+		firstNeedle := strings.TrimSpace(entry.FirstPrompt)
+		qNeedle := strings.TrimSpace(entry.Question)
+		titleNeedle := strings.TrimSpace(strings.TrimSuffix(entry.Title, "..."))
+		for i := len(details.AllMessages) - 1; i >= 0; i-- {
+			if details.AllMessages[i].Type != "user" {
+				continue
+			}
+			c := strings.TrimSpace(details.AllMessages[i].Content)
+			if (firstNeedle != "" && c == firstNeedle) ||
+				(qNeedle != "" && c == qNeedle) ||
+				(titleNeedle != "" && len([]rune(titleNeedle)) >= 4 && strings.HasPrefix(c, titleNeedle)) {
+				sideStartIdx = i
+				break
+			}
+		}
+		if sideStartIdx < 0 {
+			sideStartIdx = lastUserIdx
+		}
+		if hasEntry && sideStartIdx >= 0 && !entry.BaseMsgStartSet {
+			entry.BaseMsgStart = sideStartIdx
+			entry.BaseMsgStartSet = true
+			defaultBtwTracker.record(entry)
+		}
 	}
-	for _, msg := range details.AllMessages[tailStart:] {
-		switch msg.Type {
-		case "agent":
-			if msg.Thinking != "" {
-				if thinking != "" {
-					thinking += "\n\n"
+
+	var turns []BtwTurn
+	if sideStartIdx >= 0 && sideStartIdx < len(details.AllMessages) {
+		for _, msg := range details.AllMessages[sideStartIdx:] {
+			switch msg.Type {
+			case "user":
+				turns = append(turns, BtwTurn{
+					Question: strings.TrimSpace(msg.Content),
+				})
+			case "agent":
+				if len(turns) == 0 {
+					turns = append(turns, BtwTurn{Question: entry.Question})
 				}
-				thinking += strings.TrimSpace(msg.Thinking)
-			}
-			if msg.Content != "" {
-				if answer != "" {
-					answer += "\n\n"
+				cur := &turns[len(turns)-1]
+				if msg.Thinking != "" {
+					if cur.Thinking != "" {
+						cur.Thinking += "\n\n"
+					}
+					cur.Thinking += strings.TrimSpace(msg.Thinking)
 				}
-				answer += strings.TrimSpace(msg.Content)
-			}
-		case "thinking":
-			t := firstNonEmpty(msg.Thinking, msg.Content)
-			if t != "" {
-				if thinking != "" {
-					thinking += "\n\n"
+				if msg.Content != "" {
+					if cur.Answer != "" {
+						cur.Answer += "\n\n"
+					}
+					cur.Answer += strings.TrimSpace(msg.Content)
 				}
-				thinking += strings.TrimSpace(t)
+			case "thinking":
+				t := firstNonEmpty(msg.Thinking, msg.Content)
+				if t != "" {
+					if len(turns) == 0 {
+						turns = append(turns, BtwTurn{Question: entry.Question})
+					}
+					cur := &turns[len(turns)-1]
+					if cur.Thinking != "" {
+						cur.Thinking += "\n\n"
+					}
+					cur.Thinking += strings.TrimSpace(t)
+				}
 			}
 		}
 	}
-	if entry.Question != "" {
+
+	var question, thinking, answer string
+	if len(turns) > 0 {
+		last := turns[len(turns)-1]
+		question = last.Question
+		thinking = last.Thinking
+		answer = last.Answer
+	}
+	if question == "" && entry.Question != "" {
 		question = entry.Question
 	}
 	isRunning := details.Status == "CASCADE_RUN_STATUS_RUNNING"
@@ -503,6 +674,7 @@ func (p *Proxy) handleBtwStatus(w http.ResponseWriter, r *http.Request) {
 		"quote":           entry.Quote,
 		"thinking":        thinking,
 		"answer":          answer,
+		"turns":           turns,
 		"insertText":      insertText,
 		"totalSteps":      details.TotalSteps,
 	})
