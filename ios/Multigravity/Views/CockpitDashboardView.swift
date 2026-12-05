@@ -386,7 +386,7 @@ public struct CockpitDashboardView: View {
                             .lineLimit(1)
                     }
                 } else {
-                    Text("外环 5h 实时 · 内环 7d 周池")
+                    Text("外环当前焦点池 · 内环对照池")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(AGPalette.textSecondary(colorScheme))
                         .lineLimit(1)
@@ -1216,17 +1216,26 @@ struct DualArcQuotaGaugeCard: View {
         return min(100.0, max(0.0, weeklyBucket.remainingPercent))
     }
 
+    private var focusWeeklyActive: Bool {
+        isFocusingWeekly && weeklyBucket != nil
+    }
+
     private var displayedBucket: CockpitQuotaBucket? {
-        (isFocusingWeekly && weeklyBucket != nil) ? weeklyBucket : primaryBucket
+        focusWeeklyActive ? weeklyBucket : primaryBucket
     }
 
     private var displayedPercent: Double {
-        if isFocusingWeekly, let wp = weeklyPercent { return wp }
+        if focusWeeklyActive, let wp = weeklyPercent { return wp }
         return primaryPercent
     }
 
+    private var secondaryPercent: Double? {
+        guard let wp = weeklyPercent else { return nil }
+        return focusWeeklyActive ? primaryPercent : wp
+    }
+
     private var displayedWindowLabel: String {
-        (isFocusingWeekly && weeklyBucket != nil) ? "7D" : primaryWindowLabel
+        focusWeeklyActive ? "7D" : primaryWindowLabel
     }
 
     private var paceInfo: WeeklyPaceInfo? {
@@ -1235,33 +1244,40 @@ struct DualArcQuotaGaugeCard: View {
         return bucket.calculateWeeklyPace(totalWindowHours: windowHours)
     }
 
-    private var primaryArcColor: Color {
-        if primaryBucket == nil {
-            return AGPalette.border(colorScheme)
+    private func windowArcColor(percent: Double, isWeeklyWindow: Bool, isOuterActive: Bool) -> Color {
+        if percent < 15 {
+            let c = AGPalette.roseFill(colorScheme)
+            return isOuterActive ? c : c.opacity(0.72)
         }
-        if primaryPercent < 15 {
-            return AGPalette.roseFill(colorScheme)
-        }
-        if primaryPercent < 30 {
-            return AGPalette.amberFill(colorScheme)
+        if percent < 30 {
+            let c = AGPalette.amberFill(colorScheme)
+            return isOuterActive ? c : c.opacity(0.72)
         }
         let base: Color = {
             switch provider {
-            case .gemini: return AGPalette.geminiBrandFill(colorScheme)
-            case .claude: return AGPalette.claudeBrandFill
+            case .gemini:
+                return isWeeklyWindow ? AGPalette.emeraldFill(colorScheme) : AGPalette.geminiBrandFill(colorScheme)
+            case .claude:
+                return AGPalette.claudeBrandFill
             }
         }()
-        return (isFocusingWeekly && weeklyBucket != nil) ? base.opacity(0.45) : base
+        return isOuterActive ? base : base.opacity(isWeeklyWindow ? 0.62 : 0.52)
+    }
+
+    private var outerArcColor: Color {
+        if displayedBucket == nil {
+            return AGPalette.border(colorScheme)
+        }
+        let isOuterWeekly = (displayedWindowLabel == "7D")
+        return windowArcColor(percent: displayedPercent, isWeeklyWindow: isOuterWeekly, isOuterActive: true)
     }
 
     private var innerArcColor: Color {
-        let base: Color = {
-            switch provider {
-            case .gemini: return AGPalette.emeraldFill(colorScheme)
-            case .claude: return AGPalette.claudeBrandFill
-            }
-        }()
-        return isFocusingWeekly ? base : base.opacity(0.68)
+        guard let secPct = secondaryPercent else {
+            return AGPalette.border(colorScheme)
+        }
+        let isInnerWeekly = !focusWeeklyActive
+        return windowArcColor(percent: secPct, isWeeklyWindow: isInnerWeekly, isOuterActive: false)
     }
 
     var body: some View {
@@ -1300,13 +1316,13 @@ struct DualArcQuotaGaugeCard: View {
                 }
             }
 
-            // 240° Dual-Arc Dial
+            // 240° Dual-Arc Dial (Outer main dial tracks active selected window; inner arc shows counterpart)
             DualArcSpeedometerDial(
-                outerPercent: primaryPercent,
-                innerPercent: weeklyPercent,
+                outerPercent: displayedPercent,
+                innerPercent: secondaryPercent,
                 paceExpectedPercent: showPaceCursor ? paceInfo?.expectedRemainingPercent : nil,
                 isOverPacing: paceInfo?.isOverPacing ?? false,
-                outerColor: primaryArcColor,
+                outerColor: outerArcColor,
                 innerColor: innerArcColor,
                 centerValueText: displayedBucket != nil ? "\(Int(displayedPercent.rounded()))%" : "—",
                 centerSubText: "\(displayedWindowLabel) 剩余"
@@ -1408,8 +1424,13 @@ struct DualArcQuotaGaugeCard: View {
         if let text = displayedBucket?.recoveryCountdownText(now: now) {
             return text
         }
-        if let bucket = displayedBucket, bucket.remainingPercent >= 99.5 {
-            return String(localized: "已满额")
+        if let bucket = displayedBucket {
+            if bucket.remainingPercent >= 99.5 {
+                return String(localized: "已满额")
+            }
+            if bucket.remainingPercent <= 0.5 {
+                return String(localized: "等待配额恢复")
+            }
         }
         return String(localized: "配额充足")
     }

@@ -160,6 +160,9 @@ public struct CockpitQuotaBucket: Codable, Sendable {
         }
 
         if let raw = resetFriendly?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            if raw == "未知" || raw == "就绪" || raw == "已就绪" || raw == "配额充足" {
+                return nil
+            }
             let lower = raw.lowercased()
             if lower.contains("恢复") || lower.contains("满") {
                 return raw
