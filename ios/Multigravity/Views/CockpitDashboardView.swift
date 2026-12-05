@@ -423,14 +423,20 @@ public struct CockpitDashboardView: View {
 
     private var standbyDeckCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("备用账号无感热切池 (\(standbyAccounts.count))")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundColor(AGPalette.textSecondary(colorScheme))
-                Spacer()
+                    .lineLimit(1)
+
+                AGBadge("7D 周余量", tone: .neutral, monospaced: true)
+
+                Spacer(minLength: 4)
+
                 Text("桌面端自动换号")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundColor(AGPalette.textTertiary(colorScheme))
+                    .lineLimit(1)
             }
 
             VStack(spacing: 7) {
@@ -446,89 +452,304 @@ public struct CockpitDashboardView: View {
     @ViewBuilder
     private func standbyAccountRow(for acc: CockpitAccountQuota) -> some View {
         let isSwitchingThis = switchingAccountId == acc.id
-        let gemPct = (acc.gemini5h ?? acc.geminiWeekly)?.remainingPercent
-        let claPct = (acc.claude5h ?? acc.claudeWeekly)?.remainingPercent
+        let gemPct = acc.geminiWeekly?.remainingPercent
+        let claPct = acc.claudeWeekly?.remainingPercent
         let argPct = acc.gemini4Argon?.remainingPercent
 
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 5) {
-                    Text(isMasked ? maskEmail(acc.email) : acc.email)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let status = standbyWeeklyStatus(for: acc, now: context.date)
 
-                    if let tier = acc.subscriptionTier?.trimmingCharacters(in: .whitespacesAndNewlines), !tier.isEmpty {
-                        AGBadge(tier.uppercased(), tone: tierTone(for: tier))
-                    }
-                }
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2.5) {
+                    HStack(spacing: 5) {
+                        Text(isMasked ? maskEmail(acc.email) : acc.email)
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundColor(AGPalette.textPrimary(colorScheme))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
-                let subLabel: String = {
-                    if let gReset = (acc.gemini5h ?? acc.geminiWeekly)?.resetFriendly, !gReset.isEmpty {
-                        return gReset
-                    }
-                    return String(localized: "待命就绪")
-                }()
-                Text(subLabel)
-                    .font(.system(size: 10))
-                    .foregroundColor(AGPalette.textTertiary(colorScheme))
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            // Dual mini brand rings
-            HStack(spacing: 6) {
-                if let g = gemPct {
-                    MiniBrandQuotaRing(kind: .gemini, percent: g)
-                }
-                if let c = claPct {
-                    MiniBrandQuotaRing(kind: .claude, percent: c)
-                } else if let a = argPct {
-                    MiniBrandQuotaRing(kind: .argon, percent: a)
-                }
-            }
-
-            if enableSwitchButton, onSwitch != nil {
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    pendingSwitch = acc
-                    showSwitchConfirm = true
-                } label: {
-                    Group {
-                        if isSwitchingThis {
-                            ProgressView().scaleEffect(0.65)
-                        } else {
-                            Text("热切")
-                                .font(.system(size: 11, weight: .bold))
+                        if let tier = acc.subscriptionTier?.trimmingCharacters(in: .whitespacesAndNewlines), !tier.isEmpty {
+                            AGBadge(tier.uppercased(), tone: tierTone(for: tier))
                         }
                     }
-                    .foregroundColor(AGPalette.accentText(colorScheme))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(AGPalette.accentSoft(colorScheme))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(AGPalette.accentFill(colorScheme).opacity(0.28), lineWidth: 1)
-                    )
+
+                    Text(status.text)
+                        .font(.system(size: 10, weight: status.isWarning ? .semibold : .regular))
+                        .foregroundColor(status.color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .buttonStyle(.plain)
-                .disabled(switchingAccountId != nil)
+
+                Spacer(minLength: 4)
+
+                // Dual mini 7d weekly brand rings (strictly weekly buckets; never falls back to 5h)
+                HStack(spacing: 6) {
+                    MiniBrandQuotaRing(kind: .gemini, percent: gemPct)
+                    if claPct != nil || argPct == nil {
+                        MiniBrandQuotaRing(kind: .claude, percent: claPct)
+                    } else if let a = argPct {
+                        MiniBrandQuotaRing(kind: .argon, percent: a)
+                    }
+                }
+
+                if enableSwitchButton, onSwitch != nil {
+                    let p = AGPalette(colorScheme)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        pendingSwitch = acc
+                        showSwitchConfirm = true
+                    } label: {
+                        Group {
+                            if isSwitchingThis {
+                                ProgressView().scaleEffect(0.65)
+                            } else {
+                                Text("热切")
+                                    .font(.system(size: 11, weight: .bold))
+                            }
+                        }
+                        .foregroundColor(status.isFullyExhausted ? AGPalette.textTertiary(colorScheme) : AGPalette.accentText(colorScheme))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(status.isFullyExhausted ? p.zincSoft : AGPalette.accentSoft(colorScheme))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .stroke(
+                                    status.isFullyExhausted
+                                        ? p.zincBorder
+                                        : AGPalette.accentFill(colorScheme).opacity(0.28),
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(switchingAccountId != nil)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8.5)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(AGPalette.recessedWell(colorScheme))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(
+                        status.isFullyExhausted
+                            ? AGPalette.roseFill(colorScheme).opacity(colorScheme == .dark ? 0.28 : 0.22)
+                            : AGPalette.borderSubtle(colorScheme),
+                        lineWidth: 1
+                    )
+            )
+        }
+    }
+
+    private struct StandbyWeeklyStatusInfo {
+        let text: String
+        let color: Color
+        let isWarning: Bool
+        let isFullyExhausted: Bool
+    }
+
+    private func validStandbyRecoveryText(_ bucket: CockpitQuotaBucket?, now: Date) -> String? {
+        guard let bucket else { return nil }
+        if bucket.parsedResetDate != nil {
+            return bucket.recoveryCountdownText(now: now)
+        }
+        guard let raw = bucket.resetFriendly?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let ignored: Set<String> = ["就绪", "已就绪", "未知", "配额充足", "已满额"]
+        if ignored.contains(raw) {
+            return nil
+        }
+        return bucket.recoveryCountdownText(now: now)
+    }
+
+    private func earliestStandbyRecoveryText(
+        _ first: CockpitQuotaBucket?,
+        _ second: CockpitQuotaBucket?,
+        now: Date
+    ) -> String? {
+        let d1 = first?.parsedResetDate
+        let d2 = second?.parsedResetDate
+        if let d1, let d2 {
+            return d1 <= d2 ? validStandbyRecoveryText(first, now: now) : validStandbyRecoveryText(second, now: now)
+        }
+        if d1 != nil { return validStandbyRecoveryText(first, now: now) }
+        if d2 != nil { return validStandbyRecoveryText(second, now: now) }
+        return validStandbyRecoveryText(first, now: now) ?? validStandbyRecoveryText(second, now: now)
+    }
+
+    private func standbyWeeklyStatus(for acc: CockpitAccountQuota, now: Date) -> StandbyWeeklyStatusInfo {
+        let gBucket = acc.geminiWeekly
+        let cBucket = acc.claudeWeekly
+        let gRounded = gBucket.map { Int(min(100.0, max(0.0, $0.remainingPercent)).rounded()) }
+        let cRounded = cBucket.map { Int(min(100.0, max(0.0, $0.remainingPercent)).rounded()) }
+
+        // 0. Neither weekly bucket returned by backend
+        if gRounded == nil && cRounded == nil {
+            return StandbyWeeklyStatusInfo(
+                text: String(localized: "暂无 7d 周额度数据"),
+                color: AGPalette.textTertiary(colorScheme),
+                isWarning: false,
+                isFullyExhausted: false
+            )
+        }
+
+        let gExhausted = (gRounded ?? 100) <= 0
+        let cExhausted = (cRounded ?? 100) <= 0
+        let bothAvailableExhausted = (gRounded == nil || gRounded! <= 0) && (cRounded == nil || cRounded! <= 0)
+
+        // 1. All available weekly pools exhausted (0%)
+        if bothAvailableExhausted {
+            let rec = earliestStandbyRecoveryText(gBucket, cBucket, now: now)
+            let label = rec.map { "周额度已耗尽 · \($0)" } ?? String(localized: "周额度已全部耗尽")
+            return StandbyWeeklyStatusInfo(
+                text: label,
+                color: AGPalette.roseText(colorScheme),
+                isWarning: true,
+                isFullyExhausted: true
+            )
+        }
+
+        // 2. Single weekly pool exhausted (0%)
+        if cExhausted, let g = gRounded {
+            if g <= 10 {
+                return StandbyWeeklyStatusInfo(
+                    text: "Claude 周池耗尽 · Gemini 仅 \(g)%",
+                    color: AGPalette.roseText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+            let cRec = validStandbyRecoveryText(cBucket, now: now)
+            let label = cRec.map { "Claude 周池已耗尽 · \($0)" } ?? "Claude 周池已耗尽 · Gemini \(g)%"
+            return StandbyWeeklyStatusInfo(
+                text: label,
+                color: AGPalette.roseText(colorScheme),
+                isWarning: true,
+                isFullyExhausted: false
+            )
+        }
+
+        if gExhausted, let c = cRounded {
+            if c <= 10 {
+                return StandbyWeeklyStatusInfo(
+                    text: "Gemini 周池耗尽 · Claude 仅 \(c)%",
+                    color: AGPalette.roseText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+            let gRec = validStandbyRecoveryText(gBucket, now: now)
+            let label = gRec.map { "Gemini 周池已耗尽 · \($0)" } ?? "Gemini 周池已耗尽 · Claude \(c)%"
+            return StandbyWeeklyStatusInfo(
+                text: label,
+                color: AGPalette.roseText(colorScheme),
+                isWarning: true,
+                isFullyExhausted: false
+            )
+        }
+
+        // 3. Critically low weekly quota (1%...10%)
+        let gCrit = (gRounded ?? 100) <= 10
+        let cCrit = (cRounded ?? 100) <= 10
+        if gCrit || cCrit {
+            if gCrit && cCrit, let g = gRounded, let c = cRounded {
+                return StandbyWeeklyStatusInfo(
+                    text: "双周池余量告急 (G \(g)% / C \(c)%)",
+                    color: AGPalette.roseText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+            if gCrit, let g = gRounded {
+                let rec = validStandbyRecoveryText(gBucket, now: now)
+                let label = rec.map { "Gemini 周余量仅 \(g)% · \($0)" } ?? "Gemini 周余量告急 (仅 \(g)%)"
+                return StandbyWeeklyStatusInfo(
+                    text: label,
+                    color: AGPalette.roseText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+            if let c = cRounded {
+                let rec = validStandbyRecoveryText(cBucket, now: now)
+                let label = rec.map { "Claude 周余量仅 \(c)% · \($0)" } ?? "Claude 周余量告急 (仅 \(c)%)"
+                return StandbyWeeklyStatusInfo(
+                    text: label,
+                    color: AGPalette.roseText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8.5)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(AGPalette.recessedWell(colorScheme))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+
+        // 4. Moderately low weekly quota (11%...25%)
+        let gLow = (gRounded ?? 100) <= 25
+        let cLow = (cRounded ?? 100) <= 25
+        if gLow || cLow {
+            if (gRounded ?? 100) <= (cRounded ?? 100), let g = gRounded {
+                let rec = validStandbyRecoveryText(gBucket, now: now)
+                let label = rec.map { "Gemini 周余量偏低 (\(g)%) · \($0)" } ?? "Gemini 周余量偏低 (\(g)%)"
+                return StandbyWeeklyStatusInfo(
+                    text: label,
+                    color: AGPalette.amberText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+            if let c = cRounded {
+                let rec = validStandbyRecoveryText(cBucket, now: now)
+                let label = rec.map { "Claude 周余量偏低 (\(c)%) · \($0)" } ?? "Claude 周余量偏低 (\(c)%)"
+                return StandbyWeeklyStatusInfo(
+                    text: label,
+                    color: AGPalette.amberText(colorScheme),
+                    isWarning: true,
+                    isFullyExhausted: false
+                )
+            }
+        }
+
+        // 5. Healthy weekly pools (> 25%): surface 5h short-window cooldown if just swapped off
+        let g5hCooling = (acc.gemini5h?.remainingPercent ?? 100.0) <= 5.0
+        let c5hCooling = (acc.claude5h?.remainingPercent ?? 100.0) <= 5.0
+        if g5hCooling || c5hCooling {
+            return StandbyWeeklyStatusInfo(
+                text: String(localized: "7d 周池充足 · 5h 短池冷却中"),
+                color: AGPalette.amberText(colorScheme),
+                isWarning: true,
+                isFullyExhausted: false
+            )
+        }
+
+        let isFull = (gRounded ?? 100) >= 100 && (cRounded ?? 100) >= 100
+        if isFull {
+            return StandbyWeeklyStatusInfo(
+                text: String(localized: "7d 周池满额就绪"),
+                color: AGPalette.textTertiary(colorScheme),
+                isWarning: false,
+                isFullyExhausted: false
+            )
+        }
+
+        if let rec = earliestStandbyRecoveryText(gBucket, cBucket, now: now) {
+            return StandbyWeeklyStatusInfo(
+                text: "7d 周池充足 · \(rec)",
+                color: AGPalette.textTertiary(colorScheme),
+                isWarning: false,
+                isFullyExhausted: false
+            )
+        }
+
+        return StandbyWeeklyStatusInfo(
+            text: String(localized: "7d 周池就绪"),
+            color: AGPalette.textTertiary(colorScheme),
+            isWarning: false,
+            isFullyExhausted: false
         )
     }
 
@@ -1328,7 +1549,7 @@ struct DualArcSpeedometerDial: View {
     }
 }
 
-/// Compact circular brand ring used in the Standby Account Deck (`Gemini`, `Claude`, `Argon`).
+/// Compact circular 7d weekly brand ring used in the Standby Account Deck (`Gemini`, `Claude`, `Argon`).
 struct MiniBrandQuotaRing: View {
     enum Kind {
         case gemini
@@ -1338,15 +1559,37 @@ struct MiniBrandQuotaRing: View {
 
     @Environment(\.colorScheme) private var colorScheme
     let kind: Kind
-    let percent: Double
+    let percent: Double?
 
-    private var clamped: Double {
-        min(100.0, max(0.0, percent))
+    private var clamped: Double? {
+        guard let percent else { return nil }
+        return min(100.0, max(0.0, percent))
+    }
+
+    private var roundedInt: Int? {
+        guard let clamped else { return nil }
+        return Int(clamped.rounded())
+    }
+
+    private var isExhausted: Bool {
+        guard let r = roundedInt else { return false }
+        return r <= 0
+    }
+
+    private var isCriticalLow: Bool {
+        guard let r = roundedInt else { return false }
+        return r > 0 && r <= 10
+    }
+
+    private var isModerateLow: Bool {
+        guard let r = roundedInt else { return false }
+        return r > 10 && r <= 25
     }
 
     private var strokeColor: Color {
-        if clamped < 20 { return AGPalette.roseFill(colorScheme) }
-        if clamped < 40 { return AGPalette.amberFill(colorScheme) }
+        guard roundedInt != nil else { return AGPalette.border(colorScheme) }
+        if isExhausted || isCriticalLow { return AGPalette.roseFill(colorScheme) }
+        if isModerateLow { return AGPalette.amberFill(colorScheme) }
         switch kind {
         case .gemini: return AGPalette.geminiBrandFill(colorScheme)
         case .claude: return AGPalette.claudeBrandFill
@@ -1354,31 +1597,65 @@ struct MiniBrandQuotaRing: View {
         }
     }
 
+    private var labelColor: Color {
+        guard roundedInt != nil else { return AGPalette.textTertiary(colorScheme) }
+        if isExhausted || isCriticalLow { return AGPalette.roseText(colorScheme) }
+        if isModerateLow { return AGPalette.amberText(colorScheme) }
+        return AGPalette.textSecondary(colorScheme)
+    }
+
     var body: some View {
         VStack(spacing: 2) {
             ZStack {
-                Circle()
-                    .stroke(AGPalette.gaugeTrack(colorScheme), lineWidth: 3.0)
-                    .frame(width: 26, height: 26)
+                if isExhausted {
+                    Circle()
+                        .fill(AGPalette.roseSoft(colorScheme))
+                        .frame(width: 26, height: 26)
+                    Circle()
+                        .stroke(
+                            AGPalette.roseFill(colorScheme).opacity(colorScheme == .dark ? 0.48 : 0.38),
+                            style: StrokeStyle(lineWidth: 2.5, dash: [3.2, 2.3])
+                        )
+                        .frame(width: 26, height: 26)
+                } else {
+                    if isCriticalLow {
+                        Circle()
+                            .fill(AGPalette.roseSoft(colorScheme).opacity(0.65))
+                            .frame(width: 26, height: 26)
+                    }
 
-                Circle()
-                    .trim(from: 0, to: CGFloat(clamped / 100.0))
-                    .stroke(strokeColor, style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
-                    .frame(width: 26, height: 26)
-                    .rotationEffect(.degrees(-90))
+                    Circle()
+                        .stroke(AGPalette.gaugeTrack(colorScheme), lineWidth: 3.0)
+                        .frame(width: 26, height: 26)
 
-                switch kind {
-                case .gemini:
-                    GeminiBrandIcon(size: 11)
-                case .claude:
-                    ClaudeBrandIcon(size: 11)
-                case .argon:
-                    AGLinearIcon(.flask, size: 10.5, color: AGPalette.amberText(colorScheme), lineWidth: 2.0)
+                    if let clamped, clamped > 0 {
+                        let visualTrim = max(0.06, CGFloat(clamped / 100.0))
+                        Circle()
+                            .trim(from: 0, to: visualTrim)
+                            .stroke(strokeColor, style: StrokeStyle(lineWidth: 3.0, lineCap: .round))
+                            .frame(width: 26, height: 26)
+                            .rotationEffect(.degrees(-90))
+                    }
                 }
+
+                Group {
+                    switch kind {
+                    case .gemini:
+                        GeminiBrandIcon(size: 11)
+                    case .claude:
+                        ClaudeBrandIcon(size: 11)
+                    case .argon:
+                        AGLinearIcon(.flask, size: 10.5, color: AGPalette.amberText(colorScheme), lineWidth: 2.0)
+                    }
+                }
+                .opacity(roundedInt == nil ? 0.38 : (isExhausted ? 0.42 : 1.0))
             }
-            Text("\(Int(clamped.rounded()))%")
+
+            Text(roundedInt.map { "\($0)%" } ?? "--")
                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                .foregroundColor(AGPalette.textSecondary(colorScheme))
+                .foregroundColor(labelColor)
+                .lineLimit(1)
         }
+        .frame(minWidth: 28)
     }
 }
