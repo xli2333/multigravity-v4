@@ -1,6 +1,85 @@
 // WeChat Chat Archive recognition, user attachment card rendering, and modal viewer
 
 const WECHAT_ATTACHMENT_HEADER = "📎 附件（已上传到本机，可直接读取）：";
+const KNOWN_ATTACHMENT_HEADERS = [
+  WECHAT_ATTACHMENT_HEADER,
+  "📎 附件（已上傳至本機，可直接讀取）：",
+  "📎 Attachments (uploaded locally, ready to read):",
+  "📎 添付ファイル（ローカルにアップロード済み・読み取り可能）：",
+  "📎 Ekler (yerel olarak yüklendi, okunmaya hazır):",
+  "📎 Tệp đính kèm (đã tải lên máy cục bộ, sẵn sàng đọc):",
+  "📎 첨부 파일 (로컬에 업로드됨, 바로 읽기 가능):",
+  "📎 Anexos (enviados localmente, prontos para leitura):",
+  "📎 Вложения (загружены локально, готовы к чтению):",
+  "📎 Adjuntos (subidos localmente, listos para leer):",
+  "📎 Anhänge (lokal hochgeladen, bereit zum Lesen):",
+  "📎 Pièces jointes (importées localement, prêtes à lire) :",
+  "📎 Lampiran (diunggah secara lokal, siap dibaca):",
+  "📎 ไฟล์แนบ (อัปโหลดไว้ในเครื่องแล้ว พร้อมอ่าน):",
+  "📎 Allegati (caricati localmente, pronti per la lettura):",
+  "📎 Załączniki (przesłane lokalnie, gotowe do odczytu):",
+  "📎 المرفقات (تم رفعها محلياً وجاهزة للقراءة):",
+  "📎 Вкладення (завантажено локально, готові до читання):",
+  "📎 קבצים מצורפים (הועלו מקומית ומוכנים לקריאה):",
+  "📎 Lampiran (dimuat naik secara tempatan, sedia dibaca):",
+];
+const STRUCTURAL_ATTACHMENT_HEADER_RE = /^(📎 [^\r\n]{2,120}[:：])\r?\n-\s+.+?\s+\([^,()]*,\s*[^()]+\)\s*$/gm;
+
+function getLocalizedAttachmentHeader() {
+  return typeof t === "function" ? t(WECHAT_ATTACHMENT_HEADER) : WECHAT_ATTACHMENT_HEADER;
+}
+
+function findLastAttachmentHeaderRange(text) {
+  if (!text) return null;
+  let bestStart = -1;
+  let bestEnd = -1;
+  const current = getLocalizedAttachmentHeader();
+  const candidates = current && current !== WECHAT_ATTACHMENT_HEADER
+    ? [current, ...KNOWN_ATTACHMENT_HEADERS]
+    : KNOWN_ATTACHMENT_HEADERS;
+  for (const h of candidates) {
+    const idx = text.lastIndexOf(h);
+    if (idx > bestStart || (idx === bestStart && idx >= 0 && idx + h.length > bestEnd)) {
+      bestStart = idx;
+      bestEnd = idx + h.length;
+    }
+  }
+  STRUCTURAL_ATTACHMENT_HEADER_RE.lastIndex = 0;
+  let m;
+  while ((m = STRUCTURAL_ATTACHMENT_HEADER_RE.exec(text)) !== null) {
+    const start = m.index;
+    const end = m.index + m[1].length;
+    if (start > bestStart || (start === bestStart && end > bestEnd)) {
+      bestStart = start;
+      bestEnd = end;
+    }
+  }
+  return bestStart >= 0 ? { start: bestStart, end: bestEnd } : null;
+}
+
+function findFirstAttachmentHeaderRange(text) {
+  if (!text) return null;
+  let bestStart = -1;
+  let bestEnd = -1;
+  const current = getLocalizedAttachmentHeader();
+  const candidates = current && current !== WECHAT_ATTACHMENT_HEADER
+    ? [current, ...KNOWN_ATTACHMENT_HEADERS]
+    : KNOWN_ATTACHMENT_HEADERS;
+  for (const h of candidates) {
+    const idx = text.indexOf(h);
+    if (idx >= 0 && (bestStart === -1 || idx < bestStart)) {
+      bestStart = idx;
+      bestEnd = idx + h.length;
+    }
+  }
+  STRUCTURAL_ATTACHMENT_HEADER_RE.lastIndex = 0;
+  const m = STRUCTURAL_ATTACHMENT_HEADER_RE.exec(text);
+  if (m && (bestStart === -1 || m.index < bestStart)) {
+    bestStart = m.index;
+    bestEnd = m.index + m[1].length;
+  }
+  return bestStart >= 0 ? { start: bestStart, end: bestEnd } : null;
+}
 const WECHAT_AVATAR_PALETTE = [
   "#07C160",
   "#10AEFF",
@@ -8,7 +87,7 @@ const WECHAT_AVATAR_PALETTE = [
   "#6467F0",
   "#F4606C",
   "#19B5FE",
-  "#A06CD5",
+  "#0EA5E9",
   "#2AC993"
 ];
 
@@ -20,7 +99,7 @@ function stripGatewayHexPrefix(fileName) {
   return fileName;
 }
 
-const WECHAT_DISPLAY_PREFIX_RE = /(?<![0-9a-fA-F])[0-9a-f]{16}-(聊天记录[^\s/`'"<>()\[\]，。；：、！？]*?\.zip)/gi;
+const WECHAT_DISPLAY_PREFIX_RE = /[0-9a-f]{17,}|[0-9a-f]{16}-(聊天记录[^\s/`'"<>()\[\]，。；：、！？]*?\.zip)/gi;
 
 function stripWeChatDisplayPrefix(text) {
   if (!text) return "";
@@ -38,16 +117,19 @@ function stripWeChatDisplayPrefix(text) {
       if (stripped !== s) return stripped;
     }
   }
-  return s.replace(WECHAT_DISPLAY_PREFIX_RE, "$1");
+  return s.replace(WECHAT_DISPLAY_PREFIX_RE, (m, name) => (name !== undefined ? name : m));
 }
 
 function isWeChatChatArchiveName(pathOrName) {
   if (!pathOrName) return false;
   let s = String(pathOrName).trim().replace(/^[`'"]+|[`'"]+$/g, "");
   if (!s) return false;
-  if (s.startsWith("file://")) s = s.slice(7);
+  if (s.startsWith("file://")) {
+    s = s.slice(7);
+    if (/^[/\\][A-Za-z](?::|%3[Aa])/.test(s)) s = s.slice(1);
+  }
   s = s.split("#")[0].split("?")[0];
-  const rawBase = s.split("/").pop() || "";
+  const rawBase = s.split(/[/\\]/).pop() || "";
   const base = stripGatewayHexPrefix(rawBase);
   const lower = base.toLowerCase();
   if (!lower.endsWith(".zip")) return false;
@@ -57,10 +139,10 @@ function isWeChatChatArchiveName(pathOrName) {
 
 function parseUserAttachmentBlock(text) {
   if (!text) return { body: "", files: [] };
-  const idx = text.lastIndexOf(WECHAT_ATTACHMENT_HEADER);
-  if (idx === -1) return { body: text, files: [] };
+  const range = findLastAttachmentHeaderRange(text);
+  if (!range) return { body: text, files: [] };
 
-  const tail = text.slice(idx + WECHAT_ATTACHMENT_HEADER.length).trim();
+  const tail = text.slice(range.end).trim();
   const files = [];
   const lineRe = /^- (.+) \(([^,()]*), ([^()]+)\)$/;
 
@@ -72,7 +154,8 @@ function parseUserAttachmentBlock(text) {
     const rawName = filePath.split("/").pop() || filePath;
     const name = stripGatewayHexPrefix(rawName);
     const ext = (m[2] || "").trim();
-    const sizeLabel = (m[3] || "").trim();
+    const rawSize = (m[3] || "").trim();
+    const sizeLabel = rawSize === "已上传" && typeof t === "function" ? t("已上传") : rawSize;
     files.push({
       path: filePath,
       name,
@@ -83,7 +166,7 @@ function parseUserAttachmentBlock(text) {
   }
 
   if (files.length === 0) return { body: text, files: [] };
-  const body = text.slice(0, idx).trim();
+  const body = text.slice(0, range.start).trim();
   return { body, files };
 }
 
@@ -101,23 +184,42 @@ function buildWeChatBadgeSvg() {
 
 function buildUserAttachmentCardsHtml(files) {
   if (!Array.isArray(files) || files.length === 0) return "";
-  return `<div class="user-attachment-cards">` + files.map(f => {
-    const extBadge = escapeHtml((f.ext || "FILE").toUpperCase().slice(0, 4));
-    const badgeHtml = f.isWeChat
-      ? `<div class="user-file-badge wechat">${buildWeChatBadgeSvg()}</div>`
-      : `<div class="user-file-badge">${extBadge}</div>`;
-    const typeLabel = f.isWeChat ? "微信聊天记录" : (f.ext || "FILE").toUpperCase();
-    const sub = `${typeLabel} · ${f.sizeLabel}`;
-    return `
-      <button type="button" class="user-file-card" data-action="open-attachment-file" data-uri="${escapeHtml(f.path)}" data-name="${escapeHtml(f.name)}">
-        ${badgeHtml}
-        <div class="user-file-meta">
-          <div class="user-file-name">${escapeHtml(f.name)}</div>
-          <div class="user-file-sub">${escapeHtml(sub)}</div>
+  const isVidFile = (f) => /\.(mp4|mov|webm|mkv|m4v|avi|3gp)$/i.test(String(f?.name || ""));
+  const videos = files.filter(isVidFile);
+  const docs = files.filter((f) => !isVidFile(f));
+  let html = "";
+  if (videos.length > 0) {
+    html += `<div class="user-message-images">` + videos.map((f) => {
+      const rawUrl = typeof resolveMediaRawUrl === "function" ? resolveMediaRawUrl(f.path) : f.path;
+      return `
+        <div class="user-video-card" data-action="preview-video" data-url="${escapeHtml(rawUrl)}" data-name="${escapeHtml(f.name)}">
+          <video class="video-thumb-media" src="${escapeHtml(rawUrl)}#t=0.1" muted playsinline preload="metadata"></video>
+          <div class="video-thumb-play is-large" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"></polygon></svg></div>
+          <div class="video-thumb-badge"><svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 10.5V7c0-.55-.45-1-1-1H4c-.55 0-1 .45-1 1v10c0 .55.45 1 1 1h12c.55 0 1-.45 1-1v-3.5l4 4v-11l-4 4z"/></svg><span>${escapeHtml(f.sizeLabel || (f.ext || "MP4").toUpperCase())}</span></div>
         </div>
-      </button>
-    `;
-  }).join("") + `</div>`;
+      `;
+    }).join("") + `</div>`;
+  }
+  if (docs.length > 0) {
+    html += `<div class="user-attachment-cards">` + docs.map(f => {
+      const extBadge = escapeHtml((f.ext || "FILE").toUpperCase().slice(0, 4));
+      const badgeHtml = f.isWeChat
+        ? `<div class="user-file-badge wechat">${buildWeChatBadgeSvg()}</div>`
+        : `<div class="user-file-badge">${extBadge}</div>`;
+      const typeLabel = f.isWeChat ? "微信聊天记录" : (f.ext || "FILE").toUpperCase();
+      const sub = `${typeLabel} · ${f.sizeLabel}`;
+      return `
+        <button type="button" class="user-file-card" data-action="open-attachment-file" data-uri="${escapeHtml(f.path)}" data-name="${escapeHtml(f.name)}">
+          ${badgeHtml}
+          <div class="user-file-meta">
+            <div class="user-file-name">${escapeHtml(f.name)}</div>
+            <div class="user-file-sub">${escapeHtml(sub)}</div>
+          </div>
+        </button>
+      `;
+    }).join("") + `</div>`;
+  }
+  return html;
 }
 
 function buildZipEntryUrl(uri, entry, thumb = false) {
@@ -141,6 +243,7 @@ function formatWeChatBytes(bytes) {
 const WeChatArchiveModal = (() => {
   let modalEl = null;
   let currentUri = "";
+  let openSeq = 0;
   let currentFileName = "";
   let currentArchive = null;
   let searchQuery = "";
@@ -251,7 +354,7 @@ const WeChatArchiveModal = (() => {
       toast.className = "wechat-mini-toast";
       el.querySelector(".wechat-archive-dialog")?.appendChild(toast);
     }
-    toast.textContent = msg;
+    toast.textContent = typeof t === "function" ? t(msg) : msg;
     toast.classList.add("show");
     clearTimeout(toast._timer);
     toast._timer = setTimeout(() => toast.classList.remove("show"), 1800);
@@ -260,8 +363,10 @@ const WeChatArchiveModal = (() => {
   function downloadRawZip() {
     if (!currentUri) return;
     const rawUrl = resolveMediaRawUrl(currentUri);
+    if (typeof isSafeURL === "function" && !isSafeURL(rawUrl)) return;
     const a = document.createElement("a");
     a.href = rawUrl;
+    a.rel = "noopener noreferrer";
     a.download = currentFileName || "聊天记录.zip";
     document.body.appendChild(a);
     a.click();
@@ -331,7 +436,8 @@ const WeChatArchiveModal = (() => {
     }
 
     bodyEl.innerHTML = list.map(m => {
-      const color = WECHAT_AVATAR_PALETTE[Math.abs(m.color_index || 0) % WECHAT_AVATAR_PALETTE.length];
+      const colorIdx = Math.abs(Math.trunc(Number(m.color_index) || 0)) % WECHAT_AVATAR_PALETTE.length;
+      const color = WECHAT_AVATAR_PALETTE[colorIdx] || WECHAT_AVATAR_PALETTE[0];
       return `
         <div class="wx-msg-row">
           <div class="wx-avatar" style="background:${color};">${escapeHtml(m.sender_initial || "?")}</div>
@@ -348,6 +454,7 @@ const WeChatArchiveModal = (() => {
   }
 
   async function open(uri, fileName) {
+    const reqSeq = ++openSeq;
     const el = ensureModal();
     currentUri = uri;
     currentFileName = fileName || (uri.split("/").pop() || "聊天记录.zip");
@@ -376,8 +483,17 @@ const WeChatArchiveModal = (() => {
         params.set("cascade_id", activeCascadeId);
       }
       const resp = await fetch(`/api/v1/files/wechat-chat?${params.toString()}`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      if (reqSeq !== openSeq || el.classList.contains("hidden")) return;
+      if (!resp.ok) {
+        let errObj = null;
+        try { errObj = await resp.json(); } catch (_) {}
+        if (window.ErrorDiagnostics && typeof window.ErrorDiagnostics.buildHttpError === "function") {
+          throw window.ErrorDiagnostics.buildHttpError(resp, errObj || {}, "/api/v1/files/wechat-chat");
+        }
+        throw new Error((errObj && (errObj.message || errObj.error)) || `HTTP ${resp.status}`);
+      }
       const data = await resp.json();
+      if (reqSeq !== openSeq || el.classList.contains("hidden")) return;
       if (!data.is_wechat_archive) {
         close();
         downloadRawZip();
@@ -388,6 +504,7 @@ const WeChatArchiveModal = (() => {
       if (subEl) subEl.textContent = data.date_range || currentFileName;
       renderMessages();
     } catch (err) {
+      if (reqSeq !== openSeq || el.classList.contains("hidden")) return;
       if (bodyEl) {
         bodyEl.innerHTML = `
           <div class="wx-error">
@@ -400,6 +517,7 @@ const WeChatArchiveModal = (() => {
   }
 
   function close() {
+    openSeq++;
     if (!modalEl) return;
     modalEl.classList.add("hidden");
     modalEl.querySelectorAll("video").forEach(v => { try { v.pause(); } catch (_) {} });

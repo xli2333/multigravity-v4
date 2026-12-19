@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"math"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -24,6 +24,9 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/procutil"
 )
 
 const (
@@ -444,21 +447,48 @@ func findWeChatLogEntry(files []*zip.File) *zip.File {
 	return best
 }
 
+const maxWeChatZipEntries = 10000
+
+func openZipNoFollow(zipPath string) (*os.File, *zip.Reader, error) {
+	f, err := openRegularNoFollowWithValidator(zipPath, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil || fi.IsDir() || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, errors.New("zip path is not a regular file")
+	}
+	zr, err := zip.NewReader(f, fi.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if len(zr.File) > maxWeChatZipEntries {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("zip archive contains too many entries (%d > %d)", len(zr.File), maxWeChatZipEntries)
+	}
+	return f, zr, nil
+}
+
 func ParseWeChatZipFile(zipPath string) (*WeChatChatArchive, error) {
-	rc, err := zip.OpenReader(zipPath)
+	zf, zr, err := openZipNoFollow(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open zip archive: %w", err)
 	}
-	defer rc.Close()
+	defer zf.Close()
 
-	lookup := buildZipEntryLookup(rc.File)
+	lookup := buildZipEntryLookup(zr.File)
 	baseZipName := filepath.Base(zipPath)
 	// Strip "<id16>-" prefix when displaying file name
 	if len(baseZipName) > attachmentIDLen+1 && baseZipName[attachmentIDLen] == '-' && attachmentIDPattern.MatchString(baseZipName[:attachmentIDLen]) {
 		baseZipName = baseZipName[attachmentIDLen+1:]
 	}
 
-	logEntry := findWeChatLogEntry(rc.File)
+	logEntry := findWeChatLogEntry(zr.File)
 	if logEntry == nil {
 		return &WeChatChatArchive{
 			IsWeChatArchive: false,
@@ -523,7 +553,20 @@ var (
 )
 
 func zipEntryCacheDir() string {
-	return filepath.Join(os.TempDir(), "mgy-zip-cache")
+	return filepath.Join(config.GetDataDir(), "cache", "zip-entries")
+}
+
+func ensurePrivateCacheDir(dir string) error {
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(parent, 0o700)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, 0o700)
+	return nil
 }
 
 // CleanupZipEntryCache evicts expired entries (older than ttl), stale temp files, and oldest LRU files
@@ -598,13 +641,20 @@ func maybePruneZipEntryCacheAsync() {
 	lastZipPruneAt = time.Now()
 	zipPruneMu.Unlock()
 
-	go func() {
+	safeGo("wechatArchive.cleanupZipCache", func() {
 		_ = CleanupZipEntryCache(zipEntryCacheDir(), defaultZipCacheTTL, defaultZipCacheMaxBytes)
-	}()
+	})
 }
 
 func materializeZipEntryFile(zipPath string, f *zip.File) (string, error) {
-	if f.UncompressedSize64 > maxWeChatZipEntryReadBytes {
+	return materializeZipEntryFileLimited(zipPath, f, maxWeChatZipEntryReadBytes)
+}
+
+func materializeZipEntryFileLimited(zipPath string, f *zip.File, maxBytes int64) (string, error) {
+	if maxBytes <= 0 || maxBytes > maxWeChatZipEntryReadBytes {
+		maxBytes = maxWeChatZipEntryReadBytes
+	}
+	if f.UncompressedSize64 > uint64(maxBytes) {
 		return "", fmt.Errorf("zip entry exceeds size limit")
 	}
 	st, err := os.Stat(zipPath)
@@ -616,7 +666,7 @@ func materializeZipEntryFile(zipPath string, f *zip.File) (string, error) {
 	key := hex.EncodeToString(sum[:16])
 
 	ext := strings.ToLower(filepath.Ext(f.Name))
-	if len(ext) > 16 {
+	if !safeZipExtRe.MatchString(ext) {
 		ext = ""
 	}
 	dir := zipEntryCacheDir()
@@ -632,30 +682,39 @@ func materializeZipEntryFile(zipPath string, f *zip.File) (string, error) {
 		if info, err := os.Stat(cachePath); err == nil && info.Mode().IsRegular() && uint64(info.Size()) == f.UncompressedSize64 {
 			return cachePath, nil
 		}
-		if err := os.MkdirAll(dir, 0o700); err != nil {
+		if err := ensurePrivateCacheDir(dir); err != nil {
 			return "", err
 		}
-		tmpPath := fmt.Sprintf("%s.tmp.%d", cachePath, time.Now().UnixNano())
 		src, err := f.Open()
 		if err != nil {
 			return "", err
 		}
 		defer src.Close()
 
-		dst, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		dst, err := os.CreateTemp(dir, ".zip-entry-*.tmp")
 		if err != nil {
 			return "", err
 		}
-		n, copyErr := io.Copy(dst, io.LimitReader(src, maxWeChatZipEntryReadBytes+1))
+		tmpPath := dst.Name()
+		if err := dst.Chmod(0o600); err != nil {
+			_ = dst.Close()
+			_ = os.Remove(tmpPath)
+			return "", err
+		}
+		n, copyErr := io.Copy(dst, io.LimitReader(src, maxBytes+1))
+		syncErr := dst.Sync()
 		closeErr := dst.Close()
-		if copyErr != nil || closeErr != nil {
+		if copyErr != nil || syncErr != nil || closeErr != nil {
 			_ = os.Remove(tmpPath)
 			if copyErr != nil {
 				return "", copyErr
 			}
+			if syncErr != nil {
+				return "", syncErr
+			}
 			return "", closeErr
 		}
-		if n > maxWeChatZipEntryReadBytes {
+		if n > maxBytes {
 			_ = os.Remove(tmpPath)
 			return "", fmt.Errorf("zip entry exceeds size limit")
 		}
@@ -680,19 +739,99 @@ func findMediaBinary(name string) string {
 	return ""
 }
 
-var ffmpegDurationRe = regexp.MustCompile(`Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)`)
+var (
+	ffmpegDurationRe = regexp.MustCompile(`Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)`)
+	safeZipExtRe     = regexp.MustCompile(`^\.[a-z0-9]{1,10}$`)
+)
+
+func isRecognizedZipVideoExt(name string) bool {
+	switch strings.ToLower(filepath.Ext(strings.TrimSpace(name))) {
+	case ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp", ".flv", ".ts", ".mts", ".wmv", ".mpeg", ".mpg", ".ogv":
+		return true
+	default:
+		return false
+	}
+}
+
+// isSafeVideoMagicHeader inspects the leading bytes of a ZIP video entry and verifies a real
+// binary video container signature so disguised HLS playlists (#EXTM3U), ffconcat scripts, or
+// text/SVG files are rejected before invoking ffprobe/ffmpeg.
+func isSafeVideoMagicHeader(head []byte) bool {
+	if len(head) < 4 {
+		return false
+	}
+	// ISO BMFF (MP4/MOV/M4V/3GP): box type at bytes 4..8
+	if len(head) >= 8 {
+		box := string(head[4:8])
+		if box == "ftyp" || box == "moov" || box == "mdat" || box == "wide" || box == "free" || box == "skip" {
+			return true
+		}
+	}
+	// EBML (WebM / Matroska)
+	if head[0] == 0x1a && head[1] == 0x45 && head[2] == 0xdf && head[3] == 0xa3 {
+		return true
+	}
+	// AVI (RIFF....AVI )
+	if len(head) >= 12 && bytes.Equal(head[0:4], []byte("RIFF")) && bytes.Equal(head[8:12], []byte("AVI ")) {
+		return true
+	}
+	// FLV
+	if bytes.Equal(head[0:3], []byte("FLV")) {
+		return true
+	}
+	// ASF / WMV
+	if head[0] == 0x30 && head[1] == 0x26 && head[2] == 0xb2 && head[3] == 0x75 {
+		return true
+	}
+	// MPEG-PS
+	if head[0] == 0x00 && head[1] == 0x00 && head[2] == 0x01 && (head[3] == 0xba || head[3] == 0xb3) {
+		return true
+	}
+	// MPEG-TS (sync byte 0x47 at 0 and 188)
+	if len(head) >= 189 && head[0] == 0x47 && head[188] == 0x47 {
+		return true
+	}
+	// Ogg / OGV
+	if bytes.Equal(head[0:4], []byte("OggS")) {
+		return true
+	}
+	return false
+}
+
+func isSafeZipVideoEntry(normPath string, f *zip.File) bool {
+	if f == nil || !isRecognizedZipVideoExt(normPath) {
+		return false
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return false
+	}
+	defer rc.Close()
+	buf := make([]byte, 256)
+	n, _ := io.ReadFull(rc, buf)
+	return isSafeVideoMagicHeader(buf[:n])
+}
 
 func probeZipVideoDuration(zipPath string, f *zip.File) string {
-	localPath, err := materializeZipEntryFile(zipPath, f)
+	if !isSafeZipVideoEntry(f.Name, f) {
+		return ""
+	}
+	localPath, err := materializeZipEntryFileLimited(zipPath, f, 64*1024*1024)
 	if err != nil {
 		return ""
 	}
-	zipMediaSem <- struct{}{}
-	defer func() { <-zipMediaSem }()
+	semCtx, semCancel := context.WithTimeout(context.Background(), mediaSubprocessTimeout)
+	defer semCancel()
+	select {
+	case zipMediaSem <- struct{}{}:
+		defer func() { <-zipMediaSem }()
+	case <-semCtx.Done():
+		return ""
+	}
 
 	if ffprobeBin := findMediaBinary("ffprobe"); ffprobeBin != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), mediaSubprocessTimeout)
-		cmd := exec.CommandContext(ctx, ffprobeBin, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", localPath)
+		cmd := procutil.HideWindow(exec.CommandContext(ctx, ffprobeBin, "-protocol_whitelist", "file", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", localPath))
 		out, err := cmd.Output()
 		cancel()
 		if err == nil {
@@ -707,7 +846,7 @@ func probeZipVideoDuration(zipPath string, f *zip.File) string {
 	}
 	if ffmpegBin := findMediaBinary("ffmpeg"); ffmpegBin != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), mediaSubprocessTimeout)
-		cmd := exec.CommandContext(ctx, ffmpegBin, "-i", localPath)
+		cmd := procutil.HideWindow(exec.CommandContext(ctx, ffmpegBin, "-nostdin", "-protocol_whitelist", "file", "-i", localPath))
 		out, _ := cmd.CombinedOutput()
 		cancel()
 		if m := ffmpegDurationRe.FindStringSubmatch(string(out)); m != nil {
@@ -724,12 +863,15 @@ func probeZipVideoDuration(zipPath string, f *zip.File) string {
 	return ""
 }
 
-func generateZipVideoThumb(zipPath string, f *zip.File) (string, error) {
+func generateZipVideoThumb(ctx context.Context, zipPath string, f *zip.File) (string, error) {
+	if !isSafeZipVideoEntry(f.Name, f) {
+		return "", errors.New("unsupported video entry for thumbnail")
+	}
 	ffmpegBin := findMediaBinary("ffmpeg")
 	if ffmpegBin == "" {
 		return "", errors.New("ffmpeg unavailable")
 	}
-	localPath, err := materializeZipEntryFile(zipPath, f)
+	localPath, err := materializeZipEntryFileLimited(zipPath, f, 64*1024*1024)
 	if err != nil {
 		return "", err
 	}
@@ -737,21 +879,40 @@ func generateZipVideoThumb(zipPath string, f *zip.File) (string, error) {
 	if info, err := os.Stat(thumbPath); err == nil && info.Size() > 0 {
 		return thumbPath, nil
 	}
-	zipMediaSem <- struct{}{}
-	defer func() { <-zipMediaSem }()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	waitCtx, waitCancel := context.WithTimeout(ctx, mediaSubprocessTimeout)
+	defer waitCancel()
+	select {
+	case zipMediaSem <- struct{}{}:
+		defer func() { <-zipMediaSem }()
+	case <-waitCtx.Done():
+		return "", waitCtx.Err()
+	}
 
 	if info, err := os.Stat(thumbPath); err == nil && info.Size() > 0 {
 		return thumbPath, nil
 	}
-	tmpThumb := fmt.Sprintf("%s.tmp.%d.jpg", thumbPath, time.Now().UnixNano())
+	if err := ensurePrivateCacheDir(filepath.Dir(thumbPath)); err != nil {
+		return "", err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(thumbPath), ".zip-thumb-*.tmp.jpg")
+	if err != nil {
+		return "", err
+	}
+	tmpThumb := tmpFile.Name()
+	_ = tmpFile.Chmod(0o600)
+	_ = tmpFile.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), mediaSubprocessTimeout)
-	cmd := exec.CommandContext(ctx, ffmpegBin, "-y", "-ss", "0.1", "-i", localPath, "-vframes", "1", "-vf", "scale='min(480,iw)':-2", "-q:v", "4", tmpThumb)
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, ffmpegBin, "-nostdin", "-protocol_whitelist", "file", "-y", "-ss", "0.1", "-i", localPath, "-vframes", "1", "-vf", "scale='min(480,iw)':-2", "-q:v", "4", tmpThumb))
 	runErr := cmd.Run()
 	cancel()
 	if runErr != nil {
 		_ = os.Remove(tmpThumb)
 		return "", runErr
 	}
+	_ = os.Chmod(tmpThumb, 0o600)
 	if err := os.Rename(tmpThumb, thumbPath); err != nil {
 		_ = os.Remove(tmpThumb)
 		return "", err
@@ -759,11 +920,11 @@ func generateZipVideoThumb(zipPath string, f *zip.File) (string, error) {
 	return thumbPath, nil
 }
 
-func resolveSafeZipPath(uri, cascadeID string) (string, int, error) {
+func (p *Proxy) resolveSafeZipPath(ctx context.Context, uri, cascadeID string) (string, int, error) {
 	if uri == "" && cascadeID == "" {
 		return "", http.StatusBadRequest, errors.New("uri or cascade_id is required")
 	}
-	filePath, err := ResolveLocalFilePath(uri, cascadeID)
+	filePath, err := p.resolveFilePathForRequest(ctx, uri, cascadeID)
 	if err != nil {
 		if errors.Is(err, errAccessRestricted) {
 			return "", http.StatusForbidden, errors.New("access to file is restricted")
@@ -785,6 +946,7 @@ func resolveSafeZipPath(uri, cascadeID string) (string, int, error) {
 
 // HandleWeChatChatArchive handles GET /api/v1/files/wechat-chat?uri=...&cascade_id=...
 func (p *Proxy) HandleWeChatChatArchive(w http.ResponseWriter, r *http.Request) {
+	w = wrapLangResponseWriter(w, r)
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -793,9 +955,13 @@ func (p *Proxy) HandleWeChatChatArchive(w http.ResponseWriter, r *http.Request) 
 	uri := strings.TrimSpace(q.Get("uri"))
 	cascadeID := strings.TrimSpace(q.Get("cascade_id"))
 
-	filePath, status, err := resolveSafeZipPath(uri, cascadeID)
+	filePath, status, err := p.resolveSafeZipPath(r.Context(), uri, cascadeID)
 	if err != nil {
-		writeAttachmentError(w, status, "invalid_file", err.Error())
+		errCode := "invalid_file"
+		if status == http.StatusForbidden {
+			errCode = ErrCodeFileAccessRestricted
+		}
+		writeAttachmentError(w, status, errCode, err.Error())
 		return
 	}
 
@@ -818,6 +984,7 @@ func (p *Proxy) HandleWeChatChatArchive(w http.ResponseWriter, r *http.Request) 
 
 // HandleZipEntry handles GET /api/v1/files/zip-entry?uri=...&entry=...&thumb=1
 func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
+	w = wrapLangResponseWriter(w, r)
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -833,20 +1000,28 @@ func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filePath, status, err := resolveSafeZipPath(uri, cascadeID)
+	filePath, status, err := p.resolveSafeZipPath(r.Context(), uri, cascadeID)
 	if err != nil {
+		if status == http.StatusForbidden {
+			w.Header().Set(HeaderMgyError, ErrCodeFileAccessRestricted)
+		}
 		http.Error(w, err.Error(), status)
 		return
 	}
 
-	rc, err := zip.OpenReader(filePath)
+	zf, zr, err := openZipNoFollow(filePath)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			w.Header().Set(HeaderMgyError, ErrCodeFileAccessRestricted)
+			http.Error(w, "access to file is restricted", http.StatusForbidden)
+			return
+		}
 		http.Error(w, "failed to open zip archive", http.StatusUnprocessableEntity)
 		return
 	}
-	defer rc.Close()
+	defer zf.Close()
 
-	lookup := buildZipEntryLookup(rc.File)
+	lookup := buildZipEntryLookup(zr.File)
 	entryFile, normPath := lookup.findMedia(entryParam)
 	if entryFile == nil {
 		http.Error(w, "entry not found", http.StatusNotFound)
@@ -854,7 +1029,11 @@ func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if wantThumb {
-		thumbPath, err := generateZipVideoThumb(filePath, entryFile)
+		if !isSafeZipVideoEntry(normPath, entryFile) {
+			http.Error(w, "thumbnail only supported for video entries", http.StatusBadRequest)
+			return
+		}
+		thumbPath, err := generateZipVideoThumb(r.Context(), filePath, entryFile)
 		if err != nil {
 			http.Error(w, "thumbnail unavailable", http.StatusNotFound)
 			return
@@ -870,25 +1049,35 @@ func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "thumbnail unavailable", http.StatusNotFound)
 			return
 		}
-		w.Header().Set("Content-Type", "image/jpeg")
+		if enforceRawFileTransferLimits(w, r, tfi.Size(), false, false) {
+			return
+		}
+		thumbName := path.Base(normPath) + ".jpg"
+		applySafeFileServeHeaders(w, thumbName, "image/jpeg", false)
 		w.Header().Set("Cache-Control", "private, max-age=604800")
-		http.ServeContent(w, r, path.Base(normPath)+".jpg", tfi.ModTime(), tf)
+		http.ServeContent(w, r, thumbName, tfi.ModTime(), tf)
 		return
 	}
 
 	baseName := path.Base(normPath)
 	ext := strings.ToLower(path.Ext(baseName))
-	if mimeType := mimeForName(baseName); mimeType != "" {
-		w.Header().Set("Content-Type", mimeType)
+	forceDownload := q.Get("download") == "1"
+	explicitCT := safeServeContentTypeForExt(ext)
+	if explicitCT == "" {
+		explicitCT = "application/octet-stream"
 	}
-	switch ext {
-	case ".html", ".htm", ".svg", ".xml", ".xhtml", ".mhtml":
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q; filename*=UTF-8''%s", baseName, url.PathEscape(baseName)))
-	default:
-		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q; filename*=UTF-8''%s", baseName, url.PathEscape(baseName)))
+
+	declaredSize := int64(entryFile.UncompressedSize64)
+	if entryFile.UncompressedSize64 > uint64(math.MaxInt64) {
+		declaredSize = maxWeChatZipEntryReadBytes + 1
 	}
-	w.Header().Set("Cache-Control", "private, max-age=604800, must-revalidate")
+	if enforceRawFileTransferLimits(w, r, declaredSize, forceDownload, true) {
+		return
+	}
+	if entryFile.UncompressedSize64 > maxWeChatZipEntryReadBytes {
+		http.Error(w, "zip entry exceeds size limit", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	if entryFile.UncompressedSize64 <= maxWeChatZipEntryMemBytes {
 		src, err := entryFile.Open()
@@ -902,6 +1091,15 @@ func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to read zip entry", http.StatusInternalServerError)
 			return
 		}
+		if int64(len(payload)) > maxWeChatZipEntryMemBytes {
+			http.Error(w, "zip entry exceeds size limit", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if int64(len(payload)) != declaredSize && enforceRawFileTransferLimits(w, r, int64(len(payload)), forceDownload, true) {
+			return
+		}
+		applySafeFileServeHeaders(w, baseName, explicitCT, forceDownload)
+		w.Header().Set("Cache-Control", "private, max-age=604800, must-revalidate")
 		http.ServeContent(w, r, baseName, entryFile.Modified, bytes.NewReader(payload))
 		return
 	}
@@ -922,5 +1120,10 @@ func (p *Proxy) HandleZipEntry(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to stat zip entry", http.StatusInternalServerError)
 		return
 	}
+	if enforceRawFileTransferLimits(w, r, lfi.Size(), forceDownload, true) {
+		return
+	}
+	applySafeFileServeHeaders(w, baseName, explicitCT, forceDownload)
+	w.Header().Set("Cache-Control", "private, max-age=604800, must-revalidate")
 	http.ServeContent(w, r, baseName, lfi.ModTime(), lf)
 }

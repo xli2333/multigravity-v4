@@ -1,60 +1,85 @@
 import SwiftUI
 
 public struct McpSkillsSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var settings = AppSettings.shared
+    @Environment(\.dismiss) var dismiss
+    @State var settings = AppSettings.shared
     
-    @State private var selectedTab: Tab = .mcp
-    @State private var searchText: String = ""
-    @State private var isLoading: Bool = false
-    @State private var errorMessage: String? = nil
+    @State var selectedTab: Tab = .mcp
+    @State var searchText: String = ""
+    @State var isLoading: Bool = false
+    @State var errorMessage: String? = nil
     
-    @State private var mcpServers: [McpServerState] = []
-    @State private var skills: [SkillInfo] = []
-    @State private var plugins: [CascadePluginItem] = []
-    @State private var pluginProviders: [PluginAuthProviderItem] = []
-    @State private var automations: [AutomationSidecarItem] = []
-    @State private var automationEvents: [AutomationEventItem] = []
-    @State private var backgroundTasks: [GlobalBackgroundTaskItem] = []
+    @State var mcpServers: [McpServerState] = []
+    @State var skills: [SkillInfo] = []
+    @State var plugins: [CascadePluginItem] = []
+    @State var pluginUpdates: [PluginUpdateItem] = []
+    @State var pluginProviders: [PluginAuthProviderItem] = []
+    @State var pluginPermissionGrants: [PluginPermissionGrantItem] = []
+    @State var revokingGrantIds: Set<String> = []
+    @State var upgradingPluginIds: Set<String> = []
+    @State var dismissingUpdateIds: Set<String> = []
+    @State var automations: [AutomationSidecarItem] = []
+    @State var automationEvents: [AutomationEventItem] = []
+    @State var backgroundTasks: [GlobalBackgroundTaskItem] = []
     
-    @State private var expandedServerNames: Set<String> = []
-    @State private var expandedToolIds: Set<String> = []
-    @State private var viewingSkill: SkillInfo? = nil
-    @State private var installingPluginIds: Set<String> = []
-    @State private var managingAutomationNames: Set<String> = []
+    @State var expandedServerNames: Set<String> = []
+    @State var expandedErrorServerNames: Set<String> = []
+    @State var expandedToolIds: Set<String> = []
+    @State var viewingSkill: SkillInfo? = nil
+    @State var installingPluginIds: Set<String> = []
+    @State var managingAutomationNames: Set<String> = []
     
-    @State private var expandedLogTaskIds: Set<String> = []
-    @State private var taskLogs: [String: String] = [:]
-    @State private var loadingLogTaskIds: Set<String> = []
-    @State private var stoppingTaskIds: Set<String> = []
-    @State private var copiedTaskId: String? = nil
+    @State var expandedLogTaskIds: Set<String> = []
+    @State var taskLogs: [String: String] = [:]
+    @State var loadingLogTaskIds: Set<String> = []
+    @State var stoppingTaskIds: Set<String> = []
+    @State var copiedTaskId: String? = nil
 
     // Phase 3 State (MCP toggle, Agent Memories CRUD, Automation CRUD)
-    @State private var togglingMcpNames: Set<String> = []
-    @State private var memories: [MemoryRuleItem] = []
-    @State private var showMemoryEditor: Bool = false
-    @State private var editingMemory: MemoryRuleItem? = nil
-    @State private var pendingDeleteMemory: MemoryRuleItem? = nil
-    @State private var memScope: String = "memory"
-    @State private var memTitle: String = ""
-    @State private var memContent: String = ""
-    @State private var isSavingMemory: Bool = false
-    @State private var showCreateAutomation: Bool = false
-    @State private var newAutoName: String = ""
-    @State private var newAutoSchedule: String = "0 9 * * *"
-    @State private var newAutoPrompt: String = ""
-    @State private var isCreatingAutomation: Bool = false
-    @State private var pendingDeleteAutomation: AutomationSidecarItem? = nil
-    @State private var selectedAutomationId: String? = nil
-    @State private var showStopAllTasksConfirm: Bool = false
-    @State private var pendingStopDaemonTask: GlobalBackgroundTaskItem? = nil
-    @State private var actionErrorMessage: String? = nil
+    @State var togglingMcpNames: Set<String> = []
+    @State var memories: [MemoryRuleItem] = []
+    @State var showMemoryEditor: Bool = false
+    @State var editingMemory: MemoryRuleItem? = nil
+    @State var pendingDeleteMemory: MemoryRuleItem? = nil
+    @State var memScope: String = "memory"
+    @State var memTitle: String = ""
+    @State var memContent: String = ""
+    @State var isSavingMemory: Bool = false
+    @State var showCreateAutomation: Bool = false
+    @State var pendingDeleteAutomation: AutomationSidecarItem? = nil
+    struct AutomationNavSelection: Hashable {
+        let sidecarId: String
+        let openPromptEditor: Bool
+    }
+    @State var selectedAutomation: AutomationNavSelection? = nil
+    @State var showStopAllTasksConfirm: Bool = false
+    @State var pendingStopTask: GlobalBackgroundTaskItem? = nil
+    @State var actionErrorMessage: String? = nil
+    @State var noticeToastMessage: String? = nil
+    @State var noticeToastSeq: Int = 0
+
+    // Phase 4 State (Marketplace search, Plugin uninstall, Plugin/MCP OAuth)
+    struct OAuthSheetContext: Identifiable {
+        let id = UUID()
+        let title: String
+        let authUrl: String
+        let isLoopbackCallback: Bool
+        let mcpServerName: String?
+    }
+    @State var marketplaceItems: [MarketplaceItem] = []
+    @State var isLoadingMarketplace: Bool = false
+    @State var hasLoadedMarketplace: Bool = false
+    @State var marketplaceDisabledReason: String? = nil
+    @State var pendingDeletePlugin: CascadePluginItem? = nil
+    @State var deletingPluginIds: Set<String> = []
+    @State var oauthSheetContext: OAuthSheetContext? = nil
+    @State var busyAuthKeys: Set<String> = []
     
-    private let currentConversationId: String?
-    private let hasActiveSwarm: Bool
-    private let onSelectConversation: ((String) -> Void)?
-    private let onTasksChanged: (([GlobalBackgroundTaskItem]) -> Void)?
-    private let onOpenSwarm: (() -> Void)?
+    let currentConversationId: String?
+    let hasActiveSwarm: Bool
+    let onSelectConversation: ((String) -> Void)?
+    let onTasksChanged: (([GlobalBackgroundTaskItem]) -> Void)?
+    let onOpenSwarm: (() -> Void)?
     
     public enum Tab: String, CaseIterable, Identifiable {
         case mcp = "MCP"
@@ -95,6 +120,11 @@ public struct McpSkillsSheet: View {
                     Text("任务").tag(Tab.tasks)
                 }
                 .pickerStyle(.segmented)
+                .onChange(of: selectedTab) { _, newTab in
+                    if newTab == .plugins && !hasLoadedMarketplace && !isLoadingMarketplace {
+                        Task { await loadMarketplace(query: searchText) }
+                    }
+                }
                 .padding(.horizontal, 16)
                 .padding(.top, 10)
                 .padding(.bottom, 8)
@@ -126,6 +156,9 @@ public struct McpSkillsSheet: View {
                     .listStyle(.insetGrouped)
                     .searchable(text: $searchText, prompt: searchPrompt)
                     .refreshable {
+                        if selectedTab == .mcp, !settings.isDemoMode, let url = settings.gatewayURL {
+                            try? await APIClient.shared.refreshMcpServers(baseURL: url)
+                        }
                         await loadData()
                     }
                 }
@@ -133,16 +166,17 @@ public struct McpSkillsSheet: View {
             .navigationTitle("工具与任务看板")
             .navigationBarTitleDisplayMode(.inline)
             .presentationDragIndicator(.visible)
-            .navigationDestination(item: $selectedAutomationId) { sid in
-                if let sidecar = automations.first(where: { $0.id == sid }) {
+            .navigationDestination(item: $selectedAutomation) { nav in
+                if let sidecar = automations.first(where: { $0.id == nav.sidecarId }) {
                     AutomationDetailView(
                         sidecar: sidecar,
                         allEvents: automationEvents,
+                        initialEditPrompt: nav.openPromptEditor,
                         onRefresh: {
                             await refreshAutomations()
                         },
                         onDeleted: {
-                            selectedAutomationId = nil
+                            selectedAutomation = nil
                         },
                         onSelectConversation: { cid in
                             dismiss()
@@ -162,7 +196,43 @@ public struct McpSkillsSheet: View {
                 memoryEditorSheet
             }
             .sheet(isPresented: $showCreateAutomation) {
-                createAutomationSheet
+                CreateAutomationSheet(
+                    existingIds: Set(automations.map(\.id)),
+                    onCreated: {
+                        await refreshAutomations()
+                    }
+                )
+            }
+            .sheet(item: $oauthSheetContext) { ctx in
+                OAuthHybridSheet(
+                    title: ctx.title,
+                    authUrl: ctx.authUrl,
+                    isLoopbackCallback: ctx.isLoopbackCallback,
+                    mcpServerName: ctx.mcpServerName,
+                    onCompleted: {
+                        PluginCardCatalogCache.shared.invalidate()
+                        Task { await loadData() }
+                    }
+                )
+            }
+            .confirmationDialog(
+                "确认卸载插件？",
+                isPresented: Binding(
+                    get: { pendingDeletePlugin != nil },
+                    set: { if !$0 { pendingDeletePlugin = nil } }
+                ),
+                titleVisibility: .visible,
+                presenting: pendingDeletePlugin
+            ) { plugin in
+                Button("卸载", role: .destructive) {
+                    uninstallPlugin(plugin)
+                    pendingDeletePlugin = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingDeletePlugin = nil
+                }
+            } message: { plugin in
+                Text("将从电脑端移除插件「\(plugin.name)」。")
             }
             .alert(
                 "确认删除记忆条目？",
@@ -215,23 +285,27 @@ public struct McpSkillsSheet: View {
                 Text("将终止当前列表中所有会话的运行命令与常驻守护进程，未保存的运行状态可能会中断。")
             }
             .confirmationDialog(
-                "停止常驻服务？",
+                pendingStopTask?.isDaemon == true ? String(localized: "停止常驻服务？") : String(localized: "停止后台任务？"),
                 isPresented: Binding(
-                    get: { pendingStopDaemonTask != nil },
-                    set: { if !$0 { pendingStopDaemonTask = nil } }
+                    get: { pendingStopTask != nil },
+                    set: { if !$0 { pendingStopTask = nil } }
                 ),
                 titleVisibility: .visible,
-                presenting: pendingStopDaemonTask
+                presenting: pendingStopTask
             ) { task in
-                Button("停止服务", role: .destructive) {
+                Button(task.isDaemon ? String(localized: "停止服务") : String(localized: "确认停止"), role: .destructive) {
                     Task { await stopSingleTask(task) }
-                    pendingStopDaemonTask = nil
+                    pendingStopTask = nil
                 }
                 Button("取消", role: .cancel) {
-                    pendingStopDaemonTask = nil
+                    pendingStopTask = nil
                 }
             } message: { task in
-                Text("「\(task.displayTitle)」为常驻守护任务，终止后对应本地服务或监听端口将下线。")
+                if task.isDaemon {
+                    Text("「\(task.displayTitle)」为常驻守护任务，终止后对应本地服务或监听端口将下线。")
+                } else {
+                    Text("确定要终止「\(task.displayTitle)」吗？")
+                }
             }
             .alert("操作失败", isPresented: Binding(
                 get: { actionErrorMessage != nil },
@@ -245,11 +319,37 @@ public struct McpSkillsSheet: View {
                 await loadData()
             }
         }
+        .overlay(alignment: .center) {
+            if let msg = noticeToastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.orange)
+                    Text(msg)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundColor(.primary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.ultraThinMaterial)
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 0.7)
+                )
+                .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
+                .padding(.horizontal, 24)
+                .allowsHitTesting(false)
+                .transition(.scale(scale: 0.88).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: noticeToastMessage)
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
     
-    private var searchPrompt: String {
+    var searchPrompt: String {
         switch selectedTab {
         case .mcp: return String(localized: "搜索 MCP 服务或工具名称")
         case .skills: return String(localized: "搜索技能名称或描述")
@@ -259,1183 +359,9 @@ public struct McpSkillsSheet: View {
         }
     }
     
-    // MARK: - MCP Servers Section
-    
-    private var filteredMcpServers: [McpServerState] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return mcpServers }
-        return mcpServers.filter { server in
-            server.spec.serverName.lowercased().contains(q) ||
-            (server.serverInfo?.name?.lowercased().contains(q) == true) ||
-            (server.instructions?.lowercased().contains(q) == true) ||
-            (server.tools?.contains { tool in
-                tool.name.lowercased().contains(q) || (tool.description?.lowercased().contains(q) == true)
-            } == true)
-        }
-    }
-    
-    @ViewBuilder
-    private var mcpServersSection: some View {
-        if filteredMcpServers.isEmpty {
-            Section {
-                VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text("未找到匹配的 MCP 服务或工具")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            }
-        } else {
-            ForEach(filteredMcpServers) { server in
-                Section {
-                    // Server summary row
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text(server.spec.serverName)
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundColor(.primary)
-                            
-                            if let ver = server.serverInfo?.version, !ver.isEmpty {
-                                Text("v\(ver)")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1.5)
-                                    .background(Color(.secondarySystemBackground))
-                                    .clipShape(RoundedRectangle(cornerRadius: 4))
-                                    .foregroundColor(.secondary)
-                            }
-                            
-                            Spacer()
-                            
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(server.isReady ? Color.green : Color.orange)
-                                    .frame(width: 7, height: 7)
-                                Text(server.statusTitle)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(server.isReady ? .green : .orange)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(server.isReady ? Color.green.opacity(0.1) : Color.orange.opacity(0.1))
-                            .clipShape(Capsule())
-
-                            Toggle("", isOn: Binding(
-                                get: { server.spec.disabled != true },
-                                set: { nextEnabled in
-                                    toggleMcp(server.spec.serverName, enabled: nextEnabled)
-                                }
-                            ))
-                            .labelsHidden()
-                            .scaleEffect(0.85)
-                            .disabled(togglingMcpNames.contains(server.spec.serverName))
-                        }
-                        
-                        if let instructions = server.instructions, !instructions.isEmpty {
-                            Text(instructions)
-                                .font(.system(size: 13))
-                                .foregroundColor(.secondary)
-                                .lineLimit(2)
-                        }
-                        
-                        if let cmd = server.spec.command, !cmd.isEmpty {
-                            Text(cmd.split(separator: "/").last.map(String.init) ?? cmd)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(Color(.tertiaryLabel))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                    
-                    // Tools list
-                    if let tools = server.tools, !tools.isEmpty {
-                        DisclosureGroup(
-                            isExpanded: Binding(
-                                get: { expandedServerNames.contains(server.spec.serverName) || !searchText.isEmpty },
-                                set: { expanded in
-                                    if expanded {
-                                        expandedServerNames.insert(server.spec.serverName)
-                                    } else {
-                                        expandedServerNames.remove(server.spec.serverName)
-                                    }
-                                }
-                            )
-                        ) {
-                            ForEach(tools) { tool in
-                                toolItemView(tool)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "wrench.and.screwdriver.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.indigo)
-                                Text("可用工具清单 (\(tools.count))")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundColor(.indigo)
-                            }
-                            .padding(.vertical, 2)
-                        }
-                    } else {
-                        Text("暂无注册工具")
-                            .font(.system(size: 13))
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-        }
-    }
-    
-    // MARK: - Tool Item View
-    
-    private func toolItemView(_ tool: McpToolDefinition) -> some View {
-        let isExpanded = expandedToolIds.contains(tool.id)
-        let params = tool.parsedParameters
-        
-        return VStack(alignment: .leading, spacing: 6) {
-            Button(action: {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                if isExpanded {
-                    expandedToolIds.remove(tool.id)
-                } else {
-                    expandedToolIds.insert(tool.id)
-                }
-            }) {
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(tool.name)
-                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.primary)
-                            
-                            if !params.isEmpty {
-                                Text("\(params.count) 参数")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(Color.indigo.opacity(0.1))
-                                    .foregroundColor(.indigo)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        
-                        if let desc = tool.description, !desc.isEmpty {
-                            Text(desc)
-                                .font(.system(size: 12.5))
-                                .foregroundColor(.secondary)
-                                .lineLimit(isExpanded ? nil : 2)
-                        }
-                    }
-                    
-                    Spacer()
-                    
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(Color(.tertiaryLabel))
-                        .padding(.top, 4)
-                }
-            }
-            .buttonStyle(.plain)
-            
-            // Expanded Parameters List
-            if isExpanded {
-                if params.isEmpty {
-                    Text("无输入参数（直接调用）")
-                        .font(.system(size: 12))
-                        .foregroundColor(Color(.tertiaryLabel))
-                        .padding(.leading, 8)
-                        .padding(.vertical, 4)
-                } else {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("参数定义：")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.secondary)
-                        
-                        ForEach(params, id: \.name) { param in
-                            HStack(alignment: .top, spacing: 6) {
-                                Text(param.name)
-                                    .font(.system(size: 12, weight: .medium, design: .monospaced))
-                                    .foregroundColor(.primary)
-                                
-                                if param.isRequired {
-                                    Text("必填")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 0.5)
-                                        .background(Color.red.opacity(0.12))
-                                        .foregroundColor(.red)
-                                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                                }
-                                
-                                Text("(\(param.type))")
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                                
-                                Spacer()
-                                
-                                if let def = param.defaultValue {
-                                    Text("默认: \(def)")
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(Color(.tertiaryLabel))
-                                }
-                            }
-                            
-                            if !param.description.isEmpty {
-                                Text(param.description)
-                                    .font(.system(size: 11.5))
-                                    .foregroundColor(.secondary)
-                                    .padding(.leading, 8)
-                            }
-                            
-                            Divider()
-                                .opacity(0.5)
-                        }
-                    }
-                    .padding(8)
-                    .background(Color(.secondarySystemBackground).opacity(0.6))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-    
-    // MARK: - Skills Section
-    
-    private var filteredSkills: [SkillInfo] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return skills }
-        return skills.filter {
-            $0.name.lowercased().contains(q) ||
-            ($0.description?.lowercased().contains(q) == true)
-        }
-    }
-    
-    @ViewBuilder
-    private var skillsSection: some View {
-        Section {
-            HStack {
-                Label("Agent 记忆与规则库 (\(memories.count))", systemImage: "brain.head.profile")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.indigo)
-                Spacer()
-                Button("+ 添加") {
-                    editingMemory = nil
-                    memScope = "memory"
-                    memTitle = ""
-                    memContent = ""
-                    showMemoryEditor = true
-                }
-                .font(.system(size: 12.5, weight: .semibold))
-                .buttonStyle(.bordered)
-                .tint(.indigo)
-            }
-            if memories.isEmpty {
-                Text("暂无全局或记忆条目，可点击「+ 添加」创建")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(.secondary)
-            } else {
-                ForEach(memories) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(item.scope)
-                                .font(.system(size: 10, weight: .semibold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.indigo.opacity(0.12))
-                                .foregroundColor(.indigo)
-                                .clipShape(Capsule())
-                            Text(item.title)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .lineLimit(1)
-                            Spacer()
-                            if !item.isReadOnly {
-                                Button("编辑") {
-                                    editingMemory = item
-                                    memScope = item.scope
-                                    memTitle = item.title
-                                    memContent = item.content
-                                    showMemoryEditor = true
-                                }
-                                .font(.system(size: 11.5))
-                                .buttonStyle(.borderless)
-                                Button("删除", role: .destructive) {
-                                    pendingDeleteMemory = item
-                                }
-                                .font(.system(size: 11.5))
-                                .buttonStyle(.borderless)
-                            }
-                        }
-                        if !item.content.isEmpty {
-                            Text(item.content)
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .lineLimit(3)
-                        }
-                    }
-                    .padding(.vertical, 3)
-                }
-            }
-        }
-
-        if filteredSkills.isEmpty {
-            Section {
-                VStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text("未找到匹配的技能")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            }
-        } else {
-            ForEach(filteredSkills) { skill in
-                Section {
-                    Button(action: {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        viewingSkill = skill
-                    }) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .center, spacing: 8) {
-                                Text(skill.name)
-                                    .font(.system(size: 15, weight: .bold))
-                                    .foregroundColor(.primary)
-                                
-                                Text(skill.locationCategory)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(skill.isBuiltin ? Color.gray.opacity(0.12) : Color.indigo.opacity(0.12))
-                                    .foregroundColor(skill.isBuiltin ? .secondary : .indigo)
-                                    .clipShape(Capsule())
-                                
-                                Spacer()
-                                
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(Color(.tertiaryLabel))
-                            }
-                            
-                            if let desc = skill.description, !desc.isEmpty {
-                                Text(desc)
-                                    .font(.system(size: 13))
-                                    .foregroundColor(.secondary)
-                                    .lineLimit(3)
-                            }
-                            
-                            if let path = skill.path, !path.isEmpty {
-                                Text(path)
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(Color(.tertiaryLabel))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-        }
-    }
-    
-    // MARK: - Skill Detail Sheet
-    
-    private func skillDetailSheet(_ skill: SkillInfo) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(skill.name)
-                                .font(.system(size: 20, weight: .bold))
-                            
-                            Text(skill.locationCategory)
-                                .font(.system(size: 11, weight: .medium))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(skill.isBuiltin ? Color.gray.opacity(0.12) : Color.indigo.opacity(0.12))
-                                .foregroundColor(skill.isBuiltin ? .secondary : .indigo)
-                                .clipShape(Capsule())
-                        }
-                        
-                        if let path = skill.path {
-                            Text(path)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    
-                    if let desc = skill.description, !desc.isEmpty {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("概述")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.secondary)
-                            Text(desc)
-                                .font(.system(size: 14))
-                                .foregroundColor(.primary)
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                    }
-                    
-                    if let content = skill.content, !content.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("SKILL.md 规则指令")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.secondary)
-                            
-                            Text(content)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundColor(.primary)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.tertiarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                        }
-                    }
-                }
-                .padding(16)
-            }
-            .navigationTitle("技能详情")
-            .navigationBarTitleDisplayMode(.inline)
-        }
-        .presentationDragIndicator(.visible)
-    }
-    
-    // MARK: - Plugins Section
-
-    private var filteredPlugins: [CascadePluginItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return plugins }
-        return plugins.filter { p in
-            p.id.lowercased().contains(q) ||
-            p.name.lowercased().contains(q) ||
-            p.description.lowercased().contains(q)
-        }
-    }
-
-    @ViewBuilder
-    private var pluginsSection: some View {
-        if !pluginProviders.isEmpty {
-            Section(header: Text("已授权服务账号")) {
-                ForEach(pluginProviders) { provider in
-                    HStack {
-                        Image(systemName: provider.signedIn ? "checkmark.seal.fill" : "exclamationmark.circle")
-                            .foregroundColor(provider.signedIn ? .green : .orange)
-                        Text(provider.name)
-                            .font(.system(size: 14, weight: .medium))
-                        Spacer()
-                        Text(provider.signedIn ? String(localized: "已登录") : String(localized: "需重连"))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(provider.signedIn ? .green : .orange)
-                    }
-                }
-            }
-        }
-
-        if filteredPlugins.isEmpty {
-            Section {
-                VStack(spacing: 8) {
-                    Image(systemName: "puzzlepiece.extension")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text("暂无插件或未找到匹配项")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            }
-        } else {
-            Section(header: Text("已装载插件 (\(filteredPlugins.count))")) {
-                ForEach(filteredPlugins) { plugin in
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(alignment: .center, spacing: 8) {
-                            Text(plugin.name)
-                                .font(.system(size: 15, weight: .bold))
-
-                            if plugin.installed {
-                                Text(plugin.enabled ? String(localized: "已启用") : String(localized: "已停用"))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(plugin.enabled ? .green : .secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background((plugin.enabled ? Color.green : Color.secondary).opacity(0.12))
-                                    .clipShape(Capsule())
-                            }
-
-                            if let ver = plugin.version, !ver.isEmpty {
-                                Text("v\(ver)")
-                                    .font(.system(size: 10.5, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-
-                            Spacer()
-
-                            if !plugin.installed {
-                                Button(action: { installPlugin(plugin.id) }) {
-                                    if installingPluginIds.contains(plugin.id) {
-                                        ProgressView().scaleEffect(0.7)
-                                    } else {
-                                        Text("安装")
-                                            .font(.system(size: 12, weight: .semibold))
-                                    }
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(installingPluginIds.contains(plugin.id))
-                            } else if (plugin.id.lowercased() == "swarm" || plugin.name.lowercased() == "swarm"),
-                                      hasActiveSwarm,
-                                      let onOpenSwarm {
-                                Button(action: {
-                                    dismiss()
-                                    onOpenSwarm()
-                                }) {
-                                    Text("打开看板")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
-
-                        Text(plugin.id)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(.secondary)
-
-                        if !plugin.description.isEmpty {
-                            Text(plugin.description)
-                                .font(.system(size: 12.5))
-                                .foregroundColor(.secondary)
-                                .lineLimit(3)
-                        }
-                    }
-                    .padding(.vertical, 4)
-                }
-            }
-        }
-    }
-
-    private func installPlugin(_ id: String) {
-        guard let url = settings.serverURL else { return }
-        installingPluginIds.insert(id)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task {
-            _ = try? await APIClient.shared.installPlugin(id: id, conversationId: currentConversationId, autoResume: true, baseURL: url)
-            if let refreshed = try? await APIClient.shared.fetchPlugins(baseURL: url) {
-                self.plugins = refreshed.plugins
-                self.pluginProviders = refreshed.providers
-            }
-            installingPluginIds.remove(id)
-        }
-    }
-
-    // MARK: - Automations Section
-
-    private var filteredAutomations: [AutomationSidecarItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return automations }
-        return automations.filter { a in
-            a.name.lowercased().contains(q) ||
-            (a.description?.lowercased().contains(q) == true) ||
-            (a.cronExpression?.lowercased().contains(q) == true) ||
-            (a.prompt?.lowercased().contains(q) == true)
-        }
-    }
-
-    @ViewBuilder
-    private var automationsSection: some View {
-        Section {
-            Button {
-                newAutoName = ""
-                newAutoSchedule = "0 9 * * *"
-                newAutoPrompt = ""
-                showCreateAutomation = true
-            } label: {
-                Label("新建定时任务", systemImage: "plus.circle.fill")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.indigo)
-            }
-        }
-
-        if filteredAutomations.isEmpty && automationEvents.isEmpty {
-            Section {
-                VStack(spacing: 8) {
-                    Image(systemName: "clock.arrow.2.circlepath")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text("暂无定时自动化任务或未找到匹配项")
-                        .font(.system(size: 14))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-            }
-        } else {
-            if !filteredAutomations.isEmpty {
-                Section(header: Text("定时计划 (\(filteredAutomations.count))")) {
-                    ForEach(filteredAutomations) { sidecar in
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(alignment: .center, spacing: 8) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 6) {
-                                        Text(sidecar.name)
-                                            .font(.system(size: 15, weight: .bold))
-                                            .lineLimit(1)
-
-                                        Text(sidecar.isRunning ? String(localized: "运行中") : String(localized: "已暂停"))
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundColor(sidecar.isRunning ? .green : .secondary)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background((sidecar.isRunning ? Color.green : Color.secondary).opacity(0.12))
-                                            .clipShape(Capsule())
-                                    }
-
-                                    if let cron = sidecar.cronExpression, !cron.isEmpty {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "clock")
-                                                .font(.system(size: 10))
-                                            Text(AutomationCronHelper.humanSummary(cron))
-                                                .font(.system(size: 11.5))
-                                                .lineLimit(1)
-                                        }
-                                        .foregroundColor(.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    selectedAutomationId = sidecar.id
-                                }
-
-                                if sidecar.isRunning {
-                                    Button(action: {
-                                        runNowAutomation(sidecar)
-                                    }) {
-                                        Image(systemName: "play.fill")
-                                            .font(.system(size: 11, weight: .semibold))
-                                            .frame(width: 28, height: 28)
-                                            .background(Color.indigo.opacity(0.12))
-                                            .foregroundColor(.indigo)
-                                            .clipShape(Circle())
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel(String(localized: "立即运行 \(sidecar.name)"))
-                                    .disabled(managingAutomationNames.contains(sidecar.id))
-                                }
-
-                                Button(action: {
-                                    toggleAutomation(sidecar)
-                                }) {
-                                    Group {
-                                        if managingAutomationNames.contains(sidecar.id) {
-                                            ProgressView().scaleEffect(0.7)
-                                        } else {
-                                            Text(sidecar.isRunning ? String(localized: "停止") : String(localized: "启动"))
-                                                .font(.system(size: 12, weight: .semibold))
-                                        }
-                                    }
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5)
-                                    .background(sidecar.isRunning ? Color.secondary.opacity(0.14) : Color.indigo.opacity(0.14))
-                                    .foregroundColor(sidecar.isRunning ? .primary : .indigo)
-                                    .clipShape(Capsule())
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(managingAutomationNames.contains(sidecar.id))
-
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.secondary.opacity(0.5))
-                                    .onTapGesture {
-                                        selectedAutomationId = sidecar.id
-                                    }
-                            }
-
-                            VStack(alignment: .leading, spacing: 4) {
-                                if sidecar.nextRunAt?.isEmpty == false || sidecar.lastRunAt?.isEmpty == false {
-                                    HStack(spacing: 8) {
-                                        if sidecar.isRunning, let next = sidecar.nextRunAt, !next.isEmpty {
-                                            Text("下次: \(next)")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.secondary)
-                                        }
-                                        if let last = sidecar.lastRunAt, !last.isEmpty {
-                                            Text("上次: \(last)")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(.secondary.opacity(0.8))
-                                        }
-                                    }
-                                }
-
-                                if let desc = sidecar.description ?? sidecar.prompt, !desc.isEmpty {
-                                    Text(desc)
-                                        .font(.system(size: 12.5))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectedAutomationId = sidecar.id
-                            }
-                        }
-                        .padding(.vertical, 4)
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteAutomation = sidecar
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if !automationEvents.isEmpty {
-                Section(header: Text("最近触发记录")) {
-                    ForEach(automationEvents) { ev in
-                        Button(action: {
-                            if let cid = ev.conversationId, !cid.isEmpty {
-                                dismiss()
-                                onSelectConversation?(cid)
-                            }
-                        }) {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(ev.scheduleId)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                    Spacer()
-                                    if !ev.timestamp.isEmpty {
-                                        Text(ev.timestamp)
-                                            .font(.system(size: 11))
-                                            .foregroundColor(.secondary)
-                                    }
-                                }
-                                if let msg = ev.message, !msg.isEmpty {
-                                    Text(msg)
-                                        .font(.system(size: 12))
-                                        .foregroundColor(.secondary)
-                                        .lineLimit(2)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .disabled(ev.conversationId?.isEmpty != false)
-                    }
-                }
-            }
-        }
-    }
-
-    private func toggleAutomation(_ sidecar: AutomationSidecarItem) {
-        guard let url = settings.serverURL else { return }
-        let action = sidecar.isRunning ? "stop" : "start"
-        managingAutomationNames.insert(sidecar.id)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task {
-            defer { managingAutomationNames.remove(sidecar.id) }
-            do {
-                _ = try await APIClient.shared.manageAutomation(action: action, sidecarId: sidecar.id, baseURL: url)
-                if let refreshed = try? await APIClient.shared.fetchAutomations(baseURL: url) {
-                    self.automations = refreshed.automations
-                    self.automationEvents = refreshed.events
-                }
-            } catch {
-                actionErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func runNowAutomation(_ sidecar: AutomationSidecarItem) {
-        guard let url = settings.serverURL else { return }
-        managingAutomationNames.insert(sidecar.id)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task {
-            defer { managingAutomationNames.remove(sidecar.id) }
-            do {
-                _ = try await APIClient.shared.manageAutomation(action: "run_now", sidecarId: sidecar.id, baseURL: url)
-                if let refreshed = try? await APIClient.shared.fetchAutomations(baseURL: url) {
-                    self.automations = refreshed.automations
-                    self.automationEvents = refreshed.events
-                }
-            } catch {
-                actionErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    // MARK: - Background Tasks Section
-
-    private var filteredBackgroundTasks: [GlobalBackgroundTaskItem] {
-        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if q.isEmpty { return backgroundTasks }
-        return backgroundTasks.filter { t in
-            t.displayTitle.lowercased().contains(q) ||
-            t.commandLine.lowercased().contains(q) ||
-            t.conversationTitle.lowercased().contains(q) ||
-            (t.workspaceName?.lowercased().contains(q) == true)
-        }
-    }
-
-    @ViewBuilder
-    private var backgroundTasksSection: some View {
-        let list = filteredBackgroundTasks
-        if isLoading && backgroundTasks.isEmpty {
-            Section {
-                VStack(spacing: 10) {
-                    ProgressView()
-                    Text("正在同步后台任务...")
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-            }
-        } else if list.isEmpty {
-            Section {
-                VStack(spacing: 10) {
-                    Image(systemName: "terminal")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                    Text(searchText.isEmpty ? String(localized: "当前没有正在运行的后台任务") : String(localized: "未找到匹配的后台任务"))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(.secondary)
-                    if searchText.isEmpty {
-                        Text("各会话中执行的后台终端命令、常驻开发服务器与定时任务会实时汇总在此处")
-                            .font(.system(size: 12))
-                            .foregroundColor(Color(.tertiaryLabel))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 24)
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-            }
-        } else {
-            if list.count > 1 {
-                Section {
-                    Button(role: .destructive) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        showStopAllTasksConfirm = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "stop.circle.fill")
-                            Text("一键停止全部后台任务 (\(list.count))")
-                                .font(.system(size: 14, weight: .semibold))
-                            Spacer()
-                        }
-                    }
-                }
-            }
-
-            let currentTasks = list.filter { $0.conversationId == currentConversationId }
-            let otherTasks = list.filter { $0.conversationId != currentConversationId }
-
-            if !currentTasks.isEmpty {
-                Section(header: Text("当前会话任务 (\(currentTasks.count))")) {
-                    ForEach(currentTasks) { task in
-                        backgroundTaskRow(task, isCurrentSession: true)
-                    }
-                }
-            }
-
-            if !otherTasks.isEmpty {
-                Section(header: Text(currentConversationId != nil ? String(localized: "其他会话任务 (\(otherTasks.count))") : String(localized: "正在运行的后台任务 (\(otherTasks.count))"))) {
-                    ForEach(otherTasks) { task in
-                        backgroundTaskRow(task, isCurrentSession: false)
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func backgroundTaskRow(_ task: GlobalBackgroundTaskItem, isCurrentSession: Bool) -> some View {
-        let isStopping = stoppingTaskIds.contains(task.id)
-        let isLogExpanded = expandedLogTaskIds.contains(task.id)
-        let isLoadingLog = loadingLogTaskIds.contains(task.id)
-        let isCopied = copiedTaskId == task.id
-
-        VStack(alignment: .leading, spacing: 8) {
-            // 1. Header: Type Badge + Title + Elapsed + Stop Button
-            HStack(alignment: .center, spacing: 6) {
-                let badgeTitle = task.isDaemon ? String(localized: "常驻守护") : (task.toolName == "schedule" ? String(localized: "定时任务") : String(localized: "后台命令"))
-                let badgeColor: Color = task.isDaemon ? .purple : (task.toolName == "schedule" ? .orange : .indigo)
-
-                Text(badgeTitle)
-                    .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundColor(badgeColor)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeColor.opacity(0.12))
-                    .clipShape(Capsule())
-
-                Text(task.displayTitle)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.primary)
-                    .lineLimit(1)
-
-                if let elapsed = task.elapsedText {
-                    Text(elapsed)
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .foregroundColor(.secondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(Capsule())
-                }
-
-                Spacer()
-
-                Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    if task.isDaemon {
-                        pendingStopDaemonTask = task
-                    } else {
-                        Task { await stopSingleTask(task) }
-                    }
-                } label: {
-                    if isStopping {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundColor(.red.opacity(0.9))
-                    }
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "停止任务 \(task.displayTitle)"))
-                .disabled(isStopping)
-            }
-
-            // 2. Session & Workspace Bar (Clickable to jump when not current session)
-            Button {
-                guard !isCurrentSession, let onSelect = onSelectConversation else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    onSelect(task.conversationId)
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: isCurrentSession ? "bubble.left.fill" : "folder.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(.indigo)
-                    if let ws = task.workspaceName, !ws.isEmpty {
-                        Text(ws)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.indigo)
-                        Text("·")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                    }
-                    Text(task.conversationTitle)
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                    if !isCurrentSession && onSelectConversation != nil {
-                        HStack(spacing: 2) {
-                            Text("跳转会话")
-                                .font(.system(size: 11, weight: .medium))
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9.5, weight: .bold))
-                        }
-                        .foregroundColor(.indigo)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(Color(.secondarySystemBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-            }
-            .buttonStyle(.plain)
-
-            // 3. Command Line + Copy + Log Toggle
-            if !task.commandLine.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(task.commandLine)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(.primary.opacity(0.88))
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                    HStack(spacing: 12) {
-                        Button {
-                            UIPasteboard.general.string = task.commandLine
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            copiedTaskId = task.id
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                if copiedTaskId == task.id { copiedTaskId = nil }
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                                    .font(.system(size: 11))
-                                Text(isCopied ? String(localized: "已复制命令") : String(localized: "复制命令"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundColor(isCopied ? .green : .secondary)
-                        }
-                        .buttonStyle(.plain)
-
-                        if let logUri = task.logUri, !logUri.isEmpty {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                if isLogExpanded {
-                                    expandedLogTaskIds.remove(task.id)
-                                } else {
-                                    expandedLogTaskIds.insert(task.id)
-                                    Task { await fetchTaskLog(task) }
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "text.alignleft")
-                                        .font(.system(size: 11))
-                                    Text(isLogExpanded ? String(localized: "收起终端日志") : String(localized: "查看最新终端日志"))
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundColor(.indigo)
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if isLogExpanded {
-                            Spacer()
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                Task { await fetchTaskLog(task) }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text("刷新")
-                                        .font(.system(size: 11, weight: .medium))
-                                }
-                                .foregroundColor(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-
-            // 4. Expanded Log Output Tail
-            if isLogExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    if isLoadingLog && taskLogs[task.id] == nil {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.small)
-                            Text("正在读取日志尾部...")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(8)
-                    } else {
-                        let logText = (taskLogs[task.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        ScrollView(.vertical, showsIndicators: true) {
-                            Text(logText.isEmpty ? String(localized: "（暂无终端日志输出）") : logText)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(.primary.opacity(0.85))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .textSelection(.enabled)
-                        }
-                        .frame(maxHeight: 160)
-                        .padding(8)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    }
-                }
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func fetchTaskLog(_ task: GlobalBackgroundTaskItem) async {
-        guard let url = settings.serverURL else { return }
-        loadingLogTaskIds.insert(task.id)
-        defer { loadingLogTaskIds.remove(task.id) }
-        if let resp = try? await APIClient.shared.fetchBackgroundTaskLog(
-            conversationId: task.conversationId,
-            taskId: task.taskId,
-            logUri: task.logUri,
-            baseURL: url
-        ) {
-            taskLogs[task.id] = resp.content
-        }
-    }
-
-    private func stopSingleTask(_ task: GlobalBackgroundTaskItem) async {
-        guard let url = settings.serverURL else { return }
-        stoppingTaskIds.insert(task.id)
-        defer { stoppingTaskIds.remove(task.id) }
-        do {
-            try await APIClient.shared.stopTask(
-                cascadeId: task.conversationId,
-                stepIndex: task.stepIndex,
-                taskId: task.taskId,
-                baseURL: url
-            )
-            backgroundTasks.removeAll { $0.id == task.id }
-            onTasksChanged?(backgroundTasks)
-            if let refreshed = try? await APIClient.shared.fetchGlobalBackgroundTasks(baseURL: url) {
-                backgroundTasks = refreshed
-                onTasksChanged?(refreshed)
-            }
-        } catch {
-            actionErrorMessage = error.localizedDescription
-        }
-    }
-
-    private func stopAllBackgroundTasks(_ tasks: [GlobalBackgroundTaskItem]) async {
-        guard let url = settings.serverURL else { return }
-        for t in tasks {
-            stoppingTaskIds.insert(t.id)
-        }
-        var firstError: Error? = nil
-        for t in tasks {
-            do {
-                try await APIClient.shared.stopTask(
-                    cascadeId: t.conversationId,
-                    stepIndex: t.stepIndex,
-                    taskId: t.taskId,
-                    baseURL: url
-                )
-            } catch {
-                if firstError == nil { firstError = error }
-            }
-        }
-        stoppingTaskIds.removeAll()
-        if let refreshed = try? await APIClient.shared.fetchGlobalBackgroundTasks(baseURL: url) {
-            backgroundTasks = refreshed
-            onTasksChanged?(refreshed)
-        } else if firstError == nil {
-            backgroundTasks.removeAll()
-            onTasksChanged?([])
-        }
-        if let firstError {
-            actionErrorMessage = firstError.localizedDescription
-        }
-    }
-
     // MARK: - Error View
     
-    private func errorStateView(_ msg: String) -> some View {
+    func errorStateView(_ msg: String) -> some View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "exclamationmark.triangle")
@@ -1462,7 +388,7 @@ public struct McpSkillsSheet: View {
     
     // MARK: - Data Loading
     
-    private func loadData() async {
+    func loadData() async {
         isLoading = true
         errorMessage = nil
         
@@ -1504,7 +430,9 @@ public struct McpSkillsSheet: View {
         }
         if let pluginsResult {
             self.plugins = pluginsResult.plugins
+            self.pluginUpdates = pluginsResult.updates
             self.pluginProviders = pluginsResult.providers
+            self.pluginPermissionGrants = pluginsResult.permissionGrants
         }
         if let automationsResult {
             self.automations = automationsResult.automations
@@ -1524,7 +452,53 @@ public struct McpSkillsSheet: View {
         isLoading = false
     }
     
-    private func applyDemoData() {
+    static func demoT(
+        _ zh: String,
+        _ zhHant: String,
+        _ en: String,
+        _ ja: String,
+        _ tr: String,
+        _ vi: String,
+        _ ko: String,
+        _ ptBR: String,
+        _ ru: String,
+        _ es: String,
+        _ de: String,
+        _ fr: String,
+        _ id: String,
+        _ th: String,
+        _ it: String,
+        _ pl: String,
+        _ ar: String,
+        _ uk: String,
+        _ he: String,
+        _ ms: String
+    ) -> String {
+        switch AppUILanguage.current {
+        case .zhHans: return zh
+        case .zhHant: return zhHant
+        case .ja: return ja
+        case .tr: return tr
+        case .vi: return vi
+        case .ko: return ko
+        case .ptBR: return ptBR
+        case .ru: return ru
+        case .es: return es
+        case .de: return de
+        case .fr: return fr
+        case .id: return id
+        case .th: return th
+        case .it: return it
+        case .pl: return pl
+        case .ar: return ar
+        case .uk: return uk
+        case .he: return he
+        case .ms: return ms
+        case .en: return en
+        }
+    }
+
+    func applyDemoData() {
         self.mcpServers = [
             McpServerState(
                 spec: McpServerSpec(serverName: "github", command: "npx -y @modelcontextprotocol/server-github"),
@@ -1532,30 +506,81 @@ public struct McpSkillsSheet: View {
                 tools: [
                     McpToolDefinition(
                         name: "search_repositories",
-                        description: DemoGateway.t(
+                        description: Self.demoT(
                             "检索 GitHub 开源仓库、Issue 与 Pull Request 上下文",
+                            "檢索 GitHub 開源儲存庫、Issue 與 Pull Request 上下文",
                             "Search GitHub repositories, issues, and pull requests",
-                            "GitHub リポジトリ・Issue・Pull Request のコンテキストを検索"
+                            "GitHub リポジトリ・Issue・Pull Request のコンテキストを検索",
+                            "GitHub depolarında, Issue ve PR bağlamında arama yapar",
+                            "Tìm kiếm kho lưu trữ, Issue và Pull Request trên GitHub",
+                            "GitHub 저장소, 이슈 및 Pull Request 컨텍스트 검색",
+                            "Pesquisar repositórios, issues e pull requests no GitHub",
+                            "Поиск репозиториев, задач и Pull Request на GitHub",
+                            "Buscar repositorios, issues y pull requests en GitHub",
+                            "GitHub-Repos, Issues und Pull Requests durchsuchen",
+                            "Rechercher dépôts, issues et pull requests sur GitHub",
+                            "Cari repositori, issue, dan pull request di GitHub",
+                            "ค้นหารีโพซิทอรี Issue และ Pull Request บน GitHub",
+                            "Cerca repository, issue e pull request su GitHub",
+                            "Przeszukuj repozytoria, zgłoszenia i pull requesty na GitHubie",
+                            "البحث في مستودعات GitHub والمشكلات وطلبات السحب",
+                            "Пошук репозиторіїв, проблем і pull request на GitHub",
+                            "חיפוש מאגרים, תקלות ובקשות משיכה ב-GitHub",
+                            "Cari repositori, isu dan permintaan tarik di GitHub"
                         ),
                         serverName: "github",
                         jsonSchemaString: "{\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"}},\"required\":[\"query\"]}"
                     ),
                     McpToolDefinition(
                         name: "get_file_contents",
-                        description: DemoGateway.t(
+                        description: Self.demoT(
                             "按分支与路径读取仓库源码文件内容",
+                            "依分支與路徑讀取儲存庫原始碼檔案內容",
                             "Read file contents by branch and path from a repository",
-                            "ブランチとパスを指定してリポジトリのソースファイルを読み取り"
+                            "ブランチとパスを指定してリポジトリのソースファイルを読み取り",
+                            "Depodaki kaynak dosya içeriğini branch ve yola göre okur",
+                            "Đọc nội dung tệp mã nguồn theo nhánh và đường dẫn trong kho lưu trữ",
+                            "브랜치와 경로를 지정해 저장소 소스 파일 내용 읽기",
+                            "Ler conteúdo de arquivos por branch e caminho em um repositório",
+                            "Чтение исходных файлов репозитория по ветке и пути",
+                            "Leer archivos de un repositorio por rama y ruta",
+                            "Dateiinhalte nach Branch und Pfad aus einem Repository lesen",
+                            "Lire le contenu d'un fichier par branche et chemin dans un dépôt",
+                            "Baca isi file sumber berdasarkan branch dan path di repositori",
+                            "อ่านเนื้อหาไฟล์ซอร์สโค้ดตาม branch และ path ในรีโพซิทอรี",
+                            "Leggi il contenuto di un file per Branch e percorso nel repository",
+                            "Odczytaj zawartość pliku według Branch i ścieżki w repozytorium",
+                            "قراءة محتوى ملف حسب Branch والمسار في المستودع",
+                            "Читання вмісту файлу за гілкою та шляхом у репозиторії",
+                            "קריאת תוכן קובץ לפי Branch ונתיב במאגר",
+                            "Baca kandungan fail mengikut cabang dan laluan dalam repositori"
                         ),
                         serverName: "github",
                         jsonSchemaString: "{\"properties\":{\"owner\":{\"type\":\"string\"},\"repo\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"owner\",\"repo\",\"path\"]}"
                     )
                 ],
                 serverInfo: McpServerInfoDetail(name: "github-mcp", version: "2.4.0"),
-                instructions: DemoGateway.t(
+                instructions: Self.demoT(
                     "GitHub 仓库检索与 PR 协作工具集",
+                    "GitHub 儲存庫檢索與 PR 協作工具組",
                     "GitHub repository search and pull request integration",
-                    "GitHub リポジトリ検索および PR 連携ツールセット"
+                    "GitHub リポジトリ検索および PR 連携ツールセット",
+                    "GitHub depo arama ve PR entegrasyon araç seti",
+                    "Bộ công cụ tìm kiếm kho lưu trữ và tích hợp PR trên GitHub",
+                    "GitHub 저장소 검색 및 PR 연동 도구 모음",
+                    "Conjunto de ferramentas de busca e integração de PR no GitHub",
+                    "Инструменты поиска по GitHub и работы с Pull Request",
+                    "Herramientas de búsqueda e integración de PR en GitHub",
+                    "GitHub-Suche und Pull-Request-Werkzeuge",
+                    "Outils de recherche GitHub et d'intégration des PR",
+                    "Perangkat pencarian repositori dan integrasi PR GitHub",
+                    "ชุดเครื่องมือค้นหารีโพและทำงานร่วมกับ PR บน GitHub",
+                    "Strumenti di ricerca repository e integrazione PR su GitHub",
+                    "Narzędzia wyszukiwania repozytoriów i integracji PR na GitHubie",
+                    "أدوات البحث في مستودعات GitHub وتكامل PR",
+                    "Інструменти пошуку репозиторіїв та інтеграції PR на GitHub",
+                    "כלי חיפוש מאגרים ושילוב PR ב-GitHub",
+                    "Alat carian repositori dan integrasi PR GitHub"
                 )
             ),
             McpServerState(
@@ -1564,20 +589,54 @@ public struct McpSkillsSheet: View {
                 tools: [
                     McpToolDefinition(
                         name: "get_current_weather",
-                        description: DemoGateway.t(
+                        description: Self.demoT(
                             "获取指定城市的当前实时天气情况",
+                            "取得指定城市的目前即時天氣狀況",
                             "Fetch current weather conditions for a city",
-                            "指定した都市の現在の天気情報を取得"
+                            "指定した都市の現在の天気情報を取得",
+                            "Belirtilen şehir için anlık hava durumunu getirir",
+                            "Lấy thông tin thời tiết hiện tại của thành phố được chỉ định",
+                            "지정한 도시의 현재 실시간 날씨 정보 조회",
+                            "Obter as condições climáticas atuais de uma cidade",
+                            "Получение текущей погоды для указанного города",
+                            "Consultar el clima actual de una ciudad",
+                            "Aktuelle Wetterdaten für eine Stadt abrufen",
+                            "Obtenir la météo en temps réel pour une ville donnée",
+                            "Ambil informasi cuaca terkini untuk kota tertentu",
+                            "ดึงข้อมูลสภาพอากาศแบบเรียลไทม์ของเมืองที่ระบุ",
+                            "Ottieni le condizioni meteo attuali per una città",
+                            "Pobierz aktualną pogodę dla wybranego miasta",
+                            "جلب حالة الطقس الحالية لمدينة محددة",
+                            "Отримати поточну погоду для вибраного міста",
+                            "קבלת מזג האוויר הנוכחי עבור עיר נבחרת",
+                            "Dapatkan cuaca semasa bagi bandar tertentu"
                         ),
                         serverName: "weather",
                         jsonSchemaString: "{\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"City name\"}},\"required\":[\"city\"]}"
                     )
                 ],
                 serverInfo: McpServerInfoDetail(name: "weather-service", version: "1.2.0"),
-                instructions: DemoGateway.t(
+                instructions: Self.demoT(
                     "全球实时与未来天气查询",
+                    "全球即時與未來天氣查詢",
                     "Global real-time and forecast weather service",
-                    "世界のリアルタイム天気・予報検索サービス"
+                    "世界のリアルタイム天気・予報検索サービス",
+                    "Küresel anlık hava durumu ve tahmin servisi",
+                    "Dịch vụ tra cứu thời tiết trực tiếp và dự báo toàn cầu",
+                    "글로벌 실시간 날씨 및 예보 조회 서비스",
+                    "Serviço global de clima em tempo real e previsão",
+                    "Глобальный сервис текущей погоды и прогнозов",
+                    "Servicio global de clima en tiempo real y pronóstico",
+                    "Globaler Echtzeit-Wetter- und Vorhersagedienst",
+                    "Service mondial de météo en direct et prévisions",
+                    "Layanan cuaca real-time dan prakiraan global",
+                    "บริการตรวจสอบสภาพอากาศเรียลไทม์และพยากรณ์ทั่วโลก",
+                    "Servizio globale meteo in tempo reale e previsioni",
+                    "Globalna usługa aktualnej pogody i prognoz",
+                    "خدمة عالمية للطقس الفوري والتوقعات",
+                    "Глобальний сервіс поточної погоди та прогнозів",
+                    "שירות עולמי למזג אוויר ותחזיות בזמן אמת",
+                    "Perkhidmatan cuaca masa nyata dan ramalan global"
                 )
             ),
             McpServerState(
@@ -1586,64 +645,200 @@ public struct McpSkillsSheet: View {
                 tools: [
                     McpToolDefinition(
                         name: "explain_query",
-                        description: DemoGateway.t(
+                        description: Self.demoT(
                             "执行只读 EXPLAIN ANALYZE 查询计划诊断",
+                            "執行唯讀 EXPLAIN ANALYZE 查詢計畫診斷",
                             "Run read-only EXPLAIN ANALYZE query plan diagnostics",
-                            "読み取り専用の EXPLAIN ANALYZE 実行計画診断を実行"
+                            "読み取り専用の EXPLAIN ANALYZE 実行計画診断を実行",
+                            "Salt okunur EXPLAIN ANALYZE sorgu planı tanılama çalıştırır",
+                            "Chạy chẩn đoán kế hoạch truy vấn EXPLAIN ANALYZE chỉ đọc",
+                            "읽기 전용 EXPLAIN ANALYZE 쿼리 실행 계획 진단 실행",
+                            "Executar diagnóstico somente leitura de plano de consulta EXPLAIN ANALYZE",
+                            "Диагностика плана запроса EXPLAIN ANALYZE только для чтения",
+                            "Ejecutar diagnóstico de solo lectura EXPLAIN ANALYZE",
+                            "Schreibgeschützte EXPLAIN-ANALYZE-Abfrageanalyse ausführen",
+                            "Exécuter un diagnostic EXPLAIN ANALYZE en lecture seule",
+                            "Jalankan diagnostik rencana kueri EXPLAIN ANALYZE baca-saja",
+                            "รันการวิเคราะห์แผนคิวรี EXPLAIN ANALYZE แบบอ่านอย่างเดียว",
+                            "Esegui diagnostica piano di query EXPLAIN ANALYZE in sola lettura",
+                            "Uruchom diagnostykę planu zapytania EXPLAIN ANALYZE tylko do odczytu",
+                            "تشغيل تشخيص خطة الاستعلام EXPLAIN ANALYZE للقراءة فقط",
+                            "Запустити діагностику плану запиту EXPLAIN ANALYZE лише для читання",
+                            "הרצת אבחון תוכנית שאילתה EXPLAIN ANALYZE לקריאה בלבד",
+                            "Jalankan diagnostik pelan pertanyaan EXPLAIN ANALYZE baca sahaja"
                         ),
                         serverName: "postgres",
                         jsonSchemaString: "{\"properties\":{\"sql\":{\"type\":\"string\"}},\"required\":[\"sql\"]}"
                     )
                 ],
                 serverInfo: McpServerInfoDetail(name: "postgres-mcp", version: "1.8.0"),
-                instructions: DemoGateway.t(
+                instructions: Self.demoT(
                     "PostgreSQL 只读 Schema 与执行计划排查",
+                    "PostgreSQL 唯讀 Schema 與執行計畫排查",
                     "Read-only PostgreSQL schema and query-plan inspector",
-                    "PostgreSQL 読み取り専用スキーマ＆実行計画インスペクター"
+                    "PostgreSQL 読み取り専用スキーマ＆実行計画インスペクター",
+                    "Salt okunur PostgreSQL şema ve sorgu planı inceleyici",
+                    "Trình kiểm tra schema và kế hoạch truy vấn PostgreSQL chỉ đọc",
+                    "읽기 전용 PostgreSQL 스키마 및 실행 계획 점검기",
+                    "Inspetor somente leitura de schema e plano de consulta PostgreSQL",
+                    "Инспектор схем и планов запросов PostgreSQL (только чтение)",
+                    "Inspector de solo lectura de esquemas y planes de consulta PostgreSQL",
+                    "Schreibgeschützter PostgreSQL-Schema- und Abfrageplan-Inspektor",
+                    "Inspecteur en lecture seule de schémas et plans PostgreSQL",
+                    "Inspektor skema dan rencana kueri PostgreSQL baca-saja",
+                    "ตัวตรวจสอบสคีมาและแผนคิวรี PostgreSQL แบบอ่านอย่างเดียว",
+                    "Ispettore in sola lettura di schemi e piani di query PostgreSQL",
+                    "Inspektor schematów i planów zapytań PostgreSQL tylko do odczytu",
+                    "فاحص مخططات وخطط استعلام PostgreSQL للقراءة فقط",
+                    "Інспектор схем і планів запитів PostgreSQL лише для читання",
+                    "בודק סכימות ותוכניות שאילתה של PostgreSQL לקריאה בלבד",
+                    "Pemeriksa skema dan pelan pertanyaan PostgreSQL baca sahaja"
                 )
             )
         ]
         self.skills = [
             SkillInfo(
                 name: "chart-generator",
-                description: DemoGateway.t(
+                description: Self.demoT(
                     "自动化图表生成与多维度可视化分析",
+                    "自動化圖表產生與多維度視覺化分析",
                     "Automated data visualization and chart rendering",
-                    "自動グラフ生成と多次元データ可視化"
+                    "自動グラフ生成と多次元データ可視化",
+                    "Otomatik veri görselleştirme ve grafik oluşturma",
+                    "Trực quan hóa dữ liệu và tạo biểu đồ tự động",
+                    "자동 데이터 시각화 및 차트 생성",
+                    "Visualização automatizada de dados e geração de gráficos",
+                    "Автоматическая визуализация данных и построение графиков",
+                    "Visualización automatizada de datos y creación de gráficos",
+                    "Automatisierte Datenvisualisierung und Diagrammerstellung",
+                    "Visualisation automatique de données et création de graphiques",
+                    "Visualisasi data otomatis dan pembuatan grafik",
+                    "สร้างกราฟและแสดงผลข้อมูลหลายมิติอัตโนมัติ",
+                    "Visualizzazione automatica dei dati e creazione di grafici",
+                    "Automatyczna wizualizacja danych i generowanie wykresów",
+                    "تصور تلقائي للبيانات وإنشاء الرسوم البيانية",
+                    "Автоматична візуалізація даних і побудова графіків",
+                    "הדמיית נתונים אוטומטית ויצירת תרשימים",
+                    "Visualisasi data automatik dan penjanaan carta"
                 ),
                 path: "builtin/skills/chart-generator/SKILL.md",
-                content: DemoGateway.t(
+                content: Self.demoT(
                     "# Chart Generator\n自动根据输入数据渲染交互图表",
+                    "# Chart Generator\n自動根據輸入資料繪製互動圖表",
                     "# Chart Generator\nRender interactive charts directly from structured datasets.",
-                    "# Chart Generator\n構造化データからインタラクティブなグラフを自動描画します。"
+                    "# Chart Generator\n構造化データからインタラクティブなグラフを自動描画します。",
+                    "# Chart Generator\nYapılandırılmış veri kümelerinden doğrudan etkileşimli grafikler oluşturur.",
+                    "# Chart Generator\nTự động kết xuất biểu đồ tương tác trực tiếp từ tập dữ liệu có cấu trúc.",
+                    "# Chart Generator\n구조화된 데이터셋에서 인터랙티브 차트를 직접 렌더링합니다.",
+                    "# Chart Generator\nRenderiza gráficos interativos diretamente a partir de dados estruturados.",
+                    "# Chart Generator\nСоздаёт интерактивные графики напрямую из структурированных данных.",
+                    "# Chart Generator\nGenera gráficos interactivos directamente desde datos estructurados.",
+                    "# Chart Generator\nErzeugt interaktive Diagramme direkt aus strukturierten Daten.",
+                    "# Chart Generator\nGénère des graphiques interactifs directement depuis des données structurées.",
+                    "# Chart Generator\nMerender grafik interaktif langsung dari kumpulan data terstruktur.",
+                    "# Chart Generator\nสร้างกราฟแบบโต้ตอบโดยตรงจากชุดข้อมูลที่มีโครงสร้าง",
+                    "# Chart Generator\nGenera grafici interattivi direttamente da dataset strutturati.",
+                    "# Chart Generator\nRenderuje interaktywne wykresy bezpośrednio ze zbiorów danych strukturalnych.",
+                    "# Chart Generator\nعرض رسوم بيانية تفاعلية مباشرة من مجموعات البيانات المهيكلة.",
+                    "# Chart Generator\nБудує інтерактивні графіки безпосередньо зі структурованих наборів даних.",
+                    "# Chart Generator\nמציג תרשימים אינטראקטיביים ישירות מתוך מערכי נתונים מובנים.",
+                    "# Chart Generator\nMemaparkan carta interaktif terus daripada set data berstruktur."
                 )
             ),
             SkillInfo(
                 name: "sql-inspector",
-                description: DemoGateway.t(
+                description: Self.demoT(
                     "SQL 查询调优与执行计划诊断",
+                    "SQL 查詢調校與執行計畫診斷",
                     "SQL query tuning and execution plan diagnostics",
-                    "SQL クエリチューニングと実行計画診断"
+                    "SQL クエリチューニングと実行計画診断",
+                    "SQL sorgu optimizasyonu ve yürütme planı tanılama",
+                    "Tối ưu hóa truy vấn SQL và chẩn đoán kế hoạch thực thi",
+                    "SQL 쿼리 튜닝 및 실행 계획 진단",
+                    "Otimização de consultas SQL e diagnóstico de planos de execução",
+                    "Оптимизация SQL-запросов и анализ планов выполнения",
+                    "Optimización de consultas SQL y diagnóstico de planes de ejecución",
+                    "SQL-Abfrageoptimierung und Ausführungsplan-Diagnose",
+                    "Optimisation de requêtes SQL et diagnostic des plans d'exécution",
+                    "Optimasi kueri SQL dan diagnostik rencana eksekusi",
+                    "ปรับแต่งคิวรี SQL และวินิจฉัยแผนการทำงาน",
+                    "Ottimizzazione query SQL e diagnostica dei piani di esecuzione",
+                    "Optymalizacja zapytań SQL i diagnostyka planów wykonania",
+                    "تحسين استعلامات SQL وتشخيص خطط التنفيذ",
+                    "Оптимізація запитів SQL і діагностика планів виконання",
+                    "כוונון שאילתות SQL ואבחון תוכניות ביצוע",
+                    "Penalaan pertanyaan SQL dan diagnostik pelan pelaksanaan"
                 ),
                 path: "builtin/skills/sql-inspector/SKILL.md",
-                content: DemoGateway.t(
+                content: Self.demoT(
                     "# SQL Inspector\n分析 SQL 慢查询并提出索引优化方案",
+                    "# SQL Inspector\n分析 SQL 慢查詢並提出索引最佳化方案",
                     "# SQL Inspector\nAnalyze slow SQL queries and recommend safe indexing strategies.",
-                    "# SQL Inspector\nスロークエリを解析し、安全なインデックス最適化案を提案します。"
+                    "# SQL Inspector\nスロークエリを解析し、安全なインデックス最適化案を提案します。",
+                    "# SQL Inspector\nYavaş SQL sorgularını analiz eder ve güvenli indeks stratejileri önerir.",
+                    "# SQL Inspector\nPhân tích truy vấn SQL chậm và đề xuất chiến lược đánh chỉ mục an toàn.",
+                    "# SQL Inspector\n느린 SQL 쿼리를 분석하고 안전한 인덱스 전략을 제안합니다.",
+                    "# SQL Inspector\nAnalisa consultas SQL lentas e recomenda estratégias seguras de indexação.",
+                    "# SQL Inspector\nАнализирует медленные SQL-запросы и предлагает безопасные индексы.",
+                    "# SQL Inspector\nAnaliza consultas SQL lentas y recomienda estrategias seguras de indexación.",
+                    "# SQL Inspector\nAnalysiert langsame SQL-Abfragen und empfiehlt sichere Indizes.",
+                    "# SQL Inspector\nAnalyse les requêtes SQL lentes et recommande des index sûrs.",
+                    "# SQL Inspector\nMenganalisis kueri SQL lambat dan menyarankan strategi indeks yang aman.",
+                    "# SQL Inspector\nวิเคราะห์คิวรี SQL ที่ช้าและแนะนำแนวทางสร้างดัชนีอย่างปลอดภัย",
+                    "# SQL Inspector\nAnalizza le query SQL lente e consiglia strategie di indicizzazione sicure.",
+                    "# SQL Inspector\nAnalizuje wolne zapytania SQL i rekomenduje bezpieczne strategie indeksowania.",
+                    "# SQL Inspector\nتحليل استعلامات SQL البطيئة واقتراح استراتيجيات فهرسة آمنة.",
+                    "# SQL Inspector\nАналізує повільні SQL-запити та пропонує безпечні стратегії індексування.",
+                    "# SQL Inspector\nמנתח שאילתות SQL איטיות ומציע אסטרטגיות אינדוקס בטוחות.",
+                    "# SQL Inspector\nMenganalisis pertanyaan SQL perlahan dan mencadangkan strategi pengindeksan selamat."
                 )
             ),
             SkillInfo(
                 name: "swift-concurrency-audit",
-                description: DemoGateway.t(
+                description: Self.demoT(
                     "Swift 6 并发模型与 Actor 隔离静态审查",
+                    "Swift 6 並行模型與 Actor 隔離靜態審查",
                     "Swift 6 concurrency and actor-isolation audit workflow",
-                    "Swift 6 並行処理モデルと Actor 分離の静的監査"
+                    "Swift 6 並行処理モデルと Actor 分離の静的監査",
+                    "Swift 6 eşzamanlılık ve Actor izolasyon denetimi",
+                    "Kiểm tra tĩnh đồng thời Swift 6 và cô lập Actor",
+                    "Swift 6 동시성 모델 및 Actor 격리 정적 감사",
+                    "Auditoria estática de concorrência Swift 6 e isolamento de Actors",
+                    "Статический аудит многопоточности Swift 6 и изоляции акторов",
+                    "Auditoría estática de concurrencia Swift 6 y aislamiento de actores",
+                    "Statisches Audit für Swift-6-Nebenläufigkeit und Actor-Isolation",
+                    "Audit statique de la concurrence Swift 6 et de l'isolation des acteurs",
+                    "Audit statis konkurensi Swift 6 dan isolasi Actor",
+                    "ตรวจสอบความพร้อมกันของ Swift 6 และการแยก Actor แบบคงที่",
+                    "Audit statico della concorrenza Swift 6 e isolamento degli Actor",
+                    "Statyczny audyt współbieżności Swift 6 i izolacji aktorów",
+                    "تدقيق ساكن لتزامن Swift 6 وعزل Actor",
+                    "Статичний аудит конкурентності Swift 6 та ізоляції Actor",
+                    "ביקורת סטטית של מקביליות Swift 6 ובידוד Actor",
+                    "Audit statik keserentakan Swift 6 dan pengasingan Actor"
                 ),
                 path: "config/skills/swift-concurrency-audit/SKILL.md",
-                content: DemoGateway.t(
+                content: Self.demoT(
                     "# Swift Concurrency Audit\n检查 @MainActor 隔离、Sendable 合规性与取消传递",
+                    "# Swift Concurrency Audit\n檢查 @MainActor 隔離、Sendable 合規性與取消傳遞",
                     "# Swift Concurrency Audit\nVerify @MainActor isolation, Sendable conformance, and task cancellation.",
-                    "# Swift Concurrency Audit\n@MainActor 分離・Sendable 準拠・キャンセル伝播を検証します。"
+                    "# Swift Concurrency Audit\n@MainActor 分離・Sendable 準拠・キャンセル伝播を検証します。",
+                    "# Swift Concurrency Audit\n@MainActor izolasyonunu, Sendable uyumluluğunu ve görev iptalini doğrular.",
+                    "# Swift Concurrency Audit\nKiểm tra cô lập @MainActor, tuân thủ Sendable và lan truyền hủy tác vụ.",
+                    "# Swift Concurrency Audit\n@MainActor 격리, Sendable 준수 및 작업 취소 전파를 검증합니다.",
+                    "# Swift Concurrency Audit\nVerifica isolamento @MainActor, conformidade Sendable e cancelamento de tarefas.",
+                    "# Swift Concurrency Audit\nПроверяет изоляцию @MainActor, соответствие Sendable и отмену задач.",
+                    "# Swift Concurrency Audit\nVerifica aislamiento @MainActor, conformidad Sendable y cancelación de tareas.",
+                    "# Swift Concurrency Audit\nPrüft @MainActor-Isolation, Sendable-Konformität und Task-Abbruch.",
+                    "# Swift Concurrency Audit\nVérifie l'isolation @MainActor, la conformité Sendable et l'annulation des tâches.",
+                    "# Swift Concurrency Audit\nMemverifikasi isolasi @MainActor, kepatuhan Sendable, dan pembatalan tugas.",
+                    "# Swift Concurrency Audit\nตรวจสอบการแยก @MainActor ความสอดคล้องของ Sendable และการส่งต่อการยกเลิกงาน",
+                    "# Swift Concurrency Audit\nVerifica isolamento @MainActor, conformità Sendable e cancellazione dei task.",
+                    "# Swift Concurrency Audit\nWeryfikuje izolację @MainActor, zgodność z Sendable i propagację anulowania zadań.",
+                    "# Swift Concurrency Audit\nالتحقق من عزل @MainActor وتوافق Sendable وانتشار إلغاء المهام.",
+                    "# Swift Concurrency Audit\nПеревіряє ізоляцію @MainActor, сумісність із Sendable і поширення скасування завдань.",
+                    "# Swift Concurrency Audit\nמאמת בידוד @MainActor, תאימות Sendable והתפשטות ביטול משימות.",
+                    "# Swift Concurrency Audit\nMengesahkan pengasingan @MainActor, pematuhan Sendable dan penyebaran pembatalan tugas."
                 )
             )
         ]
@@ -1651,7 +846,7 @@ public struct McpSkillsSheet: View {
 
     // MARK: - Phase 3 Helpers & Sheets
 
-    private func toggleMcp(_ name: String, enabled: Bool) {
+    func toggleMcp(_ name: String, enabled: Bool) {
         guard let url = settings.gatewayURL else { return }
         togglingMcpNames.insert(name)
         Task {
@@ -1668,11 +863,11 @@ public struct McpSkillsSheet: View {
         }
     }
 
-    private func deleteMemoryItem(_ item: MemoryRuleItem) {
+    func deleteMemoryItem(_ item: MemoryRuleItem) {
         guard let url = settings.gatewayURL else { return }
         Task {
             do {
-                let updated = try await APIClient.shared.deleteMemory(path: item.path, baseURL: url)
+                let updated = try await APIClient.shared.deleteMemory(path: item.path, item: item, baseURL: url)
                 memories = updated
             } catch {
                 actionErrorMessage = error.localizedDescription
@@ -1680,7 +875,7 @@ public struct McpSkillsSheet: View {
         }
     }
 
-    private func saveMemoryEditor() {
+    func saveMemoryEditor() {
         guard let url = settings.gatewayURL else { return }
         let title = memTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         let content = memContent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1694,6 +889,7 @@ public struct McpSkillsSheet: View {
                     title: title,
                     content: content,
                     path: editingMemory?.path,
+                    existingItem: editingMemory,
                     baseURL: url
                 )
                 memories = updated
@@ -1704,7 +900,7 @@ public struct McpSkillsSheet: View {
         }
     }
 
-    private func refreshAutomations() async {
+    func refreshAutomations() async {
         guard let url = settings.serverURL else { return }
         if let refreshed = try? await APIClient.shared.fetchAutomations(baseURL: url) {
             self.automations = refreshed.automations
@@ -1712,7 +908,7 @@ public struct McpSkillsSheet: View {
         }
     }
 
-    private func deleteAutomationItem(_ item: AutomationSidecarItem) {
+    func deleteAutomationItem(_ item: AutomationSidecarItem) {
         guard let url = settings.gatewayURL else { return }
         managingAutomationNames.insert(item.id)
         Task {
@@ -1729,29 +925,7 @@ public struct McpSkillsSheet: View {
         }
     }
 
-    private func submitCreateAutomation() {
-        guard let url = settings.gatewayURL else { return }
-        let name = newAutoName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let schedule = newAutoSchedule.trimmingCharacters(in: .whitespacesAndNewlines)
-        let prompt = newAutoPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !schedule.isEmpty, !prompt.isEmpty else { return }
-        isCreatingAutomation = true
-        Task {
-            defer { isCreatingAutomation = false }
-            do {
-                try await APIClient.shared.createAutomation(name: name, schedule: schedule, prompt: prompt, baseURL: url)
-                if let refreshed = try? await APIClient.shared.fetchAutomations(baseURL: url) {
-                    automations = refreshed.automations
-                    automationEvents = refreshed.events
-                }
-                showCreateAutomation = false
-            } catch {
-                actionErrorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private var memoryEditorSheet: some View {
+    var memoryEditorSheet: some View {
         NavigationStack {
             Form {
                 if editingMemory == nil {
@@ -1779,42 +953,6 @@ public struct McpSkillsSheet: View {
                         saveMemoryEditor()
                     }
                     .disabled(isSavingMemory || memTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || memContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
-        .presentationDetents([.medium, .large])
-    }
-
-    private var createAutomationSheet: some View {
-        NavigationStack {
-            Form {
-                Section("任务名称") {
-                    TextField("例如：daily-digest", text: $newAutoName)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                Section("Cron 调度表达式") {
-                    TextField("0 9 * * *", text: $newAutoSchedule)
-                        .font(.system(size: 14, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
-                Section("触发指令") {
-                    TextEditor(text: $newAutoPrompt)
-                        .frame(minHeight: 140)
-                }
-            }
-            .navigationTitle("新建定时任务")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showCreateAutomation = false }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(isCreatingAutomation ? String(localized: "创建中...") : String(localized: "创建")) {
-                        submitCreateAutomation()
-                    }
-                    .disabled(isCreatingAutomation || newAutoName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newAutoSchedule.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newAutoPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

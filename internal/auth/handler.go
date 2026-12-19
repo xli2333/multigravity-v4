@@ -1,9 +1,13 @@
 package auth
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"runtime"
@@ -15,7 +19,10 @@ import (
 	"antigravity-mobile/internal/e2ee"
 )
 
-const jsonBodyReadTimeout = 30 * time.Second
+const (
+	jsonBodyReadTimeout  = 30 * time.Second
+	maxAuthJSONBodyBytes = 16 * 1024
+)
 
 func setJSONReadDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(jsonBodyReadTimeout))
@@ -46,9 +53,16 @@ type PairResponse struct {
 	Endpoints      []EndpointInfo `json:"endpoints,omitempty"`
 	OS             string         `json:"os,omitempty"`
 	Platform       string         `json:"platform,omitempty"`
+	GatewayID      string         `json:"gateway_id,omitempty"`
+	GatewayName    string         `json:"gateway_name,omitempty"`
 	E2EEGatewayPub string         `json:"e2ee_gateway_pub,omitempty"`
 	E2EESalt       string         `json:"e2ee_salt,omitempty"`
 	RelayCloudURL  string         `json:"relay_cloud_url,omitempty"`
+}
+
+type lanHostRefreshFlight struct {
+	done chan struct{}
+	host string
 }
 
 // AuthHandler handles authentication and device management routes.
@@ -58,30 +72,50 @@ type AuthHandler struct {
 	pairingMgr           *PairingManager
 	host                 string
 	port                 int
+	localHTTPPort        int
 	ssl                  bool
 	lanHost              string
+	lanIPResolver        func() string
+	lanHostRefreshedAt   time.Time
+	lanRefreshFlight     *lanHostRefreshFlight
 	ddnsHost             string
+	nativeTLSPort        int
 	relayURL             string
 	cfURL                string
 	cloudMode            string // "cloudflare" (default) | "relay_v1" | "relay"
 	relayCloudURL        string // Dual-track E2EE relay URL when running alongside legacy CF tunnel
+	forceE2EE            bool   // MGY_FORCE_E2EE=1: advertise external endpoints as type="relay"
+	gatewayID            string
+	gatewayName          string
 	e2eeIdentity         *e2ee.Identity
 	onDeviceE2EEUpgraded func(allUpgraded bool)
+	onDevicePaired       func(device PairedDevice, totalDevices int)
 	policy               AuthPolicy
-	limiter              *RateLimiter // unauthenticated & admin IP rate limiter (endpoints, pair, session)
+	limiter              *RateLimiter // unauthenticated ws-ticket fallback limiter
+	endpointsLimiter     *RateLimiter // isolated limiter for GET /api/v1/auth/endpoints
+	pairLimiter          *RateLimiter // isolated limiter for POST /api/v1/auth/pair and /api/v1/e2ee/pair
+	sessionLimiter       *RateLimiter // isolated limiter for POST /api/v1/auth/session
 	wsTicketLimiter      *RateLimiter // isolated limiter for authenticated /api/v1/auth/ws-ticket
 }
 
 // NewAuthHandler creates a new AuthHandler.
 func NewAuthHandler(store *AuthStore, pairingMgr *PairingManager, host string, port int, ssl bool) *AuthHandler {
+	localHTTPPort := 0
+	if !ssl && port > 0 {
+		localHTTPPort = port
+	}
 	return &AuthHandler{
-		store:           store,
-		pairingMgr:      pairingMgr,
-		limiter:         NewRateLimiter(),
-		wsTicketLimiter: NewRateLimiter(),
-		host:            host,
-		port:            port,
-		ssl:             ssl,
+		store:            store,
+		pairingMgr:       pairingMgr,
+		limiter:          NewRateLimiter(),
+		endpointsLimiter: NewRateLimiter(),
+		pairLimiter:      NewRateLimiter(),
+		sessionLimiter:   NewRateLimiter(),
+		wsTicketLimiter:  NewRateLimiter(),
+		host:             host,
+		port:             port,
+		localHTTPPort:    localHTTPPort,
+		ssl:              ssl,
 	}
 }
 
@@ -93,6 +127,15 @@ func (h *AuthHandler) Close() {
 	if h.limiter != nil {
 		h.limiter.Close()
 	}
+	if h.endpointsLimiter != nil {
+		h.endpointsLimiter.Close()
+	}
+	if h.pairLimiter != nil {
+		h.pairLimiter.Close()
+	}
+	if h.sessionLimiter != nil {
+		h.sessionLimiter.Close()
+	}
 	if h.wsTicketLimiter != nil {
 		h.wsTicketLimiter.Close()
 	}
@@ -103,7 +146,290 @@ func (h *AuthHandler) SetEndpoints(lanHost, ddnsHost string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.lanHost = strings.TrimSpace(lanHost)
+	h.lanHostRefreshedAt = time.Now()
 	h.ddnsHost = strings.TrimSpace(ddnsHost)
+}
+
+// SetLANIPResolver registers an optional live LAN IPv4 detector so long-running gateways
+// refresh their advertised LAN address automatically after DHCP renewals or Wi-Fi/Ethernet switches.
+func (h *AuthHandler) SetLANIPResolver(fn func() string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.lanIPResolver = fn
+	h.lanHostRefreshedAt = time.Now()
+}
+
+const lanHostRefreshTTL = 15 * time.Second
+
+func (h *AuthHandler) resolveLANHost() string {
+	h.mu.RLock()
+	lanHost := h.lanHost
+	resolver := h.lanIPResolver
+	refreshedAt := h.lanHostRefreshedAt
+	h.mu.RUnlock()
+
+	if resolver == nil || time.Since(refreshedAt) < lanHostRefreshTTL {
+		return lanHost
+	}
+
+	h.mu.Lock()
+	if h.lanIPResolver == nil || time.Since(h.lanHostRefreshedAt) < lanHostRefreshTTL {
+		cur := h.lanHost
+		h.mu.Unlock()
+		return cur
+	}
+	if flight := h.lanRefreshFlight; flight != nil {
+		h.mu.Unlock()
+		<-flight.done
+		return flight.host
+	}
+	flight := &lanHostRefreshFlight{done: make(chan struct{})}
+	h.lanRefreshFlight = flight
+	resolver = h.lanIPResolver
+	h.mu.Unlock()
+
+	var resolvedHost string
+	defer func() {
+		flight.host = resolvedHost
+		h.mu.Lock()
+		if h.lanRefreshFlight == flight {
+			h.lanRefreshFlight = nil
+		}
+		h.mu.Unlock()
+		close(flight.done)
+	}()
+
+	detected := strings.TrimSpace(resolver())
+	h.mu.Lock()
+	h.lanHostRefreshedAt = time.Now()
+	if detected != "" && detected != "127.0.0.1" && !strings.EqualFold(detected, "localhost") {
+		h.lanHost = detected
+	}
+	resolvedHost = h.lanHost
+	h.mu.Unlock()
+	return resolvedHost
+}
+
+// LANURL returns the gateway's current cleartext LAN HTTP URL (e.g. "http://192.168.50.9:58900")
+// for authenticated client self-healing, or "" when LAN HTTP is unavailable (e.g. standalone self-TLS).
+func (h *AuthHandler) LANURL() string {
+	lanHost := h.resolveLANHost()
+	h.mu.RLock()
+	host := h.host
+	port := h.port
+	localHTTPPort := h.localHTTPPort
+	ssl := h.ssl
+	cfURL := h.cfURL
+	dualRelayURL := h.relayCloudURL
+	h.mu.RUnlock()
+
+	if isPlaceholderCustomMgyURL(cfURL) {
+		cfURL = ""
+	}
+	if ssl && cfURL == "" && dualRelayURL == "" {
+		return ""
+	}
+	lan := lanHost
+	if lan == "" && !strings.Contains(host, ":") && host != "" && host != "127.0.0.1" && host != "localhost" && !strings.Contains(host, ".") {
+		lan = host
+	}
+	if lan == "" || lan == "127.0.0.1" || strings.EqualFold(lan, "localhost") {
+		return ""
+	}
+	lanPort := localHTTPPort
+	if lanPort <= 0 {
+		lanPort = port
+		if ssl && port == 443 {
+			lanPort = 58900
+		}
+	}
+	if lanPort <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("http://%s:%d", lan, lanPort)
+}
+
+// SetNativeTLSPort records the gateway's optional native HTTPS listener port (e.g. 58943)
+// so DDNS/custom-domain pairing endpoints default to it when no explicit port is given.
+func (h *AuthHandler) SetNativeTLSPort(port int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if port > 0 && port <= 65535 {
+		h.nativeTLSPort = port
+	} else {
+		h.nativeTLSPort = 0
+	}
+}
+
+func isPlaceholderCustomMgyURL(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err == nil && u.Hostname() != "" {
+		return strings.EqualFold(u.Hostname(), "custom.mgy")
+	}
+	return strings.EqualFold(strings.Trim(trimmed, "[]"), "custom.mgy")
+}
+
+func isPrivateOrLocalOrTailscaleHost(host string) bool {
+	clean := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if clean == "" {
+		return false
+	}
+	if clean == "localhost" || strings.HasSuffix(clean, ".local") || clean == "ts.net" || strings.HasSuffix(clean, ".ts.net") {
+		return true
+	}
+	if idx := strings.IndexByte(clean, '%'); idx >= 0 {
+		clean = clean[:idx]
+	}
+	ip := net.ParseIP(clean)
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsPrivate() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		// RFC 6598 CGNAT 100.64.0.0/10 (Tailscale)
+		if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			return true
+		}
+		return false
+	}
+	// Tailscale IPv6 fd7a:115c:a1e0::/48 is already ULA (IsPrivate() == true), kept explicit for clarity.
+	return strings.HasPrefix(clean, "fd7a:115c:a1e0:")
+}
+
+// ResolveCustomDomainEndpoint normalizes a user-configured DDNS / custom domain input
+// (such as "mgy.example.com", "https://mgy.example.com", "mgy.example.com:8443", or "[2408:...]:58943")
+// into a concrete (host, port, ssl, fullURL) endpoint.
+//
+// Because iOS ATS and Android cleartext policies reject plain HTTP to public hosts,
+// bare public domains default to HTTPS on:
+//  1. explicit :port in raw (if provided),
+//  2. nativeTLSPort (when gateway native TLS is active, e.g. 58943),
+//  3. localPort (only when localSSL is already true),
+//  4. 443 (standard HTTPS reverse proxy / Cloudflare Tunnel fronting localhost:58900).
+func ResolveCustomDomainEndpoint(raw string, localPort int, localSSL bool, nativeTLSPort int) (host string, port int, ssl bool, fullURL string, ok bool) {
+	working := strings.TrimSpace(raw)
+	if working == "" {
+		return "", 0, false, "", false
+	}
+
+	explicitHTTP := false
+	explicitHTTPS := false
+	lower := strings.ToLower(working)
+	if strings.HasPrefix(lower, "https://") {
+		explicitHTTPS = true
+		working = working[len("https://"):]
+	} else if strings.HasPrefix(lower, "http://") {
+		explicitHTTP = true
+		working = working[len("http://"):]
+	}
+	if cut := strings.IndexAny(working, "/?#"); cut >= 0 {
+		working = working[:cut]
+	}
+	working = strings.TrimSpace(working)
+	if working == "" {
+		return "", 0, false, "", false
+	}
+
+	explicitPort := 0
+	if strings.HasPrefix(working, "[") {
+		if end := strings.IndexByte(working, ']'); end > 1 {
+			host = strings.TrimSpace(working[1:end])
+			tail := strings.TrimSpace(working[end+1:])
+			if strings.HasPrefix(tail, ":") {
+				if p, err := strconv.Atoi(tail[1:]); err == nil && p > 0 && p <= 65535 {
+					explicitPort = p
+				}
+			}
+		} else {
+			host = strings.Trim(working, "[]")
+		}
+	} else if strings.Count(working, ":") == 1 {
+		if h, pStr, err := net.SplitHostPort(working); err == nil {
+			if p, pErr := strconv.Atoi(pStr); pErr == nil && p > 0 && p <= 65535 {
+				host = strings.TrimSpace(h)
+				explicitPort = p
+			} else {
+				host = working
+			}
+		} else {
+			host = working
+		}
+	} else {
+		host = working
+	}
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return "", 0, false, "", false
+	}
+
+	isPrivate := isPrivateOrLocalOrTailscaleHost(host)
+	switch {
+	case explicitHTTP:
+		ssl = false
+		if explicitPort > 0 {
+			port = explicitPort
+		} else if isPrivate && localPort > 0 {
+			port = localPort
+		} else {
+			port = 80
+		}
+	case explicitHTTPS:
+		ssl = true
+		if explicitPort > 0 {
+			port = explicitPort
+		} else {
+			port = 443
+		}
+	default:
+		if isPrivate {
+			ssl = localSSL
+			if explicitPort > 0 {
+				port = explicitPort
+			} else if localPort > 0 {
+				port = localPort
+			} else {
+				port = 58900
+			}
+		} else {
+			ssl = true
+			switch {
+			case explicitPort > 0:
+				port = explicitPort
+			case nativeTLSPort > 0:
+				port = nativeTLSPort
+			case localSSL && localPort > 0:
+				port = localPort
+			default:
+				port = 443
+			}
+		}
+	}
+
+	fullURL = formatPairingDisplayURL(host, port, ssl)
+	return host, port, ssl, fullURL, true
+}
+
+func formatCustomDomainParam(host string, port int, ssl bool) string {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return ""
+	}
+	if !strings.HasPrefix(h, "[") && strings.Count(h, ":") >= 2 {
+		h = "[" + h + "]"
+	}
+	if ssl && port > 0 && port != 443 {
+		return fmt.Sprintf("%s:%d", h, port)
+	}
+	if !ssl && port > 0 && port != 80 && port != 58900 {
+		return fmt.Sprintf("%s:%d", h, port)
+	}
+	return h
 }
 
 // SetRelayURL sets the cloud relay URL (e.g. from embedded FRP tunnel) for pairing responses.
@@ -144,6 +470,21 @@ func (h *AuthHandler) SetE2EEIdentity(id *e2ee.Identity) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.e2eeIdentity = id
+	if id != nil && h.gatewayID == "" {
+		h.gatewayID = id.GatewayID()
+	}
+}
+
+// SetGatewayIdentity configures the stable gateway_id and human-readable gateway_name returned on pairing.
+func (h *AuthHandler) SetGatewayIdentity(gatewayID, gatewayName string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if strings.TrimSpace(gatewayID) != "" {
+		h.gatewayID = strings.TrimSpace(gatewayID)
+	}
+	if strings.TrimSpace(gatewayName) != "" {
+		h.gatewayName = strings.TrimSpace(gatewayName)
+	}
 }
 
 // E2EEIdentity returns the configured E2EE identity, if any.
@@ -164,6 +505,21 @@ func (h *AuthHandler) E2EEPubKey() string {
 	return id.PublicKeyB64()
 }
 
+// SetForceE2EE configures whether non-LAN external endpoints (DDNS/reverse proxy/Cloudflare)
+// should be advertised as E2EE-required ("relay") endpoints to paired clients.
+func (h *AuthHandler) SetForceE2EE(enabled bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.forceE2EE = enabled
+}
+
+// ForceE2EE reports whether forced E2EE mode is active.
+func (h *AuthHandler) ForceE2EE() bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.forceE2EE
+}
+
 // SetDualTrackRelayURL registers an E2EE relay_v1 HTTPS URL running in parallel with a legacy Cloudflare Tunnel.
 // Only E2EE-ready devices receive this URL; legacy un-upgraded clients keep receiving the legacy Cloudflare URL.
 func (h *AuthHandler) SetDualTrackRelayURL(u string) {
@@ -177,6 +533,13 @@ func (h *AuthHandler) DualTrackRelayURL() string {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.relayCloudURL
+}
+
+// SetOnDevicePaired registers an optional callback invoked asynchronously after a device completes pairing.
+func (h *AuthHandler) SetOnDevicePaired(fn func(device PairedDevice, totalDevices int)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.onDevicePaired = fn
 }
 
 // SetOnDeviceE2EEUpgraded registers a callback fired whenever a paired device completes E2EE key negotiation.
@@ -216,8 +579,13 @@ func (h *AuthHandler) requestDeviceE2EEReady(r *http.Request) bool {
 	if e2ee.IsRelayTransport(r.Context()) {
 		return true
 	}
-	if dev, ok := DeviceFromContext(r.Context()); ok && dev != nil && dev.E2EEReady {
-		return true
+	if dev, ok := DeviceFromContext(r.Context()); ok && dev != nil {
+		if dev.E2EEReady {
+			return true
+		}
+		if dev.DeviceID != "" && dev.DeviceID != "admin-local" && !strings.HasPrefix(dev.DeviceID, "lan-") {
+			return false
+		}
 	}
 	if token := ExtractToken(r); token != "" && h.store != nil {
 		if dev, ok := h.store.ValidateToken(token); ok && dev != nil && dev.E2EEReady {
@@ -288,17 +656,24 @@ func (h *AuthHandler) GetEndpoints() []EndpointInfo {
 // GetEndpointsForDevice returns candidate endpoint URLs tailored to the client's E2EE readiness.
 // When dual-track relay_v1 is active, E2EE-ready devices receive the relay_v1 endpoint first.
 func (h *AuthHandler) GetEndpointsForDevice(e2eeReady bool) []EndpointInfo {
+	lanHost := h.resolveLANHost()
 	h.mu.RLock()
 	host := h.host
 	port := h.port
+	localHTTPPort := h.localHTTPPort
 	ssl := h.ssl
-	lanHost := h.lanHost
 	ddnsHost := h.ddnsHost
+	nativeTLSPort := h.nativeTLSPort
 	relayURL := h.relayURL
 	cfURL := h.cfURL
 	cloudMode := h.cloudMode
 	dualRelayURL := h.relayCloudURL
+	forceE2EE := h.forceE2EE
 	h.mu.RUnlock()
+
+	if isPlaceholderCustomMgyURL(cfURL) {
+		cfURL = ""
+	}
 
 	if e2eeReady && dualRelayURL != "" {
 		cfURL = dualRelayURL
@@ -314,28 +689,42 @@ func (h *AuthHandler) GetEndpointsForDevice(e2eeReady bool) []EndpointInfo {
 	// 1. Managed Cloud Tunnel (Cloudflare or future relay_v1 HTTPS domain) - Top Priority
 	if cfURL != "" {
 		epType := "cloudflare"
-		if cloudMode == "relay_v1" || cloudMode == "relay" {
+		if cloudMode == "relay_v1" || cloudMode == "relay" || forceE2EE {
 			epType = "relay"
 		}
 		endpoints = append(endpoints, EndpointInfo{
 			Type: epType,
 			URL:  cfURL,
 		})
+		if ddnsHost != "" {
+			if _, _, dSSL, dURL, ok := ResolveCustomDomainEndpoint(ddnsHost, port, ssl, nativeTLSPort); ok && dSSL && !strings.EqualFold(dURL, cfURL) {
+				ddnsType := "ddns"
+				if forceE2EE {
+					ddnsType = "relay"
+				}
+				endpoints = append(endpoints, EndpointInfo{
+					Type: ddnsType,
+					URL:  dURL,
+				})
+			}
+		}
 		lan := lanHost
 		if lan == "" && !strings.Contains(host, ":") && host != "" && host != "127.0.0.1" && host != "localhost" && !strings.Contains(host, ".") {
 			lan = host
 		}
 		if lan != "" {
-			lanPort := port
-			if ssl && port == 443 {
-				lanPort = 58900
+			lanPort := localHTTPPort
+			if lanPort <= 0 {
+				lanPort = port
+				if ssl && port == 443 {
+					lanPort = 58900
+				}
 			}
 			endpoints = append(endpoints, EndpointInfo{
 				Type: "lan",
 				URL:  fmt.Sprintf("http://%s:%d", lan, lanPort),
 			})
 		}
-		// On the Cloudflare branch, DDNS and legacy FRP relays are retired.
 		return endpoints
 	}
 
@@ -346,9 +735,12 @@ func (h *AuthHandler) GetEndpointsForDevice(e2eeReady bool) []EndpointInfo {
 			lan = host
 		}
 		if lan != "" {
-			lanPort := port
-			if ssl && port == 443 {
-				lanPort = 58900
+			lanPort := localHTTPPort
+			if lanPort <= 0 {
+				lanPort = port
+				if ssl && port == 443 {
+					lanPort = 58900
+				}
 			}
 			endpoints = append(endpoints, EndpointInfo{
 				Type: "lan",
@@ -359,9 +751,17 @@ func (h *AuthHandler) GetEndpointsForDevice(e2eeReady bool) []EndpointInfo {
 
 	// 3. DDNS / Custom Domain
 	if ddnsHost != "" {
+		ddnsType := "ddns"
+		if forceE2EE {
+			ddnsType = "relay"
+		}
+		ddnsURL := fmt.Sprintf("%s%s:%d", scheme, ddnsHost, port)
+		if _, _, _, resolvedURL, ok := ResolveCustomDomainEndpoint(ddnsHost, port, ssl, nativeTLSPort); ok {
+			ddnsURL = resolvedURL
+		}
 		endpoints = append(endpoints, EndpointInfo{
-			Type: "ddns",
-			URL:  fmt.Sprintf("%s%s:%d", scheme, ddnsHost, port),
+			Type: ddnsType,
+			URL:  ddnsURL,
 		})
 	}
 
@@ -407,10 +807,11 @@ func (h *AuthHandler) HandleEndpoints(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// SEC-AUDIT M-5: Rate limit endpoints polling to prevent network scanning
+	// SEC-AUDIT M-5: Rate limit endpoints polling in its own isolated bucket map so
+	// high-frequency /endpoints traffic can never exhaust /pair or /session quota.
 	clientIP := ExtractClientIP(r)
 	rateKey := RateLimitKeyIP(clientIP)
-	if h.limiter != nil && !h.limiter.Allow("endpoints:"+rateKey, 60, time.Minute) {
+	if h.endpointsLimiter != nil && !h.endpointsLimiter.Allow("endpoints:"+rateKey, 60, time.Minute) {
 		w.Header().Set("Retry-After", "60")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -425,21 +826,24 @@ func (h *AuthHandler) HandleEndpoints(w http.ResponseWriter, r *http.Request) {
 	if cloudURL != "" && authed {
 		w.Header().Set("X-Antigravity-Cloud-URL", cloudURL)
 	}
+	if lanURL := h.LANURL(); lanURL != "" && authed {
+		w.Header().Set("X-Antigravity-Lan-URL", lanURL)
+	}
 
 	allEndpoints := h.GetEndpointsForDevice(e2eeReady)
-	// SEC-AUDIT M-5: If the request comes from an external public IP (via proxy/tunnel)
+	// SEC-AUDIT M-5: If the request comes from an external public IP, reverse proxy/tunnel, or relay
 	// and caller is not authenticated, redact private LAN endpoints to avoid leaking internal topology.
-	isExternal := IsProxiedRequest(r)
-	if isExternal && cloudURL != "" && !authed {
-		var safeEndpoints []EndpointInfo
+	isExternal := IsProxiedRequest(r) ||
+		e2ee.IsRelayTransport(r.Context()) ||
+		(!IsLoopbackAddr(r.RemoteAddr) && !IsPrivateLANAddr(r.RemoteAddr))
+	if isExternal && !authed {
+		safeEndpoints := make([]EndpointInfo, 0, len(allEndpoints))
 		for _, ep := range allEndpoints {
 			if ep.Type != "lan" {
 				safeEndpoints = append(safeEndpoints, ep)
 			}
 		}
-		if len(safeEndpoints) > 0 {
-			allEndpoints = safeEndpoints
-		}
+		allEndpoints = safeEndpoints
 	}
 
 	json.NewEncoder(w).Encode(map[string]interface{}{
@@ -450,6 +854,9 @@ func (h *AuthHandler) HandleEndpoints(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *AuthHandler) isAuthenticated(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	if h.isAuthorizedAdmin(r) {
 		return true
 	}
@@ -458,7 +865,13 @@ func (h *AuthHandler) isAuthenticated(r *http.Request) bool {
 		return false
 	}
 	device, ok := h.store.ValidateToken(token)
-	return ok && device != nil
+	if !ok || device == nil {
+		return false
+	}
+	if e2eeDevID := e2ee.DecryptedDeviceID(r.Context()); e2eeDevID != "" && device.DeviceID != e2eeDevID {
+		return false
+	}
+	return true
 }
 
 // requestIsHTTPS reports whether the client reached us over HTTPS (directly or via a TLS-terminating
@@ -475,6 +888,16 @@ func requestIsHTTPS(r *http.Request) bool {
 // genuine localhost, trusted LAN (when enabled), the admin token, or a valid paired-device token.
 // It lets whitelisted HTML entry points decide between serving the app and a pairing page.
 func (h *AuthHandler) RequestAuthorized(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
+	if dev, ok := DeviceFromContext(r.Context()); ok && dev != nil && dev.DeviceID != "" {
+		return e2eeDevID == "" || dev.DeviceID == e2eeDevID
+	}
+	if e2eeDevID != "" {
+		return h.hasValidToken(r)
+	}
 	policy := h.getPolicy()
 	proxied := IsProxiedRequest(r)
 	if AuthDisabledRequested() && !policy.TunnelEnabled && policy.ListenLoopback && IsLoopbackAddr(r.RemoteAddr) && !proxied {
@@ -490,15 +913,40 @@ func (h *AuthHandler) RequestAuthorized(r *http.Request) bool {
 }
 
 func (h *AuthHandler) hasValidToken(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
 	token := ExtractToken(r)
 	if token == "" {
 		return false
 	}
-	if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
-		return true
+	e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
+	if e2eeDevID == "" && !e2ee.IsRelayTransport(r.Context()) {
+		if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
+			return true
+		}
 	}
 	device, ok := h.store.ValidateToken(token)
-	return ok && device != nil
+	if !ok || device == nil {
+		return false
+	}
+	if e2eeDevID != "" && device.DeviceID != e2eeDevID {
+		return false
+	}
+	return true
+}
+
+func (h *AuthHandler) allowPairAttempt(r *http.Request) bool {
+	if h.pairLimiter == nil {
+		return true
+	}
+	clientIP := ExtractClientIP(r)
+	rateKey := RateLimitKeyIP(clientIP)
+	if !h.pairLimiter.Allow("pair:global", 40, time.Minute) || !h.pairLimiter.Allow("pair:"+rateKey, 8, time.Minute) {
+		auditWarn("RATE_LIMIT", "action", "pair", "ip", clientIP, "subnet", rateKey)
+		return false
+	}
+	return true
 }
 
 // HandlePair handles POST /api/v1/auth/pair.
@@ -509,8 +957,17 @@ func (h *AuthHandler) HandlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	setJSONReadDeadline(w)
 
+	// Enforce rate limit BEFORE decoding untrusted JSON body so malformed/oversized payloads cannot bypass throttling.
+	if !h.allowPairAttempt(r) {
+		w.Header().Set("Retry-After", "60")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		json.NewEncoder(w).Encode(map[string]string{"error": "too many pairing attempts"})
+		return
+	}
+
 	var req PairRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxAuthJSONBodyBytes)).Decode(&req); err != nil {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid json body"})
@@ -548,6 +1005,14 @@ func (h *AuthHandler) HandlePair(w http.ResponseWriter, r *http.Request) {
 // It runs the exact same rate limiting, pairing code validation, and device credential issuance
 // as HandlePair, while deriving the persistent per-device E2EE key directly from clientPubB64.
 func (h *AuthHandler) PairFromEncryptedPayload(rawBody []byte, clientPubB64 string, r *http.Request) ([]byte, string, int, error) {
+	if !h.allowPairAttempt(r) {
+		errJSON, _ := json.Marshal(map[string]string{"error": "too many pairing attempts"})
+		return errJSON, "", http.StatusTooManyRequests, nil
+	}
+	if len(rawBody) > maxAuthJSONBodyBytes {
+		errJSON, _ := json.Marshal(map[string]string{"error": "invalid json body"})
+		return errJSON, "", http.StatusBadRequest, nil
+	}
 	var req PairRequest
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		errJSON, _ := json.Marshal(map[string]string{"error": "invalid json body"})
@@ -566,25 +1031,23 @@ func (h *AuthHandler) PairFromEncryptedPayload(rawBody []byte, clientPubB64 stri
 }
 
 func (h *AuthHandler) executePair(req PairRequest, envelopeClientPub string, r *http.Request) (PairResponse, int, string, bool) {
-	clientIP := ExtractClientIP(r)
-	rateKey := RateLimitKeyIP(clientIP)
-	if h.limiter != nil {
-		if !h.limiter.Allow("pair:global", 40, time.Minute) || !h.limiter.Allow("pair:"+rateKey, 8, time.Minute) {
-			auditWarn("RATE_LIMIT", "action", "pair", "ip", clientIP, "subnet", rateKey)
-			return PairResponse{}, http.StatusTooManyRequests, "too many pairing attempts", true
-		}
-	}
-
 	req.PairingCode = strings.TrimSpace(req.PairingCode)
 	if req.PairingCode == "" {
 		return PairResponse{}, http.StatusBadRequest, "pairing_code is required", false
 	}
 
 	// Validate and consume code immediately (prevent replay)
-	if !h.pairingMgr.ValidateAndConsume(req.PairingCode) {
+	consumedSession, ok := h.pairingMgr.ValidateAndConsumeSession(req.PairingCode)
+	if !ok {
 		auditWarn("PAIR_FAILURE", "reason", "invalid_or_expired_code", "ip", CleanIP(r.RemoteAddr))
 		return PairResponse{}, http.StatusUnauthorized, "invalid or expired pairing code", false
 	}
+	pairedOK := false
+	defer func() {
+		if !pairedOK && consumedSession != nil {
+			h.pairingMgr.MarkSessionFailed(consumedSession.SessionID)
+		}
+	}()
 
 	deviceID, deviceToken, err := GenerateDeviceCredentials()
 	if err != nil {
@@ -640,7 +1103,15 @@ func (h *AuthHandler) executePair(req PairRequest, envelopeClientPub string, r *
 	id := h.e2eeIdentity
 	dualRelayURL := h.relayCloudURL
 	upgradeCb := h.onDeviceE2EEUpgraded
+	pairCb := h.onDevicePaired
+	gwID := h.gatewayID
+	gwName := h.gatewayName
 	h.mu.RUnlock()
+	if gwID == "" && id != nil {
+		gwID = id.GatewayID()
+	}
+	resp.GatewayID = gwID
+	resp.GatewayName = gwName
 
 	if clientPub != "" && id != nil {
 		if shared, eErr := id.ECDH(clientPub); eErr == nil {
@@ -661,7 +1132,22 @@ func (h *AuthHandler) executePair(req PairRequest, envelopeClientPub string, r *
 		return PairResponse{}, http.StatusInternalServerError, "failed to persist device", false
 	}
 
+	pairedOK = true
+	if consumedSession != nil {
+		h.pairingMgr.MarkSessionPaired(consumedSession.SessionID, PairedDeviceSummary{
+			DeviceID:   device.DeviceID,
+			DeviceName: device.DeviceName,
+			Platform:   device.Platform,
+			PairedAt:   now.UTC(),
+			E2EEReady:  device.E2EEReady,
+		})
+	}
+
 	resp.Endpoints = h.GetEndpointsForDevice(device.E2EEReady)
+	if pairCb != nil {
+		totalDevices := len(h.store.ListDevices())
+		go pairCb(device, totalDevices)
+	}
 	if device.E2EEReady && upgradeCb != nil {
 		allUpgraded := !h.store.HasLegacyNonE2EEDevices()
 		go upgradeCb(allUpgraded)
@@ -722,7 +1208,7 @@ func (h *AuthHandler) HandleE2EEUpgrade(w http.ResponseWriter, r *http.Request) 
 	var req struct {
 		ClientPub string `json:"client_pub"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.ClientPub) == "" {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxAuthJSONBodyBytes)).Decode(&req); err != nil || strings.TrimSpace(req.ClientPub) == "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		json.NewEncoder(w).Encode(map[string]string{"error": "client_pub is required"})
@@ -804,9 +1290,28 @@ func (h *AuthHandler) HandleLogout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
 	var removedID string
 	if token := ExtractToken(r); token != "" {
+		if e2eeDevID != "" {
+			if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
+				auditWarn("AUTH_FAILURE", "action", "logout", "reason", "e2ee_device_mismatch", "e2ee_device", e2eeDevID, "auth_device", "admin-local", "ip", CleanIP(r.RemoteAddr))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Mgy-Error", "invalid_auth")
+				w.WriteHeader(http.StatusUnauthorized)
+				json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
+				return
+			}
+		}
 		if dev, ok := h.store.ValidateToken(token); ok && dev != nil {
+			if e2eeDevID != "" && dev.DeviceID != e2eeDevID {
+				auditWarn("AUTH_FAILURE", "action", "logout", "reason", "e2ee_device_mismatch", "e2ee_device", e2eeDevID, "auth_device", dev.DeviceID, "ip", CleanIP(r.RemoteAddr))
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("X-Mgy-Error", "invalid_auth")
+				w.WriteHeader(http.StatusUnauthorized)
+				json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
+				return
+			}
 			removedID = dev.DeviceID
 			_ = h.store.RemoveDevice(dev.DeviceID)
 			auditInfo("LOGOUT_UNPAIR_SUCCESS", "device_id", dev.DeviceID, "ip", CleanIP(r.RemoteAddr))
@@ -845,7 +1350,7 @@ func (h *AuthHandler) HandleUnpair(w http.ResponseWriter, r *http.Request) {
 		DeviceID string `json:"device_id"`
 	}
 	if r.Body != nil {
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		_ = json.NewDecoder(io.LimitReader(r.Body, maxAuthJSONBodyBytes)).Decode(&req)
 	}
 	targetID := strings.TrimSpace(req.DeviceID)
 	if targetID == "" {
@@ -879,7 +1384,8 @@ func (h *AuthHandler) HandleUnpair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if hasCookie && targetID == "" {
+	e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
+	if e2eeDevID == "" && !e2ee.IsRelayTransport(r.Context()) && hasCookie && targetID == "" {
 		if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
 			clearDeviceCookie(w, r)
 			w.Header().Set("Content-Type", "application/json")
@@ -888,6 +1394,17 @@ func (h *AuthHandler) HandleUnpair(w http.ResponseWriter, r *http.Request) {
 				"status":    "unpaired",
 				"device_id": "admin-local",
 			})
+			return
+		}
+	}
+
+	if e2eeDevID != "" {
+		if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
+			auditWarn("AUTH_FAILURE", "action", "unpair", "reason", "e2ee_device_mismatch", "e2ee_device", e2eeDevID, "auth_device", "admin-local", "ip", CleanIP(r.RemoteAddr))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Mgy-Error", "invalid_auth")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
 			return
 		}
 	}
@@ -901,6 +1418,15 @@ func (h *AuthHandler) HandleUnpair(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusUnauthorized)
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid or expired token"})
+		return
+	}
+
+	if e2eeDevID != "" && device.DeviceID != e2eeDevID {
+		auditWarn("AUTH_FAILURE", "action", "unpair", "reason", "e2ee_device_mismatch", "e2ee_device", e2eeDevID, "auth_device", device.DeviceID, "ip", CleanIP(r.RemoteAddr))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Mgy-Error", "invalid_auth")
+		w.WriteHeader(http.StatusUnauthorized)
+		json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
 		return
 	}
 
@@ -983,8 +1509,12 @@ func (h *AuthHandler) HandleDevices(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := h.store.RemoveDevice(targetID); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrDeviceNotFound) {
+				status = http.StatusNotFound
+			}
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusNotFound)
+			w.WriteHeader(status)
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
 		}
@@ -1010,7 +1540,7 @@ func (h *AuthHandler) HandleNewPairingSession(w http.ResponseWriter, r *http.Req
 
 	clientIP := ExtractClientIP(r)
 	rateKey := RateLimitKeyIP(clientIP)
-	if h.limiter != nil && !h.limiter.Allow("session:"+rateKey, 5, time.Minute) {
+	if h.sessionLimiter != nil && !h.sessionLimiter.Allow("session:"+rateKey, 5, time.Minute) {
 		auditWarn("RATE_LIMIT", "action", "session", "ip", clientIP, "subnet", rateKey)
 		w.Header().Set("Retry-After", "60")
 		w.Header().Set("Content-Type", "application/json")
@@ -1036,20 +1566,31 @@ func (h *AuthHandler) HandleNewPairingSession(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	lanHost := h.resolveLANHost()
 	h.mu.RLock()
-	lanHost := h.lanHost
 	primaryHost := h.host
 	port := h.port
+	localHTTPPort := h.localHTTPPort
 	ssl := h.ssl
 	cfURL := h.cfURL
 	origDDNSHost := h.ddnsHost
 	origRelayURL := h.relayURL
+	nativeTLSPort := h.nativeTLSPort
 	h.mu.RUnlock()
+	if isPlaceholderCustomMgyURL(cfURL) {
+		cfURL = ""
+	}
 	relayHost := parseRelayHostname(origRelayURL, cfURL)
 
 	var ddnsHost string
+	var lanPort int
 	if cfURL != "" {
 		if u, err := url.Parse(cfURL); err == nil && u.Hostname() != "" {
+			if localHTTPPort > 0 {
+				lanPort = localHTTPPort
+			} else if !ssl && port > 0 {
+				lanPort = port
+			}
 			primaryHost = u.Hostname()
 			port = 443
 			ssl = true
@@ -1058,16 +1599,35 @@ func (h *AuthHandler) HandleNewPairingSession(w http.ResponseWriter, r *http.Req
 					port = p
 				}
 			}
-			// Retain LAN host for dual-routing URI so mobile can pair over Wi-Fi or Cloudflare
+			// Retain LAN host for dual-routing URI so mobile can pair over Wi-Fi or cloud tunnel.
 			relayHost = ""
 			ddnsHost = ""
+			if origDDNSHost != "" {
+				if dHost, dPort, dSSL, _, ok := ResolveCustomDomainEndpoint(origDDNSHost, lanPort, false, nativeTLSPort); ok && dSSL && !strings.EqualFold(dHost, primaryHost) {
+					ddnsHost = formatCustomDomainParam(dHost, dPort, dSSL)
+				}
+			}
 		}
 	} else if ssl {
 		// Cert is issued for DDNS_HOST only; IP literals fail iOS ATS/trust.
 		lanHost = ""
 		ddnsHost = origDDNSHost
-	} else {
-		ddnsHost = origDDNSHost
+	} else if origDDNSHost != "" {
+		// Custom domain / DDNS fronting local HTTP gateway (e.g. reverse proxy on 443 or native TLS on 58943):
+		// promote the public HTTPS domain to primary host while keeping LAN as a fast Wi-Fi candidate.
+		if dHost, dPort, dSSL, _, ok := ResolveCustomDomainEndpoint(origDDNSHost, port, ssl, nativeTLSPort); ok && dSSL {
+			if localHTTPPort > 0 {
+				lanPort = localHTTPPort
+			} else {
+				lanPort = port
+			}
+			primaryHost = dHost
+			port = dPort
+			ssl = true
+			ddnsHost = ""
+		} else {
+			ddnsHost = origDDNSHost
+		}
 	}
 
 	uri := GenerateMultiHostPairingURI(MultiHostPairingParams{
@@ -1076,37 +1636,66 @@ func (h *AuthHandler) HandleNewPairingSession(w http.ResponseWriter, r *http.Req
 		Code:        session.Code,
 		SSL:         ssl,
 		LANHost:     lanHost,
+		LANPort:     lanPort,
 		DDNSHost:    ddnsHost,
 		RelayHost:   relayHost,
 		E2EEPubKey:  h.E2EEPubKey(),
 	})
 
+	quiet := isQuietPairingRequest(r)
+
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
+		"session_id": session.SessionID,
 		"code":       session.Code,
 		"expires_at": session.ExpiresAt,
 		"uri":        uri,
+		"endpoints":  h.GetEndpointsForDevice(h.E2EEPubKey() != ""),
 	})
 
-	// Also print QR code to gateway console/log
-	var extraHosts []string
-	if lanHost != "" && lanHost != primaryHost {
-		extraHosts = append(extraHosts, lanHost)
+	// Print the exact same pairing URI to gateway console/log unless the caller requested quiet mode
+	// (e.g. `mgy pair --json` from desktop companion wrappers).
+	if !quiet {
+		PrintRawPairingQRCode(session.Code, uri)
 	}
-	if cfURL == "" {
-		if ddnsHost != "" && ddnsHost != primaryHost {
-			extraHosts = append(extraHosts, ddnsHost)
+}
+
+// WaitPairingSession blocks until sessionID is paired, expires, or ctx is canceled.
+func (h *AuthHandler) WaitPairingSession(ctx context.Context, sessionID string) (PairingSessionOutcome, bool) {
+	if h == nil || h.pairingMgr == nil {
+		return PairingSessionOutcome{}, false
+	}
+	return h.pairingMgr.WaitSession(ctx, sessionID)
+}
+
+func isQuietPairingRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("quiet"))) {
+	case "1", "true", "yes":
+		return true
+	}
+	if r.Body != nil && r.ContentLength != 0 {
+		var body struct {
+			Quiet bool `json:"quiet"`
 		}
-		if relayHost != "" && relayHost != primaryHost {
-			extraHosts = append(extraHosts, relayHost)
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err == nil && body.Quiet {
+			return true
 		}
 	}
-	PrintPairingQRCode(primaryHost, port, session.Code, ssl, extraHosts...)
+	return false
 }
 
 // isAuthorizedAdmin checks if the request carries a valid admin token,
-// or is genuinely from localhost (not behind a reverse proxy or tunnel).
+// or is genuinely from localhost (not behind a reverse proxy, tunnel, relay, or E2EE envelope).
 func (h *AuthHandler) isAuthorizedAdmin(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if e2ee.IsRelayTransport(r.Context()) || e2ee.IsE2EEDecrypted(r.Context()) {
+		return false
+	}
 	adminToken := strings.TrimSpace(GetAdminToken())
 	if adminToken != "" {
 		// Query-string admin tokens are rejected (they leak via logs/Referer).
@@ -1143,9 +1732,12 @@ func (h *AuthHandler) HandleWSTicket(w http.ResponseWriter, r *http.Request) {
 	policy := h.getPolicy()
 	proxied := IsProxiedRequest(r)
 
+	e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
+	isGuestBearer := strings.HasPrefix(BearerToken(r), GuestTokenPrefix) || strings.HasPrefix(e2eeDevID, GuestDevicePrefix)
 	// Check if genuinely from localhost (no pairing required) or trusted LAN, gated by
-	// ImplicitTrustRequestOK and !IsProxiedRequest to defeat DNS rebinding, CSRF, and reverse-proxy spoofing.
-	implicitOK := ImplicitTrustRequestOK(r)
+	// ImplicitTrustRequestOK, !IsProxiedRequest, and no relay/E2EE outer envelope to defeat
+	// DNS rebinding, CSRF, reverse-proxy spoofing, and E2EE identity escalation.
+	implicitOK := ImplicitTrustRequestOK(r) && e2eeDevID == "" && !e2ee.IsRelayTransport(r.Context()) && !isGuestBearer
 	isLocalhost := implicitOK && IsLoopbackAddr(r.RemoteAddr) && !proxied
 	isTrustedLAN := implicitOK && policy.TrustLAN && IsPrivateLANAddr(r.RemoteAddr) && !proxied
 
@@ -1206,7 +1798,40 @@ func (h *AuthHandler) HandleWSTicket(w http.ResponseWriter, r *http.Request) {
 
 	var issueDeviceID string
 	if adminTok := GetAdminToken(); adminTok != "" && ConstantTimeTokenEquals(token, adminTok) {
+		if e2eeDevID != "" || e2ee.IsRelayTransport(r.Context()) {
+			auditWarn("AUTH_FAILURE", "action", "issue_wsticket", "reason", "e2ee_admin_token_rejected", "e2ee_device", e2eeDevID, "ip", CleanIP(r.RemoteAddr))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Mgy-Error", "invalid_auth")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
+			return
+		}
 		issueDeviceID = "admin-local"
+	} else if strings.HasPrefix(token, GuestTokenPrefix) {
+		sh, reason := h.store.GuestShares().ValidateGuestToken(token)
+		if sh == nil {
+			auditWarn("AUTH_FAILURE", "action", "issue_wsticket", "reason", "invalid_guest_token", "ip", CleanIP(r.RemoteAddr))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: invalid or revoked share token"})
+			return
+		}
+		if reason == "share_expired" || sh.Status != GuestShareStatusActive {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Mgy-Error", "share_expired")
+			w.WriteHeader(http.StatusGone)
+			json.NewEncoder(w).Encode(map[string]string{"error": "share_expired", "status": GuestShareStatusExpired})
+			return
+		}
+		if e2eeDevID != "" && sh.GuestDeviceID != e2eeDevID {
+			auditWarn("AUTH_FAILURE", "action", "issue_wsticket", "reason", "e2ee_guest_mismatch", "e2ee_device", e2eeDevID, "guest_device", sh.GuestDeviceID, "ip", CleanIP(r.RemoteAddr))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Mgy-Error", "invalid_auth")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE guest identity"})
+			return
+		}
+		issueDeviceID = sh.GuestDeviceID
 	} else {
 		dev, ok := h.store.ValidateToken(token)
 		if !ok || dev == nil {
@@ -1221,6 +1846,14 @@ func (h *AuthHandler) HandleWSTicket(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: invalid token"})
+			return
+		}
+		if e2eeDevID != "" && dev.DeviceID != e2eeDevID {
+			auditWarn("AUTH_FAILURE", "action", "issue_wsticket", "reason", "e2ee_device_mismatch", "e2ee_device", e2eeDevID, "auth_device", dev.DeviceID, "ip", CleanIP(r.RemoteAddr))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Mgy-Error", "invalid_auth")
+			w.WriteHeader(http.StatusUnauthorized)
+			json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: credential does not match E2EE device identity"})
 			return
 		}
 		issueDeviceID = dev.DeviceID

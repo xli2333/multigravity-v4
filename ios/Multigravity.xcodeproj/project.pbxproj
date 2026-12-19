@@ -11,6 +11,7 @@
 		A10000012F42C01000EDA5E9 /* ActivityExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000022F42C01000EDA5E9 /* ActivityExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B10000012F42C01000EDA5E9 /* MultigravityWatch.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B10000022F42C01000EDA5E9 /* MultigravityWatch.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B20000012F42C01000EDA5E9 /* MultigravityWatchWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = B20000022F42C01000EDA5E9 /* MultigravityWatchWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C10000012F42C01000EDA5E9 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C10000022F42C01000EDA5E9 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -35,6 +36,13 @@
 			remoteGlobalIDString = B20000042F42C01000EDA5E9;
 			remoteInfo = MultigravityWatchWidgets;
 		};
+		C10000032F42C01000EDA5E9 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 3756FE0C2F42C00F00EDA5E9 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C10000042F42C01000EDA5E9;
+			remoteInfo = ShareExtension;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -45,6 +53,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				A10000012F42C01000EDA5E9 /* ActivityExtension.appex in Embed Foundation Extensions */,
+				C10000012F42C01000EDA5E9 /* ShareExtension.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -78,6 +87,7 @@
 		A10000022F42C01000EDA5E9 /* ActivityExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ActivityExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		B10000022F42C01000EDA5E9 /* MultigravityWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MultigravityWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		B20000022F42C01000EDA5E9 /* MultigravityWatchWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = MultigravityWatchWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		C10000022F42C01000EDA5E9 /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -99,6 +109,11 @@
 		B20000062F42C01000EDA5E9 /* MultigravityWatchWidgets */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			path = MultigravityWatchWidgets;
+			sourceTree = "<group>";
+		};
+		C10000062F42C01000EDA5E9 /* ShareExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShareExtension;
 			sourceTree = "<group>";
 		};
 /* End PBXFileSystemSynchronizedRootGroup section */
@@ -133,6 +148,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C10000072F42C01000EDA5E9 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -141,6 +163,7 @@
 			children = (
 				3756FE162F42C01000EDA5E9 /* Multigravity */,
 				A10000062F42C01000EDA5E9 /* ActivityExtension */,
+				C10000062F42C01000EDA5E9 /* ShareExtension */,
 				B10000062F42C01000EDA5E9 /* MultigravityWatch */,
 				B20000062F42C01000EDA5E9 /* MultigravityWatchWidgets */,
 				3756FE152F42C01000EDA5E9 /* Products */,
@@ -152,6 +175,7 @@
 			children = (
 				3756FE142F42C01000EDA5E9 /* Multigravity.app */,
 				A10000022F42C01000EDA5E9 /* ActivityExtension.appex */,
+				C10000022F42C01000EDA5E9 /* ShareExtension.appex */,
 				B10000022F42C01000EDA5E9 /* MultigravityWatch.app */,
 				B20000022F42C01000EDA5E9 /* MultigravityWatchWidgets.appex */,
 			);
@@ -175,6 +199,7 @@
 			);
 			dependencies = (
 				A10000082F42C01000EDA5E9 /* PBXTargetDependency */,
+				C10000082F42C01000EDA5E9 /* PBXTargetDependency */,
 				B10000082F42C01000EDA5E9 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
@@ -256,6 +281,28 @@
 			productReference = B20000022F42C01000EDA5E9 /* MultigravityWatchWidgets.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		C10000042F42C01000EDA5E9 /* ShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C10000092F42C01000EDA5E9 /* Build configuration list for PBXNativeTarget "ShareExtension" */;
+			buildPhases = (
+				C100000A2F42C01000EDA5E9 /* Sources */,
+				C10000072F42C01000EDA5E9 /* Frameworks */,
+				C100000B2F42C01000EDA5E9 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C10000062F42C01000EDA5E9 /* ShareExtension */,
+			);
+			name = ShareExtension;
+			packageProductDependencies = (
+			);
+			productName = ShareExtension;
+			productReference = C10000022F42C01000EDA5E9 /* ShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -276,6 +323,9 @@
 						CreatedOnToolsVersion = 26.2;
 					};
 					B20000042F42C01000EDA5E9 = {
+						CreatedOnToolsVersion = 26.2;
+					};
+					C10000042F42C01000EDA5E9 = {
 						CreatedOnToolsVersion = 26.2;
 					};
 				};
@@ -301,6 +351,7 @@
 			targets = (
 				3756FE132F42C01000EDA5E9 /* Multigravity */,
 				A10000042F42C01000EDA5E9 /* ActivityExtension */,
+				C10000042F42C01000EDA5E9 /* ShareExtension */,
 				B10000042F42C01000EDA5E9 /* MultigravityWatch */,
 				B20000042F42C01000EDA5E9 /* MultigravityWatchWidgets */,
 			);
@@ -330,6 +381,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		B200000B2F42C01000EDA5E9 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C100000B2F42C01000EDA5E9 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -367,6 +425,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C100000A2F42C01000EDA5E9 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -385,6 +450,11 @@
 			target = B20000042F42C01000EDA5E9 /* MultigravityWatchWidgets */;
 			targetProxy = B20000032F42C01000EDA5E9 /* PBXContainerItemProxy */;
 		};
+		C10000082F42C01000EDA5E9 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C10000042F42C01000EDA5E9 /* ShareExtension */;
+			targetProxy = C10000032F42C01000EDA5E9 /* PBXContainerItemProxy */;
+		};
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
@@ -392,6 +462,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				APP_BUNDLE_ID_BASE = com.ghsaimo.antigravity;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -458,6 +529,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				APP_BUNDLE_ID_BASE = com.ghsaimo.antigravity;
 				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
 				CLANG_ANALYZER_NONNULL = YES;
 				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
@@ -521,7 +593,7 @@
 				CODE_SIGN_ENTITLEMENTS = Multigravity/Multigravity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -531,7 +603,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -552,7 +624,7 @@
 				CODE_SIGN_ENTITLEMENTS = Multigravity/Multigravity.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -562,7 +634,7 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -580,7 +652,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = ActivityExtension/ActivityExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -591,7 +663,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.ActivityExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -612,7 +684,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = ActivityExtension/ActivityExtension.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -623,7 +695,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.ActivityExtension;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
@@ -646,7 +718,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = MultigravityWatch/MultigravityWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -655,7 +727,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -681,7 +753,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = MultigravityWatch/MultigravityWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -690,7 +762,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -713,7 +785,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = MultigravityWatchWidgets/MultigravityWatchWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -723,7 +795,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.watchkitapp.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -747,7 +819,7 @@
 				CLANG_ENABLE_MODULES = YES;
 				CODE_SIGN_ENTITLEMENTS = MultigravityWatchWidgets/MultigravityWatchWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 411;
+				CURRENT_PROJECT_VERSION = 412;
 				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -757,7 +829,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 4.0.11;
+				MARKETING_VERSION = 4.0.12;
 				PRODUCT_BUNDLE_IDENTIFIER = com.ghsaimo.antigravity.watchkitapp.widgets;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
@@ -772,6 +844,72 @@
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 4;
 				WATCHOS_DEPLOYMENT_TARGET = 10.6;
+			};
+			name = Release;
+		};
+		C100000C2F42C01000EDA5E9 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 412;
+				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "ShareExtension-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 4.0.12;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_ID_BASE).ShareExtension";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG SHARE_EXTENSION $(inherited)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C100000D2F42C01000EDA5E9 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CLANG_ENABLE_MODULES = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 412;
+				DEVELOPMENT_TEAM = 7ZW5X4CFNP;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = "ShareExtension-Info.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 4.0.12;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(APP_BUNDLE_ID_BASE).ShareExtension";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "SHARE_EXTENSION $(inherited)";
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -819,6 +957,15 @@
 			buildConfigurations = (
 				B200000C2F42C01000EDA5E9 /* Debug */,
 				B200000D2F42C01000EDA5E9 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		C10000092F42C01000EDA5E9 /* Build configuration list for PBXNativeTarget "ShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C100000C2F42C01000EDA5E9 /* Debug */,
+				C100000D2F42C01000EDA5E9 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

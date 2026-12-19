@@ -69,10 +69,12 @@ type upstreamAgentStateUpdate struct {
 	} `json:"update"`
 }
 
-// pendingMessagesCacheEntry stores cached queued messages for a cascade.
+// pendingMessagesCacheEntry stores cached queued (WHEN_IDLE) and immediate (NEXT_INVOCATION)
+// pending agent messages for a cascade.
 type pendingMessagesCacheEntry struct {
-	fetchedAt time.Time
-	messages  []QueuedMessageItem
+	fetchedAt         time.Time
+	messages          []QueuedMessageItem
+	immediateMessages []QueuedMessageItem
 }
 
 const maxPendingCacheEntries = 512
@@ -241,6 +243,8 @@ func encodeConnectEnvelope(data []byte) []byte {
 	return buf
 }
 
+const maxConnectEnvelopeBytes = 64 * 1024 * 1024
+
 // readConnectEnvelope reads a single Connect streaming envelope.
 func readConnectEnvelope(r io.Reader) (byte, []byte, error) {
 	header := make([]byte, 5)
@@ -249,7 +253,7 @@ func readConnectEnvelope(r io.Reader) (byte, []byte, error) {
 	}
 	flag := header[0]
 	length := binary.BigEndian.Uint32(header[1:5])
-	if length > 10*1024*1024 {
+	if length > maxConnectEnvelopeBytes {
 		return 0, nil, fmt.Errorf("connect envelope too large: %d bytes", length)
 	}
 	body := make([]byte, length)
@@ -390,37 +394,33 @@ func extractQueuedMessageText(pam upstreamAgentMessage) string {
 		}
 
 		// 2. Try structured JSON schemas (Protobuf-ES Step schema & ProtoJSON UserInput schema) in a single pass
+		type queuedInputItem struct {
+			Text  string `json:"text"`
+			Chunk *struct {
+				Case  string `json:"case"`
+				Value string `json:"value"`
+			} `json:"chunk"`
+			Item *struct {
+				SlashCommand *struct {
+					Info *struct {
+						Name string `json:"name"`
+					} `json:"info"`
+				} `json:"slashCommand"`
+			} `json:"item"`
+		}
 		var combined struct {
 			Step struct {
 				Case  string `json:"case"`
 				Value struct {
-					Items []struct {
-						Text  string `json:"text"`
-						Chunk *struct {
-							Case  string `json:"case"`
-							Value string `json:"value"`
-						} `json:"chunk"`
-					} `json:"items"`
+					Items []queuedInputItem `json:"items"`
 				} `json:"value"`
 			} `json:"step"`
 			UserInput struct {
-				UserResponse string `json:"userResponse"`
-				Response     string `json:"response"`
-				Items        []struct {
-					Text  string `json:"text"`
-					Chunk *struct {
-						Case  string `json:"case"`
-						Value string `json:"value"`
-					} `json:"chunk"`
-				} `json:"items"`
+				UserResponse string            `json:"userResponse"`
+				Response     string            `json:"response"`
+				Items        []queuedInputItem `json:"items"`
 			} `json:"userInput"`
-			Items []struct {
-				Text  string `json:"text"`
-				Chunk *struct {
-					Case  string `json:"case"`
-					Value string `json:"value"`
-				} `json:"chunk"`
-			} `json:"items"`
+			Items []queuedInputItem `json:"items"`
 		}
 		if err := json.Unmarshal(raw, &combined); err == nil {
 			if strings.TrimSpace(combined.UserInput.UserResponse) != "" {
@@ -430,28 +430,27 @@ func extractQueuedMessageText(pam upstreamAgentMessage) string {
 				return strings.TrimSpace(combined.UserInput.Response)
 			}
 
+			appendQueuedItems := func(b *strings.Builder, items []queuedInputItem) {
+				for _, it := range items {
+					if it.Item != nil && it.Item.SlashCommand != nil && it.Item.SlashCommand.Info != nil {
+						if name := strings.TrimPrefix(strings.TrimSpace(it.Item.SlashCommand.Info.Name), "/"); name != "" {
+							b.WriteString("/")
+							b.WriteString(name)
+							continue
+						}
+					}
+					if it.Text != "" {
+						b.WriteString(it.Text)
+					} else if it.Chunk != nil && it.Chunk.Value != "" {
+						b.WriteString(it.Chunk.Value)
+					}
+				}
+			}
+
 			var b strings.Builder
-			for _, it := range combined.Step.Value.Items {
-				if it.Text != "" {
-					b.WriteString(it.Text)
-				} else if it.Chunk != nil && it.Chunk.Value != "" {
-					b.WriteString(it.Chunk.Value)
-				}
-			}
-			for _, it := range combined.UserInput.Items {
-				if it.Text != "" {
-					b.WriteString(it.Text)
-				} else if it.Chunk != nil && it.Chunk.Value != "" {
-					b.WriteString(it.Chunk.Value)
-				}
-			}
-			for _, it := range combined.Items {
-				if it.Text != "" {
-					b.WriteString(it.Text)
-				} else if it.Chunk != nil && it.Chunk.Value != "" {
-					b.WriteString(it.Chunk.Value)
-				}
-			}
+			appendQueuedItems(&b, combined.Step.Value.Items)
+			appendQueuedItems(&b, combined.UserInput.Items)
+			appendQueuedItems(&b, combined.Items)
 			if t := strings.TrimSpace(b.String()); t != "" {
 				return t
 			}
@@ -639,6 +638,7 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 						Thumbnail  string `json:"thumbnail"`
 						InlineData string `json:"inlineData"`
 						URI        string `json:"uri"`
+						MimeType   string `json:"mimeType"`
 					} `json:"media"`
 					Images []struct {
 						Base64Data string `json:"base64Data"`
@@ -650,6 +650,7 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 					Thumbnail  string `json:"thumbnail"`
 					InlineData string `json:"inlineData"`
 					URI        string `json:"uri"`
+					MimeType   string `json:"mimeType"`
 				} `json:"media"`
 				Images []struct {
 					Base64Data string `json:"base64Data"`
@@ -659,6 +660,7 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 				Thumbnail  string `json:"thumbnail"`
 				InlineData string `json:"inlineData"`
 				URI        string `json:"uri"`
+				MimeType   string `json:"mimeType"`
 			} `json:"media"`
 			Images []struct {
 				Base64Data string `json:"base64Data"`
@@ -670,10 +672,10 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 			for _, m := range structured.Step.Value.Media {
 				if m.Thumbnail != "" {
 					addMedia(m.Thumbnail)
-				} else if m.InlineData != "" {
+				} else if m.InlineData != "" && (m.MimeType == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.MimeType)), "image/")) {
 					addMedia(m.InlineData)
 				}
-				if m.URI != "" && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
+				if m.URI != "" && isQueuedImageMedia(m.MimeType, m.URI) && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
 					addImageURL(m.URI)
 				}
 			}
@@ -686,10 +688,10 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 			for _, m := range structured.UserInput.Media {
 				if m.Thumbnail != "" {
 					addMedia(m.Thumbnail)
-				} else if m.InlineData != "" {
+				} else if m.InlineData != "" && (m.MimeType == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.MimeType)), "image/")) {
 					addMedia(m.InlineData)
 				}
-				if m.URI != "" && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
+				if m.URI != "" && isQueuedImageMedia(m.MimeType, m.URI) && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
 					addImageURL(m.URI)
 				}
 			}
@@ -702,10 +704,10 @@ func extractQueuedMessageMedia(pam upstreamAgentMessage) ([]string, []string) {
 			for _, m := range structured.Media {
 				if m.Thumbnail != "" {
 					addMedia(m.Thumbnail)
-				} else if m.InlineData != "" {
+				} else if m.InlineData != "" && (m.MimeType == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.MimeType)), "image/")) {
 					addMedia(m.InlineData)
 				}
-				if m.URI != "" && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
+				if m.URI != "" && isQueuedImageMedia(m.MimeType, m.URI) && (strings.HasPrefix(m.URI, "http://") || strings.HasPrefix(m.URI, "https://")) {
 					addImageURL(m.URI)
 				}
 			}
@@ -732,14 +734,17 @@ func findMediaInGenericMap(m map[string]interface{}, mediaList *[]string, imageU
 	if mediaArr, ok := m["media"].([]interface{}); ok {
 		for _, item := range mediaArr {
 			if itemMap, ok := item.(map[string]interface{}); ok {
+				mt, _ := itemMap["mimeType"].(string)
 				if thumb, ok := itemMap["thumbnail"].(string); ok && thumb != "" && !seenMedia[thumb] {
 					seenMedia[thumb] = true
 					*mediaList = append(*mediaList, thumb)
 				} else if inline, ok := itemMap["inlineData"].(string); ok && inline != "" && !seenMedia[inline] {
-					seenMedia[inline] = true
-					*mediaList = append(*mediaList, inline)
+					if mt == "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(mt)), "image/") {
+						seenMedia[inline] = true
+						*mediaList = append(*mediaList, inline)
+					}
 				}
-				if uri, ok := itemMap["uri"].(string); ok && uri != "" && !seenURL[uri] {
+				if uri, ok := itemMap["uri"].(string); ok && uri != "" && isQueuedImageMedia(mt, uri) && !seenURL[uri] {
 					seenURL[uri] = true
 					*imageURLs = append(*imageURLs, uri)
 				}
@@ -763,10 +768,12 @@ func findMediaInGenericMap(m map[string]interface{}, mediaList *[]string, imageU
 	}
 }
 
-// parseAgentStateQueuedMessages parses QueuedMessageItem list from upstreamAgentStateUpdate.
-func parseAgentStateQueuedMessages(state *upstreamAgentStateUpdate) []QueuedMessageItem {
+// parseAgentStatePendingMessages splits upstreamAgentStateUpdate pendingAgentMessages into
+// WHEN_IDLE queued items (shown in the queue card) and NEXT_INVOCATION immediate items
+// (rendered inline at the bottom of the conversation timeline until absorbed into trajectory steps).
+func parseAgentStatePendingMessages(state *upstreamAgentStateUpdate) (queued []QueuedMessageItem, immediate []QueuedMessageItem) {
 	if state == nil {
-		return []QueuedMessageItem{}
+		return []QueuedMessageItem{}, nil
 	}
 
 	var rawList []upstreamAgentMessage
@@ -776,12 +783,14 @@ func parseAgentStateQueuedMessages(state *upstreamAgentStateUpdate) []QueuedMess
 		rawList = state.Update.PendingAgentMessages
 	}
 
-	items := make([]QueuedMessageItem, 0, len(rawList))
+	queued = make([]QueuedMessageItem, 0, len(rawList))
 	for _, pam := range rawList {
 		if isInternalAgentMessage(pam.HideFromUser, pam.Sender, pam.SourceMetadata, pam.Content) {
 			continue
 		}
-		if !isQueuedDeliveryStrategy(pam.DeliveryStrategy) {
+		isImm := isForceImmediateStrategyValue(pam.DeliveryStrategy)
+		isQ := !isImm && isQueuedDeliveryStrategy(pam.DeliveryStrategy)
+		if !isQ && !isImm {
 			continue
 		}
 		text := extractQueuedMessageText(pam)
@@ -789,23 +798,34 @@ func parseAgentStateQueuedMessages(state *upstreamAgentStateUpdate) []QueuedMess
 		if (text == "" && len(media) == 0 && len(imageUrls) == 0) || isInternalAgentMessage(false, "", nil, text) {
 			continue
 		}
-		createdAt := parseAgentMessageTimestamp(pam.Timestamp)
-		items = append(items, QueuedMessageItem{
+		item := QueuedMessageItem{
 			ID:              pam.ID,
 			Text:            text,
 			ClientMessageID: extractQueuedClientMessageID(pam),
-			CreatedAt:       createdAt,
-			Media:     media,
-			ImageURLs: imageUrls,
-		})
+			CreatedAt:       parseAgentMessageTimestamp(pam.Timestamp),
+			Media:           media,
+			ImageURLs:       imageUrls,
+		}
+		if isImm {
+			immediate = append(immediate, item)
+		} else {
+			queued = append(queued, item)
+		}
 	}
-	return items
+	return queued, immediate
 }
 
-// fetchUpstreamPendingMessages connects to StreamAgentStateUpdates and reads the initial agent state snapshot.
-func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token string) ([]QueuedMessageItem, error) {
+// parseAgentStateQueuedMessages parses QueuedMessageItem list from upstreamAgentStateUpdate.
+func parseAgentStateQueuedMessages(state *upstreamAgentStateUpdate) []QueuedMessageItem {
+	queued, _ := parseAgentStatePendingMessages(state)
+	return queued
+}
+
+// fetchUpstreamPendingMessagesPair connects to StreamAgentStateUpdates and reads both queued (WHEN_IDLE)
+// and pending immediate (NEXT_INVOCATION) messages from the initial agent state snapshot.
+func (p *Proxy) fetchUpstreamPendingMessagesPair(cascadeID string, port int, token string) ([]QueuedMessageItem, []QueuedMessageItem, error) {
 	if cascadeID == "" || port <= 0 {
-		return []QueuedMessageItem{}, nil
+		return []QueuedMessageItem{}, nil, nil
 	}
 
 	reqPayload := map[string]interface{}{
@@ -818,7 +838,6 @@ func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token s
 	}
 
 	buf := GetSmallBuffer()
-	defer PutSmallBuffer(buf)
 
 	// Reserve 5 bytes for Connect frame header
 	var header [5]byte
@@ -826,19 +845,22 @@ func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token s
 	buf.Write(header[:])
 
 	if err := json.NewEncoder(buf).Encode(reqPayload); err != nil {
-		return nil, err
+		PutSmallBuffer(buf)
+		return nil, nil, err
 	}
 	payloadLen := buf.Len() - 5
 	binary.BigEndian.PutUint32(buf.Bytes()[1:5], uint32(payloadLen))
+	payload := append([]byte(nil), buf.Bytes()...)
+	PutSmallBuffer(buf)
 
 	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(buf.Bytes()))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	httpReq.Header.Set("Content-Type", "application/connect+json")
@@ -849,31 +871,255 @@ func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token s
 
 	resp, err := p.shortClient.Do(httpReq)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("StreamAgentStateUpdates returned %d: %s", resp.StatusCode, string(b))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, nil, fmt.Errorf("StreamAgentStateUpdates returned %d: %s", resp.StatusCode, string(b))
 	}
 
 	flag, body, err := readConnectEnvelope(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read Connect frame from StreamAgentStateUpdates: %w", err)
+		return nil, nil, fmt.Errorf("failed to read Connect frame from StreamAgentStateUpdates: %w", err)
 	}
 	if flag != 0 {
 		// Flag 2 indicates end of stream without data
-		return []QueuedMessageItem{}, nil
+		return []QueuedMessageItem{}, nil, nil
 	}
 
 	var state upstreamAgentStateUpdate
 	if err := json.Unmarshal(body, &state); err != nil {
-		return nil, fmt.Errorf("failed to decode AgentStateUpdate: %w", err)
+		return nil, nil, fmt.Errorf("failed to decode AgentStateUpdate: %w", err)
 	}
 
-	items := parseAgentStateQueuedMessages(&state)
-	return items, nil
+	queued, immediate := parseAgentStatePendingMessages(&state)
+	return queued, immediate, nil
+}
+
+// fetchUpstreamPendingMessages connects to StreamAgentStateUpdates and reads the initial agent state snapshot.
+func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token string) ([]QueuedMessageItem, error) {
+	queued, _, err := p.fetchUpstreamPendingMessagesPair(cascadeID, port, token)
+	return queued, err
+}
+
+// PeekCachedPendingImmediateMessages returns cached NEXT_INVOCATION pending user messages without I/O.
+func (p *Proxy) PeekCachedPendingImmediateMessages(cascadeID string) []QueuedMessageItem {
+	if cascadeID == "" {
+		return nil
+	}
+	pendingCacheMu.RLock()
+	entry, ok := pendingCache[cascadeID]
+	var out []QueuedMessageItem
+	if ok && entry != nil && len(entry.immediateMessages) > 0 {
+		out = append(out, entry.immediateMessages...)
+	}
+	pendingCacheMu.RUnlock()
+	return out
+}
+
+// extractPendingImmediateFromTrajectory extracts NEXT_INVOCATION user messages embedded directly in
+// GetCascadeTrajectory's pendingAgentMessages list.
+func extractPendingImmediateFromTrajectory(rawResp *upstreamTrajectoryResp) []QueuedMessageItem {
+	if rawResp == nil || len(rawResp.PendingAgentMessages) == 0 {
+		return nil
+	}
+	var out []QueuedMessageItem
+	for _, pam := range rawResp.PendingAgentMessages {
+		if isInternalAgentMessage(pam.HideFromUser, pam.Sender, pam.SourceMetadata, pam.Content) {
+			continue
+		}
+		if !isForceImmediateStrategyValue(pam.DeliveryStrategy) {
+			continue
+		}
+		uMsg := upstreamAgentMessage{
+			ID:               pam.ID,
+			Sender:           pam.Sender,
+			Timestamp:        pam.Timestamp,
+			HideFromUser:     pam.HideFromUser,
+			Content:          pam.Content,
+			StepPayload:      pam.StepPayload,
+			DeliveryStrategy: pam.DeliveryStrategy,
+			SourceMetadata:   pam.SourceMetadata,
+		}
+		text := extractQueuedMessageText(uMsg)
+		media, imageUrls := extractQueuedMessageMedia(uMsg)
+		if (text == "" && len(media) == 0 && len(imageUrls) == 0) || isInternalAgentMessage(false, "", nil, text) {
+			continue
+		}
+		out = append(out, QueuedMessageItem{
+			ID:              pam.ID,
+			Text:            text,
+			ClientMessageID: extractQueuedClientMessageID(uMsg),
+			CreatedAt:       parseAgentMessageTimestamp(pam.Timestamp),
+			Media:           media,
+			ImageURLs:       imageUrls,
+		})
+	}
+	return out
+}
+
+// AppendPendingImmediateUserMessages appends in-flight NEXT_INVOCATION user messages that have not yet
+// landed in trajectory.steps to the tail of allMessages (matching Desktop's czd() inline rendering)
+// without mutating the caller's underlying cached slice.
+func (p *Proxy) AppendPendingImmediateUserMessages(cascadeID string, rawResp *upstreamTrajectoryResp, steps []TrajectoryStep, allMessages []CascadeMessageItem) []CascadeMessageItem {
+	cachedImm := p.PeekCachedPendingImmediateMessages(cascadeID)
+	trajImm := extractPendingImmediateFromTrajectory(rawResp)
+	if len(cachedImm) == 0 && len(trajImm) == 0 {
+		return allMessages
+	}
+
+	combined := make([]QueuedMessageItem, 0, len(cachedImm)+len(trajImm))
+	seenID := make(map[string]bool, len(cachedImm)+len(trajImm))
+	seenCID := make(map[string]bool, len(cachedImm)+len(trajImm))
+	for _, src := range [][]QueuedMessageItem{cachedImm, trajImm} {
+		for _, item := range src {
+			if item.ID != "" && seenID[item.ID] {
+				continue
+			}
+			cid := strings.TrimSpace(item.ClientMessageID)
+			if cid != "" && seenCID[cid] {
+				continue
+			}
+			if item.ID != "" {
+				seenID[item.ID] = true
+			}
+			if cid != "" {
+				seenCID[cid] = true
+			}
+			combined = append(combined, item)
+		}
+	}
+	if len(combined) == 0 {
+		return allMessages
+	}
+
+	// Build latest user step createdAt and recent user turns for deduplication (mirrors Desktop czd()).
+	var latestUserStepTime time.Time
+	knownCIDs := make(map[string]bool)
+	recentNormTexts := make(map[string]bool)
+	userTurnSeen := 0
+	for i := len(allMessages) - 1; i >= 0; i-- {
+		m := allMessages[i]
+		if m.Type != "user" {
+			continue
+		}
+		if cid := strings.TrimSpace(m.ClientMessageID); cid != "" {
+			knownCIDs[cid] = true
+		}
+		if userTurnSeen < 4 {
+			body, _ := splitAttachmentBlockFromText(m.Text)
+			if norm := normalizeTextForComparison(body); norm != "" {
+				recentNormTexts[norm] = true
+			}
+			if normFull := normalizeTextForComparison(m.Text); normFull != "" {
+				recentNormTexts[normFull] = true
+			}
+			userTurnSeen++
+		}
+		if latestUserStepTime.IsZero() && m.Timestamp != "" {
+			if parsed, err := time.Parse(time.RFC3339, m.Timestamp); err == nil {
+				latestUserStepTime = parsed
+			}
+		}
+	}
+	for i := len(steps) - 1; i >= 0; i-- {
+		s := steps[i]
+		if s.Type != "CORTEX_STEP_TYPE_USER_INPUT" {
+			continue
+		}
+		if s.UserInput != nil {
+			if cid := strings.TrimSpace(s.UserInput.ResolvedClientMessageID()); cid != "" {
+				knownCIDs[cid] = true
+			}
+		}
+		if latestUserStepTime.IsZero() && s.Metadata.CreatedAt != "" {
+			if parsed, err := time.Parse(time.RFC3339, s.Metadata.CreatedAt); err == nil {
+				latestUserStepTime = parsed
+			}
+		}
+	}
+
+	var toAppend []CascadeMessageItem
+	for idx, item := range combined {
+		cid := strings.TrimSpace(item.ClientMessageID)
+		if cid != "" && knownCIDs[cid] {
+			continue
+		}
+		if !latestUserStepTime.IsZero() && item.CreatedAt != "" {
+			if itemTime, err := time.Parse(time.RFC3339, item.CreatedAt); err == nil {
+				if !itemTime.After(latestUserStepTime) {
+					continue
+				}
+			}
+		}
+		body, _ := splitAttachmentBlockFromText(item.Text)
+		norm := normalizeTextForComparison(body)
+		if norm == "" {
+			norm = normalizeTextForComparison(item.Text)
+		}
+		if cid == "" && norm != "" && recentNormTexts[norm] {
+			continue
+		}
+		idSuffix := strings.TrimSpace(item.ID)
+		if idSuffix == "" {
+			idSuffix = cid
+		}
+		if idSuffix == "" {
+			idSuffix = fmt.Sprintf("%d", idx)
+		}
+		toAppend = append(toAppend, CascadeMessageItem{
+			ID:              "pending-imm-" + idSuffix,
+			Type:            "user",
+			Role:            "user",
+			Text:            item.Text,
+			Content:         item.Text,
+			Media:           item.Media,
+			ImageURLs:       item.ImageURLs,
+			Timestamp:       item.CreatedAt,
+			ClientMessageID: cid,
+		})
+	}
+	if len(toAppend) == 0 {
+		return allMessages
+	}
+	out := make([]CascadeMessageItem, 0, len(allMessages)+len(toAppend))
+	out = append(out, allMessages...)
+	out = append(out, toAppend...)
+	return out
+}
+
+// PeekCachedPendingMessages returns cached queued messages immediately without blocking on upstream RPC.
+func (p *Proxy) PeekCachedPendingMessages(cascadeID string) ([]QueuedMessageItem, bool) {
+	if cascadeID == "" {
+		return nil, false
+	}
+	pendingCacheMu.RLock()
+	entry, ok := pendingCache[cascadeID]
+	if ok && entry != nil {
+		cached := filterTombstonedMessages(cascadeID, entry.messages)
+		pendingCacheMu.RUnlock()
+		return cached, true
+	}
+	pendingCacheMu.RUnlock()
+	return nil, false
+}
+
+// peekCachedPendingMessages returns currently cached queued messages for cascadeID without triggering network I/O.
+func (p *Proxy) peekCachedPendingMessages(cascadeID string) ([]QueuedMessageItem, bool) {
+	if cascadeID == "" {
+		return nil, false
+	}
+	pendingCacheMu.RLock()
+	entry, ok := pendingCache[cascadeID]
+	if ok && entry != nil && (time.Since(entry.fetchedAt) < 2*time.Minute || (p != nil && p.agentStateHub.IsLive(cascadeID))) {
+		cached := filterTombstonedMessages(cascadeID, entry.messages)
+		pendingCacheMu.RUnlock()
+		return cached, true
+	}
+	pendingCacheMu.RUnlock()
+	return nil, false
 }
 
 // GetCachedOrFetchPendingMessages returns cached queued messages if fresh, or queries upstream language_server.
@@ -892,7 +1138,7 @@ func (p *Proxy) GetCachedOrFetchPendingMessages(cascadeID string, port int, toke
 	pendingCacheMu.RUnlock()
 
 	items, err := pendingFlights.do(cascadeID, func() ([]QueuedMessageItem, error) {
-		res, fetchErr := p.fetchUpstreamPendingMessages(cascadeID, port, token)
+		res, imm, fetchErr := p.fetchUpstreamPendingMessagesPair(cascadeID, port, token)
 		if fetchErr == nil {
 			now := time.Now()
 			pendingCacheMu.Lock()
@@ -910,8 +1156,9 @@ func (p *Proxy) GetCachedOrFetchPendingMessages(cascadeID string, port int, toke
 				}
 			}
 			pendingCache[cascadeID] = &pendingMessagesCacheEntry{
-				fetchedAt: now,
-				messages:  res,
+				fetchedAt:         now,
+				messages:          res,
+				immediateMessages: imm,
 			}
 			pendingCacheMu.Unlock()
 		}
@@ -977,21 +1224,23 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 	}
 
 	type userTurnInfo struct {
-		ID        string
-		Text      string
-		NormText  string
-		HasMedia  bool
-		CreatedAt time.Time
+		ID              string
+		Text            string
+		NormText        string
+		ClientMessageID string
+		HasMedia        bool
+		CreatedAt       time.Time
 	}
 
 	var userTurns []userTurnInfo
 	for _, msg := range allMessages {
 		if msg.Type == "user" {
 			userTurns = append(userTurns, userTurnInfo{
-				ID:       msg.ID,
-				Text:     msg.Text,
-				NormText: normalizeTextForComparison(msg.Text),
-				HasMedia: len(msg.Media) > 0 || len(msg.ImageURLs) > 0,
+				ID:              msg.ID,
+				Text:            msg.Text,
+				NormText:        normalizeTextForComparison(msg.Text),
+				ClientMessageID: strings.TrimSpace(msg.ClientMessageID),
+				HasMedia:        len(msg.Media) > 0 || len(msg.ImageURLs) > 0,
 			})
 		}
 	}
@@ -1001,12 +1250,14 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 			if s.Type == "CORTEX_STEP_TYPE_USER_INPUT" {
 				text := ""
 				hasMedia := false
+				clientMsgID := ""
 				if s.UserInput != nil {
 					text = s.UserInput.UserResponse
 					if text == "" && len(s.UserInput.Items) > 0 {
 						text = s.UserInput.Items[0].Text
 					}
 					hasMedia = len(s.UserInput.Media) > 0 || len(s.UserInput.Images) > 0
+					clientMsgID = strings.TrimSpace(s.UserInput.ResolvedClientMessageID())
 				}
 				stepID := fmt.Sprintf("step-%d", idx)
 				var t time.Time
@@ -1021,6 +1272,9 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 							userTurns[i].Text = text
 							userTurns[i].NormText = normalizeTextForComparison(text)
 						}
+						if userTurns[i].ClientMessageID == "" && clientMsgID != "" {
+							userTurns[i].ClientMessageID = clientMsgID
+						}
 						if hasMedia {
 							userTurns[i].HasMedia = true
 						}
@@ -1030,11 +1284,12 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 				}
 				if !found && (strings.TrimSpace(text) != "" || hasMedia) {
 					userTurns = append(userTurns, userTurnInfo{
-						ID:        stepID,
-						Text:      text,
-						NormText:  normalizeTextForComparison(text),
-						HasMedia:  hasMedia,
-						CreatedAt: t,
+						ID:              stepID,
+						Text:            text,
+						NormText:        normalizeTextForComparison(text),
+						ClientMessageID: clientMsgID,
+						HasMedia:        hasMedia,
+						CreatedAt:       t,
 					})
 				}
 			}
@@ -1043,7 +1298,12 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 
 	filtered := make([]QueuedMessageItem, 0, len(queued))
 	for _, qm := range queued {
-		normQm := normalizeTextForComparison(qm.Text)
+		qmBody, _ := splitAttachmentBlockFromText(qm.Text)
+		normQm := normalizeTextForComparison(qmBody)
+		if normQm == "" {
+			normQm = normalizeTextForComparison(qm.Text)
+		}
+		qmCID := strings.TrimSpace(qm.ClientMessageID)
 		qmHasMedia := len(qm.Media) > 0 || len(qm.ImageURLs) > 0
 		var qmTime time.Time
 		if qm.CreatedAt != "" {
@@ -1056,6 +1316,21 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 		// Iterate backwards from the latest user turn
 		for i := len(userTurns) - 1; i >= 0; i-- {
 			u := userTurns[i]
+			uTrim := strings.TrimSpace(u.Text)
+			isMergedTurn := strings.HasPrefix(uTrim, "[1] ") && strings.Contains(uTrim, "\n\n[2] ")
+
+			if qmCID != "" && u.ClientMessageID != "" {
+				if qmCID == u.ClientMessageID {
+					isEntered = true
+					matchedID = u.ID
+					break
+				}
+				// Merged dispatches receive a brand-new dispatch clientMessageId; do NOT skip them
+				// when checking whether a constituent queued item has already entered the conversation.
+				if !isMergedTurn {
+					continue
+				}
+			}
 
 			// If both timestamps are available, ensure user step was not created significantly before qm
 			if !qmTime.IsZero() && !u.CreatedAt.IsZero() && u.CreatedAt.Before(qmTime.Add(-2*time.Second)) {
@@ -1064,6 +1339,11 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 
 			if normQm != "" {
 				if normQm == u.NormText {
+					isEntered = true
+					matchedID = u.ID
+					break
+				}
+				if isMergedTurn && utf8.RuneCountInString(normQm) >= 4 && strings.Contains(u.NormText, normQm) {
 					isEntered = true
 					matchedID = u.ID
 					break
@@ -1090,7 +1370,7 @@ func (p *Proxy) FilterQueuedMessagesAgainstTrajectory(cascadeID string, queued [
 		}
 
 		if isEntered {
-			slog.Info(fmt.Sprintf("[Proxy] Queued message %s (%q) has already entered conversation as %s; dropping from queue", qm.ID, qm.Text, matchedID))
+			slog.Info("[Proxy] Queued message has already entered conversation; dropping from queue", "queuedId", qm.ID, "textLen", len(qm.Text), "matchedId", matchedID)
 			RecordDeletedMessage(cascadeID, qm.ID)
 			RemovePendingMessageFromCache(cascadeID, qm.ID)
 			EvictMatchingPendingMessagesFromCache(cascadeID, qm.ID, qm.Text)

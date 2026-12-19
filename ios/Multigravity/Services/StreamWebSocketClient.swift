@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 
 public enum StreamConnectionStatus: String, Sendable {
     case disconnected
@@ -8,7 +9,7 @@ public enum StreamConnectionStatus: String, Sendable {
     case failed
 }
 
-public struct StreamUpdatePayload: Decodable, Sendable {
+public nonisolated struct StreamUpdatePayload: Decodable, Sendable {
     public let type: String
     public let rev: UInt64?
     public let cascadeId: String
@@ -27,13 +28,27 @@ public struct StreamUpdatePayload: Decodable, Sendable {
     public let isFullSnapshot: Bool?
     public let cascadeConfigRaw: String?
     public let canProceed: Bool?
+    public let proceedDismissed: Bool?
+    public let errorDismissed: Bool?
+    public let interactionDismissed: Bool?
+    public let attentionDismissed: Bool?
     public let proceedArtifactUri: String?
+    public let progressStage: String?
+    public let progressPercent: Int?
+    public let progressDetail: String?
+    public let loadedSteps: Int?
+    public let expectedSteps: Int?
+    public let bytesLoaded: Int64?
     public let pendingInteraction: PendingInteraction?
     public let queuedMessages: [QueuedMessageItem]?
+    public let queueMode: String?
+    public let managedQueueEnabled: Bool?
+    public let deliveryStrategy: String?
     public let runningTasks: [RunningTaskItem]?
     public let subagents: [SubagentItem]?
     public let parentConversationId: String?
     public let subagentRole: String?
+    public let subagentModel: String?
     public let activeModel: String?
     public let activeModelName: String?
     public let modelDisplayName: String?
@@ -41,6 +56,7 @@ public struct StreamUpdatePayload: Decodable, Sendable {
     public let desktopActiveModelName: String?
     public let startedAt: String?
     public let hasError: Bool?
+    public let error: String?
     public let errorMessage: String?
     /// delta=1 frames: `messages` holds only new/changed items and `messageIds` the full ordered window.
     public let delta: Bool?
@@ -48,9 +64,90 @@ public struct StreamUpdatePayload: Decodable, Sendable {
     public let swarm: SwarmBrief?
     public let contextMeter: ContextMeterItem?
     public let suggestedResponses: [String]?
+    public let suggestedResponseSource: String?
     public let activeFocus: String?
     public let activeFocusStartedAt: String?
     public let activePlan: StepPlanItem?
+    public let branchOrigin: SideQuestionOrigin?
+    public let sideQuestions: [SideQuestionCardItem]?
+    public let isScheduledTask: Bool?
+    public let guestShare: GuestShareState?
+}
+
+/// Off-MainActor actor that owns a single reused `JSONDecoder` and the `delta=1`/`delta=2`
+/// `StreamDeltaReassembler` so WebSocket frame parsing & append reconstruction never touch Thread 0.
+private actor StreamFrameProcessor {
+    enum ProcessedFrame: Sendable {
+        case ignored
+        case progress(StreamUpdatePayload)
+        case noop(rev: UInt64?)
+        case retry(StreamUpdatePayload)
+        case update(StreamUpdatePayload)
+        case resync
+        case decodeError(String)
+    }
+
+    private let decoder = JSONDecoder()
+    private var reassembler = StreamDeltaReassembler<PaginatedMessagesResponse.GatewayMessageItem>(
+        idOf: { $0.id },
+        merge: { existing, incoming in incoming.mergingDeltaAppend(onto: existing) }
+    )
+    private var lastProcessedGeneration: UInt64 = 0
+    private var lastProcessedCascadeId: String = ""
+
+    func reset() {
+        reassembler.reset()
+    }
+
+    func process(
+        data: Data,
+        expectedCascadeId: String,
+        generation: UInt64,
+        resetOnNewGeneration: Bool
+    ) -> ProcessedFrame {
+        if lastProcessedCascadeId != expectedCascadeId {
+            reassembler.reset()
+            lastProcessedCascadeId = expectedCascadeId
+            lastProcessedGeneration = generation
+        } else if lastProcessedGeneration != generation {
+            if resetOnNewGeneration {
+                reassembler.reset()
+            }
+            lastProcessedGeneration = generation
+        }
+        do {
+            var payload = try decoder.decode(StreamUpdatePayload.self, from: data)
+            guard payload.cascadeId == expectedCascadeId else {
+                return .ignored
+            }
+            if payload.type == "progress" {
+                return .progress(payload)
+            }
+            if payload.type == "noop" {
+                return .noop(rev: payload.rev)
+            }
+            if payload.type == "retry" {
+                _ = reassembler.apply(frameType: payload.type, isDelta: false, messageIds: nil, messages: nil)
+                payload.messages = nil
+                return .retry(payload)
+            }
+            switch reassembler.apply(
+                frameType: payload.type,
+                isDelta: payload.delta ?? false,
+                messageIds: payload.messageIds,
+                messages: payload.messages
+            ) {
+            case .messages(let rebuilt):
+                payload.messages = rebuilt
+                return .update(payload)
+            case .resync:
+                reassembler.reset()
+                return .resync
+            }
+        } catch {
+            return .decodeError("\(error)")
+        }
+    }
 }
 
 @Observable
@@ -59,13 +156,14 @@ public final class StreamWebSocketClient {
     public var status: StreamConnectionStatus = .disconnected
 
     public var onUpdate: ((StreamUpdatePayload) -> Void)?
+    public var onProgress: ((StreamUpdatePayload) -> Void)?
     public var onStatusChange: ((StreamConnectionStatus) -> Void)?
 
-    private var wsTask: GatewayWebSocketTask?
+    @ObservationIgnored nonisolated(unsafe) private var wsTask: GatewayWebSocketTask?
     private var connectionGeneration: UInt64 = 0
-    private var reconnectTask: Task<Void, Never>?
-    private var connectionWatchdogTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var reconnectTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var connectionWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var pingTask: Task<Void, Never>?
 
     private var activeURL: URL?
     private var activeCascadeId: String?
@@ -74,10 +172,13 @@ public final class StreamWebSocketClient {
     private var openedAt: Date? = nil
     private var lastStreamRev: UInt64 = 0
     private var revCascadeId: String?
-    private var deltaReassembler = StreamDeltaReassembler<PaginatedMessagesResponse.GatewayMessageItem>(idOf: { $0.id })
+    /// Opt in to `?delta=2` (append-only UTF-16 streaming) with automatic fallback to `delta=1` on mismatch.
+    private var useDeltaV2: Bool = true
+    @ObservationIgnored private let frameProcessor = StreamFrameProcessor()
+    @ObservationIgnored nonisolated(unsafe) private var routeObserver: NSObjectProtocol?
 
     public init() {
-        NotificationCenter.default.addObserver(
+        routeObserver = NotificationCenter.default.addObserver(
             forName: .networkRoutingPreferenceChanged,
             object: nil,
             queue: .main
@@ -85,12 +186,26 @@ public final class StreamWebSocketClient {
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 if self.activeCascadeId != nil && !self.isIntentionallyClosed {
+                    let latestURL = AppSettings.shared.serverURL
+                    if latestURL == self.activeURL && (self.status == .connected || self.status == .connecting) {
+                        return
+                    }
                     print("[StreamWS] Network route changed, reconnecting stream...")
                     self.disconnect(intentional: false)
                     self.startConnection()
                 }
             }
         }
+    }
+
+    deinit {
+        if let observer = routeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        reconnectTask?.cancel()
+        connectionWatchdogTask?.cancel()
+        pingTask?.cancel()
+        wsTask?.cancel()
     }
 
     public func connect(baseURL: URL, cascadeId: String, force: Bool = false) {
@@ -102,7 +217,7 @@ public final class StreamWebSocketClient {
         if revCascadeId != cascadeId {
             lastStreamRev = 0
             revCascadeId = cascadeId
-            deltaReassembler.reset()
+            useDeltaV2 = true
         }
 
         disconnect(intentional: true)
@@ -150,7 +265,10 @@ public final class StreamWebSocketClient {
             URLQueryItem(name: "cascadeId", value: cascadeId),
             URLQueryItem(name: "client", value: "ios"),
             URLQueryItem(name: "format", value: "messages"),
-            URLQueryItem(name: "delta", value: "1")
+            URLQueryItem(name: "delta", value: useDeltaV2 ? "2" : "1"),
+            URLQueryItem(name: "progress", value: "1"),
+            URLQueryItem(name: "retry", value: "1"),
+            URLQueryItem(name: "lang", value: DeviceTitleTargetLanguage.current().bcp47Tag)
         ]
         if lastStreamRev > 0 && revCascadeId == cascadeId {
             queryItems.append(URLQueryItem(name: "sinceRev", value: "\(lastStreamRev)"))
@@ -178,7 +296,9 @@ public final class StreamWebSocketClient {
         var request = URLRequest(url: wsURL)
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("Multigravity/1.2.5 (iOS)", forHTTPHeaderField: "User-Agent")
+        let appVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.3.0"
+        request.setValue("Multigravity/\(appVer) (iOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue(DeviceTitleTargetLanguage.current().bcp47Tag, forHTTPHeaderField: "Accept-Language")
         if CloudflareAnycastAccelerator.isCloudflareTunnelHost(hostStr) {
             request.setValue(hostStr, forHTTPHeaderField: "Host")
         }
@@ -186,6 +306,7 @@ public final class StreamWebSocketClient {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        let attemptAuthRejected = OSAllocatedUnfairLock(initialState: false)
         let task = GatewayWebSocketTask(
             request: request,
             requestTimeout: 15,
@@ -197,24 +318,41 @@ public final class StreamWebSocketClient {
                 }
             },
             onClose: { [weak self] in
+                let rejected = attemptAuthRejected.withLock { $0 }
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
+                    if rejected {
+                        self.handleAuthRejection()
+                        return
+                    }
                     print("[StreamWS] Stream connection closed by peer")
                     self.handleConnectionLoss()
                 }
             },
             onFail: { [weak self] error in
+                let rejected = attemptAuthRejected.withLock { $0 }
                 Task { @MainActor [weak self] in
                     guard let self, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
                     let errDesc = error.localizedDescription
                     print("[StreamWS] Connection failed: \(errDesc)")
-                    if errDesc.contains(" 401") || errDesc.contains(" 403") || errDesc.contains("4001") || errDesc.contains("4003") {
-                        self.isIntentionallyClosed = true
-                        self.updateStatus(.failed)
-                        self.cleanupCurrentSocket()
+                    if rejected {
+                        self.handleAuthRejection()
                         return
                     }
                     self.handleConnectionLoss()
+                }
+            },
+            onAuthRejected: { [weak self] in
+                attemptAuthRejected.withLock { $0 = true }
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
+                    self.handleAuthRejection()
+                }
+            },
+            onRelayUnavailable: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
+                    await ConnectionManager.shared.probeEndpoints()
                 }
             }
         )
@@ -239,9 +377,6 @@ public final class StreamWebSocketClient {
         if openedAt == nil {
             openedAt = Date()
         }
-        if lastStreamRev == 0 {
-            deltaReassembler.reset()
-        }
         if status != .connected {
             updateStatus(.connected)
             startKeepAlivePing(generation: gen)
@@ -251,13 +386,30 @@ public final class StreamWebSocketClient {
     private func startKeepAlivePing(generation gen: UInt64) {
         pingTask?.cancel()
         pingTask = Task { [weak self] in
+            var isFirstPing = true
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 25_000_000_000) // 25s (< Cloudflare 100s WS idle limit)
+                // First ping after 25s, then 15s + 10s pong-check window = 25s cadence (< Cloudflare 100s WS idle limit).
+                let sleepNanos: UInt64 = isFirstPing ? 25_000_000_000 : 15_000_000_000
+                isFirstPing = false
+                try? await Task.sleep(nanoseconds: sleepNanos)
                 guard let self, !Task.isCancelled, self.connectionGeneration == gen, let task = self.wsTask else { break }
-                task.sendPing { error in
+                let pongReceived = OSAllocatedUnfairLock(initialState: false)
+                task.sendPing { [weak self] error in
+                    pongReceived.withLock { $0 = true }
                     if let error {
                         print("[StreamWS] Keep-alive ping error: \(error.localizedDescription)")
+                        Task { @MainActor [weak self] in
+                            guard let self, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
+                            self.handleConnectionLoss()
+                        }
                     }
+                }
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard !Task.isCancelled, self.connectionGeneration == gen, !self.isIntentionallyClosed else { break }
+                if !pongReceived.withLock({ $0 }) {
+                    print("[StreamWS] Keep-alive ping timed out (10s), triggering reconnect")
+                    self.handleConnectionLoss()
+                    break
                 }
             }
         }
@@ -265,27 +417,47 @@ public final class StreamWebSocketClient {
 
     private func receiveNextMessage(task: GatewayWebSocketTask, generation gen: UInt64) {
         guard connectionGeneration == gen, wsTask === task, !isIntentionallyClosed else { return }
+        let processor = frameProcessor
+        let expectedCascadeId = activeCascadeId
+        let shouldResetIfNewGen = (lastStreamRev == 0)
 
         task.receive { [weak self, weak task] result in
-            Task { @MainActor [weak self, weak task] in
-                guard let self, let task, self.connectionGeneration == gen, self.wsTask === task, !self.isIntentionallyClosed else { return }
-                switch result {
-                case .success(let msg):
-                    self.markSocketOpened(generation: gen)
-                    let data: Data
-                    switch msg {
-                    case .string(let text):
-                        data = Data(text.utf8)
-                    case .data(let raw):
-                        data = raw
+            switch result {
+            case .success(let msg):
+                let data: Data
+                switch msg {
+                case .string(let text):
+                    data = Data(text.utf8)
+                case .data(let raw):
+                    data = raw
+                }
+                Task.detached(priority: .userInitiated) { [weak self, weak task] in
+                    let processed: StreamFrameProcessor.ProcessedFrame?
+                    if !data.isEmpty, let cid = expectedCascadeId {
+                        processed = await processor.process(
+                            data: data,
+                            expectedCascadeId: cid,
+                            generation: gen,
+                            resetOnNewGeneration: shouldResetIfNewGen
+                        )
+                    } else {
+                        processed = nil
                     }
-                    if !data.isEmpty, let cascadeId = self.activeCascadeId {
-                        self.handlePayloadData(data, expectedCascadeId: cascadeId)
+                    await MainActor.run { [weak self, weak task] in
+                        guard let self, let task, self.connectionGeneration == gen, self.wsTask === task, !self.isIntentionallyClosed else { return }
+                        self.markSocketOpened(generation: gen)
+                        if let processed, let cid = self.activeCascadeId, cid == expectedCascadeId {
+                            let shouldContinue = self.applyProcessedFrame(processed, expectedCascadeId: cid)
+                            if !shouldContinue { return }
+                        }
+                        if !self.isIntentionallyClosed && self.wsTask === task {
+                            self.receiveNextMessage(task: task, generation: gen)
+                        }
                     }
-                    if !self.isIntentionallyClosed && self.wsTask === task {
-                        self.receiveNextMessage(task: task, generation: gen)
-                    }
-                case .failure(let error):
+                }
+            case .failure(let error):
+                Task { @MainActor [weak self, weak task] in
+                    guard let self, let task, self.connectionGeneration == gen, self.wsTask === task, !self.isIntentionallyClosed else { return }
                     print("[StreamWS] Receive error: \(error.localizedDescription)")
                     self.handleConnectionLoss()
                 }
@@ -293,41 +465,61 @@ public final class StreamWebSocketClient {
         }
     }
 
-    private func handlePayloadData(_ data: Data, expectedCascadeId: String) {
-        do {
-            var payload = try JSONDecoder().decode(StreamUpdatePayload.self, from: data)
-            if payload.cascadeId == expectedCascadeId {
-                if payload.type == "noop" {
-                    reconnectAttempt = 0
-                    if let r = payload.rev, r > 0 {
-                        lastStreamRev = r
-                        revCascadeId = expectedCascadeId
-                    }
-                    return
-                }
-                switch deltaReassembler.apply(isDelta: payload.delta ?? false, messageIds: payload.messageIds, messages: payload.messages) {
-                case .messages(let rebuilt):
-                    payload.messages = rebuilt
-                case .resync:
-                    print("[StreamWS] Delta baseline mismatch, resyncing")
-                    lastStreamRev = 0
-                    deltaReassembler.reset()
-                    handleConnectionLoss()
-                    return
-                }
-                reconnectAttempt = 0
-                if let r = payload.rev, r > 0 {
-                    lastStreamRev = r
-                    revCascadeId = expectedCascadeId
-                }
-                self.onUpdate?(payload)
+    @discardableResult
+    private func applyProcessedFrame(_ processed: StreamFrameProcessor.ProcessedFrame, expectedCascadeId: String) -> Bool {
+        switch processed {
+        case .ignored:
+            return true
+        case .progress(let payload):
+            reconnectAttempt = 0
+            self.onProgress?(payload)
+            return true
+        case .noop(let rev):
+            reconnectAttempt = 0
+            if let r = rev, r > 0 {
+                lastStreamRev = r
+                revCascadeId = expectedCascadeId
             }
-        } catch {
-            print("[StreamWS] Payload decoding failed: \(error)")
+            return true
+        case .retry(let payload):
+            reconnectAttempt = 0
+            self.onUpdate?(payload)
+            return true
+        case .update(let payload):
+            reconnectAttempt = 0
+            if let r = payload.rev, r > 0 {
+                lastStreamRev = r
+                revCascadeId = expectedCascadeId
+            }
+            self.onUpdate?(payload)
+            return true
+        case .resync:
+            print("[StreamWS] Delta baseline mismatch (delta=\(useDeltaV2 ? 2 : 1)), resyncing with delta=1")
+            lastStreamRev = 0
+            useDeltaV2 = false
+            handleConnectionLoss()
+            return false
+        case .decodeError(let err):
+            print("[StreamWS] Payload decoding failed: \(err)")
+            return true
         }
     }
 
+    private func handleAuthRejection() {
+        isIntentionallyClosed = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        updateStatus(.failed)
+        cleanupCurrentSocket()
+    }
+
     private func handleConnectionLoss() {
+        // Bump generation immediately so simultaneous receive/onFail/onClose callbacks from the same
+        // socket drop cannot re-enter handleConnectionLoss() and double-increment reconnectAttempt.
+        connectionGeneration &+= 1
+        if !isIntentionallyClosed {
+            DiagnosticLogStore.shared.record(tag: "StreamWS", message: "Connection lost (attempt=\(reconnectAttempt + 1))", level: "WARN")
+        }
         if let opened = openedAt, Date().timeIntervalSince(opened) >= 15.0 {
             reconnectAttempt = 0
         }
@@ -337,16 +529,18 @@ public final class StreamWebSocketClient {
 
         guard !isIntentionallyClosed else { return }
 
+        let gen = self.connectionGeneration
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
-            guard let self, !self.isIntentionallyClosed else { return }
+            guard let self, !Task.isCancelled, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
             self.reconnectAttempt += 1
             let baseDelay = min(2.5 * pow(2.0, Double(min(self.reconnectAttempt - 1, 5))), 60.0)
             let delay = baseDelay * Double.random(in: 0.75...1.25)
             let delayNano = UInt64(delay * 1_000_000_000)
             try? await Task.sleep(nanoseconds: delayNano)
-            guard !self.isIntentionallyClosed else { return }
+            guard !Task.isCancelled, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
             await ConnectionManager.shared.probeEndpoints()
+            guard !Task.isCancelled, self.connectionGeneration == gen, !self.isIntentionallyClosed else { return }
             print("[StreamWS] Reconnecting to stream... (attempt \(self.reconnectAttempt))")
             self.startConnection()
         }

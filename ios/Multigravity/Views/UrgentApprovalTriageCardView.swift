@@ -21,6 +21,7 @@ public struct UrgentApprovalTriageCardView: View {
     @State private var isSubmitting: Bool = false
     @State private var dismissedIds: Set<String> = []
     @State private var errorToast: String? = nil
+    @State private var showToolArgs: Bool = false
 
     public init(
         conversations: [ConversationItem],
@@ -116,6 +117,51 @@ public struct UrgentApprovalTriageCardView: View {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
             )
+
+            if let pi = pendingInteraction,
+               let rawArgs = pi.toolArguments?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawArgs.isEmpty,
+               (pi.type == "mcp" || pi.type == "elicitation") {
+                VStack(alignment: .leading, spacing: 5) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showToolArgs.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "curlybraces")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(AGPalette.violetText(colorScheme))
+                            Text(String(localized: "MCP 调用参数"))
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(AGPalette.textSecondary(colorScheme))
+                            Spacer()
+                            Image(systemName: showToolArgs ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(AGPalette.textTertiary(colorScheme))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5.5)
+                        .background(AGPalette.recessedWell(colorScheme))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    if showToolArgs {
+                        ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                            Text(rawArgs)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundColor(AGPalette.textPrimary(colorScheme))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(maxHeight: 110)
+                        .padding(8)
+                        .background(AGPalette.recessedWell(colorScheme))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                }
+            }
 
             if let err = errorToast, !err.isEmpty {
                 Text(err)

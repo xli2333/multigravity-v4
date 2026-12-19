@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/inspector"
+	"antigravity-mobile/internal/testutil"
 )
 
 func TestProjectsEndpoint(t *testing.T) {
@@ -68,6 +69,11 @@ func TestURIHelpers(t *testing.T) {
 	normTwoSlash := normalizeURI(twoSlash)
 	if normTwoSlash != "file:///d:/Projects/test-app" {
 		t.Errorf("expected normalized 3-slash URI, got: %s", normTwoSlash)
+	}
+
+	// Test RFC 8089 file://localhost/ URI
+	if got := normalizeURI("file://localhost/Users/hal9000/Projects/foo/"); got != "file:///Users/hal9000/Projects/foo" {
+		t.Errorf("expected file://localhost/ normalized, got: %s", got)
 	}
 
 	// Test remote workspace URI
@@ -529,8 +535,10 @@ func TestLiveOfficialProjects(t *testing.T) {
 	t.Logf("info: PID=%d Port=%d CSRF=%s IsHealthy=%v", info.PID, info.Port, info.CSRFToken, info.IsHealthy)
 
 	p := NewProxy(insp)
+	p.mu.Lock()
 	p.activePort = info.Port
 	p.activeToken = info.CSRFToken
+	p.mu.Unlock()
 
 	items, err := p.fetchOfficialProjects(info.Port, info.CSRFToken, nil)
 	t.Logf("fetchOfficialProjects err: %v, items count: %d", err, len(items))
@@ -999,8 +1007,7 @@ func TestGetProjects_StrictOfficialAlignment(t *testing.T) {
 }
 
 func TestBuildWorkspaceDisplayNameResolver(t *testing.T) {
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	tmpHome := testutil.TempHome(t)
 	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(tmpHome, ".gemini", "antigravity"))
 	t.Setenv("MULTIGRAVITY_DATA_DIR", filepath.Join(tmpHome, ".multigravity"))
 	t.Setenv("APPDATA", "")
@@ -1067,15 +1074,638 @@ func TestBuildWorkspaceDisplayNameResolver(t *testing.T) {
 		t.Fatalf("expected (proj-alias, 别名项目), got (%q, %q)", pid, disp)
 	}
 
-	// 4. Sidecar shadow projects must never be resolved or back-filled
-	for _, inputPID := range []string{"", "proj-sidecar", "outside-of-project"} {
+	// 4. Sidecar shadow projects must never be back-filled onto regular conversations by folder URI,
+	// while explicit scheduled-task sidecar projectIds retain their own task display name and flag.
+	for _, inputPID := range []string{"", "outside-of-project"} {
 		if pid, disp := resolve(inputPID, []string{fileURI(sidecarDir)}); pid != "" || disp != "" {
-			t.Fatalf("input %q: expected sidecar workspace to stay unresolved, got (%q, %q)", inputPID, pid, disp)
+			t.Fatalf("input %q: expected sidecar workspace to stay unresolved for regular conversation, got (%q, %q)", inputPID, pid, disp)
 		}
+	}
+	fullResolve := p.BuildWorkspaceResolver()
+	if res := fullResolve("proj-sidecar", []string{fileURI(sidecarDir)}, nil); res.ProjectID != "proj-sidecar" || res.WorkspaceName != "Scheduled Task" || !res.IsScheduledTask {
+		t.Fatalf("expected scheduled task sidecar to resolve to (proj-sidecar, Scheduled Task, true), got %+v", res)
 	}
 
 	// 5. A known-but-unregistered projectId must not borrow another project's name via its folder
 	if pid, disp := resolve("proj-unknown", []string{fileURI(repoDir)}); pid != "proj-unknown" || disp == "Truck9000" {
 		t.Fatalf("expected (proj-unknown, not Truck9000), got (%q, %q)", pid, disp)
+	}
+}
+
+func TestScheduledTasksPreserveIndependentFolderNames(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("APPDATA", "")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(tmpHome, ".gemini", "antigravity"))
+	t.Setenv("MULTIGRAVITY_DATA_DIR", filepath.Join(tmpHome, ".multigravity"))
+	invalidateGeminiConfigCaches()
+	t.Cleanup(invalidateGeminiConfigCaches)
+
+	cfgDir := filepath.Join(tmpHome, ".gemini", "config")
+	projDir := filepath.Join(cfgDir, "projects")
+	sidecarsDir := filepath.Join(cfgDir, "sidecars")
+	repoDir := filepath.Join(tmpHome, "Projects", "antigravity-mobile")
+	for _, d := range []string{projDir, repoDir, filepath.Join(sidecarsDir, "x-golden-slot-outreach"), filepath.Join(sidecarsDir, "non-x-channel-outreach")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wsURI := "file://" + filepath.ToSlash(repoDir)
+
+	const (
+		realPID     = "6e8f5d1a-90eb-41d0-8480-be82d3ee635a"
+		taskXPID    = "17985f0b-c095-4af3-b70e-0b475c9377f5"
+		taskNonXPID = "4c96ad73-ff50-433c-970f-f3b5b61172f6"
+		pluginPID   = "b7bfdd49-a721-4b43-83b6-95d2de6dd32e"
+	)
+
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile(filepath.Join(cfgDir, "config.json"), fmt.Sprintf(`{
+		"sidecars": {
+			"x-golden-slot-outreach": {"enabled": true, "projectId": %q},
+			"non-x-channel-outreach": {"enabled": true, "projectId": %q},
+			"swarm/swarm_board": {"enabled": true, "projectId": %q}
+		}
+	}`, taskXPID, taskNonXPID, pluginPID))
+
+	writeFile(filepath.Join(projDir, realPID+".json"), fmt.Sprintf(`{
+		"id": %q,
+		"name": "antigravity-mobile",
+		"projectResources": {"resources": [{"gitFolder": {"folderUri": %q}}]}
+	}`, realPID, wsURI))
+	writeFile(filepath.Join(projDir, taskXPID+".json"), fmt.Sprintf(`{
+		"id": %q,
+		"name": "x-golden-slot-outreach",
+		"projectResources": {"resources": [{"folderUri": %q}]},
+		"sidecar": {"sidecarId": "x-golden-slot-outreach"}
+	}`, taskXPID, wsURI))
+	writeFile(filepath.Join(projDir, taskNonXPID+".json"), fmt.Sprintf(`{
+		"id": %q,
+		"name": "non-x-channel-outreach",
+		"projectResources": {"resources": [{"folderUri": %q}]},
+		"sidecar": {"sidecarId": "non-x-channel-outreach"}
+	}`, taskNonXPID, wsURI))
+	writeFile(filepath.Join(projDir, pluginPID+".json"), fmt.Sprintf(`{
+		"id": %q,
+		"name": "swarm/swarm_board",
+		"projectResources": {},
+		"sidecar": {"sidecarId": "swarm/swarm_board"}
+	}`, pluginPID))
+
+	writeFile(filepath.Join(sidecarsDir, "x-golden-slot-outreach", "sidecar.json"), `{"builtin":"schedule","display_name":"X Golden Slot Outreach & Review"}`)
+	writeFile(filepath.Join(sidecarsDir, "non-x-channel-outreach", "sidecar.json"), `{"builtin":"schedule","display_name":"Non-X Channel Outreach & Review"}`)
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			resp := fmt.Sprintf(`{
+				"trajectorySummaries": {
+					"conv-normal": {
+						"summary": "Regular feature work",
+						"stepCount": 5,
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectoryMetadata": {
+							"projectId": %q,
+							"workspaceUris": [%q]
+						}
+					},
+					"conv-task-x": {
+						"summary": "X patrol run",
+						"stepCount": 12,
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectoryMetadata": {
+							"projectId": %q,
+							"workspaceUris": [%q],
+							"sourceMetadata": {
+								"sidecar": {
+									"sidecarId": "x-golden-slot-outreach",
+									"config": {"builtin": "schedule", "displayName": "X Golden Slot Outreach & Review"}
+								}
+							}
+						}
+					},
+					"conv-task-nonx": {
+						"summary": "Non-X outreach run",
+						"stepCount": 8,
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectoryMetadata": {
+							"projectId": %q,
+							"workspaceUris": [%q]
+						}
+					},
+					"conv-source-only": {
+						"summary": "Ad-hoc scheduled task without local project json",
+						"stepCount": 4,
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectoryMetadata": {
+							"projectId": "outside-of-project",
+							"workspaceUris": [%q],
+							"sourceMetadata": {
+								"sidecar": {
+									"sidecarId": "mgy-community-daily-voc",
+									"config": {"builtin": "schedule"}
+								}
+							}
+						}
+					},
+					"conv-plugin": {
+						"summary": "Plugin sidecar conversation",
+						"stepCount": 3,
+						"status": "CASCADE_RUN_STATUS_IDLE",
+						"trajectoryMetadata": {
+							"projectId": %q,
+							"workspaceUris": [%q],
+							"sourceMetadata": {
+								"sidecar": {
+									"sidecarId": "swarm/swarm_board",
+									"config": {"hasWebUi": true}
+								}
+							}
+						}
+					}
+				}
+			}`, realPID, wsURI, taskXPID, wsURI, taskNonXPID, wsURI, wsURI, pluginPID, wsURI)
+			_, _ = w.Write([]byte(resp))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mockUpstream.Close()
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	insp := inspector.NewInspector(5 * time.Second)
+	p := NewProxy(insp)
+	p.activePort = port
+	p.activeToken = "test-token"
+
+	// 1. GetProjects must still expose only the real project (never pollute New Conversation picker with sidecars).
+	projects, err := p.GetProjects()
+	if err != nil {
+		t.Fatalf("GetProjects failed: %v", err)
+	}
+	if len(projects) != 1 || projects[0].ID != realPID || projects[0].Name != "antigravity-mobile" {
+		t.Fatalf("expected only real project antigravity-mobile in GetProjects, got %+v", projects)
+	}
+
+	// 2. GetAllCascadeTrajectories must give each scheduled task its independent folder name, preserve its projectId, and set isScheduledTask=true.
+	req := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	p.handleGetAllCascadeTrajectories(rec, req, port, "test-token")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var out struct {
+		TrajectorySummaries map[string]struct {
+			WorkspaceName      string `json:"workspaceName"`
+			IsScheduledTask    bool   `json:"isScheduledTask"`
+			TrajectoryMetadata struct {
+				ProjectID string `json:"projectId"`
+			} `json:"trajectoryMetadata"`
+		} `json:"trajectorySummaries"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+
+	check := func(id, wantWS, wantPID string, wantSched bool) {
+		t.Helper()
+		got, ok := out.TrajectorySummaries[id]
+		if !ok {
+			t.Fatalf("missing trajectory %s", id)
+		}
+		if got.WorkspaceName != wantWS || got.IsScheduledTask != wantSched || got.TrajectoryMetadata.ProjectID != wantPID {
+			t.Errorf("%s: got (ws=%q, pid=%q, sched=%v), want (ws=%q, pid=%q, sched=%v)",
+				id, got.WorkspaceName, got.TrajectoryMetadata.ProjectID, got.IsScheduledTask,
+				wantWS, wantPID, wantSched)
+		}
+	}
+
+	check("conv-normal", "antigravity-mobile", realPID, false)
+	check("conv-task-x", "x-golden-slot-outreach", taskXPID, true)
+	check("conv-task-nonx", "non-x-channel-outreach", taskNonXPID, true)
+	check("conv-source-only", "mgy-community-daily-voc", "outside-of-project", true)
+	check("conv-plugin", "antigravity-mobile", realPID, false)
+}
+
+func TestHandleCreateCascade_RegisteredExternalProjectOutsideHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", "")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	t.Setenv("ALLOWED_WORKSPACE_ROOTS", "")
+	t.Setenv("MULTIGRAVITY_ALLOWED_WORKSPACE_ROOTS", "")
+	resetWorkspaceRootsForTest()
+	t.Cleanup(resetWorkspaceRootsForTest)
+
+	extRoot := t.TempDir()
+	yijuDir := filepath.Join(extRoot, "yiju_9000")
+	rpcOnlyDir := filepath.Join(extRoot, "rpc_only_external")
+	unregDir := filepath.Join(extRoot, "unregistered_dir")
+	for _, d := range []string{yijuDir, rpcOnlyDir, unregDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Register yiju_9000 in ~/.gemini/config/projects/
+	cfgDir := filepath.Join(home, ".gemini", "config", "projects")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yijuJSON := fmt.Sprintf(`{
+		"id": "yiju-pid-001",
+		"name": "yiju_9000",
+		"projectResources": {"resources": [{"folderUri": %q}]}
+	}`, filePathToURI(yijuDir))
+	if err := os.WriteFile(filepath.Join(cfgDir, "yiju-pid-001.json"), []byte(yijuJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Put rpcOnlyDir ONLY in app_storage.json + upstream ReadProjects RPC (not in ~/.gemini/config/projects/)
+	appStorageDir := filepath.Join(home, "Library", "Application Support", "Antigravity")
+	if err := os.MkdirAll(appStorageDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appStorageDir, "app_storage.json"), []byte(`{"projectsOrder":"[\"rpc-only-pid-002\"]"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ReadProjects"):
+			resp := fmt.Sprintf(`{"projects":[{"id":"rpc-only-pid-002","name":"rpc_only_external","projectResources":{"resources":[{"folderUri":%q}]}}]}`, filePathToURI(rpcOnlyDir))
+			_, _ = w.Write([]byte(resp))
+		case strings.HasSuffix(r.URL.Path, "/StartCascade"):
+			_, _ = w.Write([]byte(`{"cascadeId":"cascade-ext-ok"}`))
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer mockUpstream.Close()
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	insp := inspector.NewInspector(5 * time.Second)
+	p := NewProxy(insp)
+	p.activePort = port
+	p.activeToken = "test-token"
+
+	// Case A: Config-registered project outside $HOME succeeds without ALLOWED_WORKSPACE_ROOTS
+	bodyA, _ := json.Marshal(CreateCascadeRequest{
+		WorkspaceURI: filePathToURI(yijuDir),
+		ProjectID:    "yiju-pid-001",
+		Prompt:       "你好",
+	})
+	recA := httptest.NewRecorder()
+	p.HandleCreateCascade(recA, httptest.NewRequest(http.MethodPost, "/gateway/cascade/new", strings.NewReader(string(bodyA))))
+	if recA.Code != http.StatusOK {
+		t.Fatalf("Case A (config-registered external workspace) expected 200, got %d: %s", recA.Code, recA.Body.String())
+	}
+
+	// Case B: Cold-start fallback discovers ReadProjects-only workspace outside $HOME
+	bodyB, _ := json.Marshal(CreateCascadeRequest{
+		WorkspaceURI: filePathToURI(rpcOnlyDir),
+		ProjectID:    "rpc-only-pid-002",
+		Prompt:       "你好",
+	})
+	recB := httptest.NewRecorder()
+	p.HandleCreateCascade(recB, httptest.NewRequest(http.MethodPost, "/gateway/cascade/new", strings.NewReader(string(bodyB))))
+	if recB.Code != http.StatusOK {
+		t.Fatalf("Case B (ReadProjects cold-start fallback) expected 200, got %d: %s", recB.Code, recB.Body.String())
+	}
+
+	// Case C: Unregistered directory outside $HOME is still rejected with 403
+	bodyC, _ := json.Marshal(CreateCascadeRequest{
+		WorkspaceURI: filePathToURI(unregDir),
+		Prompt:       "你好",
+	})
+	recC := httptest.NewRecorder()
+	p.HandleCreateCascade(recC, httptest.NewRequest(http.MethodPost, "/gateway/cascade/new", strings.NewReader(string(bodyC))))
+	if recC.Code != http.StatusForbidden {
+		t.Fatalf("Case C (unregistered external workspace) expected 403, got %d: %s", recC.Code, recC.Body.String())
+	}
+}
+
+func TestGetProjects_MultipleProjectsSameFolderURI(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("APPDATA", tmpHome)
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(tmpHome, ".gemini", "antigravity"))
+	t.Setenv("MULTIGRAVITY_DATA_DIR", filepath.Join(tmpHome, ".multigravity"))
+	t.Setenv("ALLOWED_WORKSPACE_ROOTS", tmpHome)
+	t.Setenv("MGY_INCLUDE_WORKSPACE_CACHE", "")
+	invalidateGeminiConfigCaches()
+	t.Cleanup(invalidateGeminiConfigCaches)
+
+	sharedDir := filepath.Join(tmpHome, "workspace")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sharedURI := filePathToURI(sharedDir)
+
+	projCfgDir := filepath.Join(tmpHome, ".gemini", "config", "projects")
+	if err := os.MkdirAll(projCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		idA = "11111111-1111-4111-8111-111111111111"
+		idB = "22222222-2222-4222-8222-222222222222"
+		idC = "33333333-3333-4333-8333-333333333333"
+	)
+
+	writeCfg := func(id, name string, mod time.Time) {
+		t.Helper()
+		p := filepath.Join(projCfgDir, id+".json")
+		body := fmt.Sprintf(`{
+			"id": %q,
+			"name": %q,
+			"projectResources": {"resources": [{"folderUri": %q}]}
+		}`, id, name, sharedURI)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseMod := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	writeCfg(idA, "ProjectA", baseMod)
+	writeCfg(idB, "ProjectB", baseMod)
+
+	// Also add an app_storage.json referencing idA, idB, and an RPC-only idC sharing the same folder.
+	appSupportDir := filepath.Join(tmpHome, "Antigravity")
+	if err := os.MkdirAll(appSupportDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orderJSON, err := json.Marshal([]string{idA, idB, idC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appStorageJSON, err := json.Marshal(map[string]string{"projectsOrder": string(orderJSON)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appSupportDir, "app_storage.json"), appStorageJSON, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a legacy workspaceStorage entry for the exact same folder to verify MGY_INCLUDE_WORKSPACE_CACHE=true
+	// neither spawns a duplicate ID-less item nor pollutes per-project counts.
+	wsEntryDir := filepath.Join(tmpHome, "Antigravity", "User", "workspaceStorage", "shared-hash")
+	if err := os.MkdirAll(wsEntryDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsEntryDir, "workspace.json"), []byte(fmt.Sprintf(`{"folder":%q}`, sharedURI)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var lastStartPayload map[string]interface{}
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/ReadProjects"):
+			resp := fmt.Sprintf(`{
+				"projects": [
+					{"id": %q, "name": "ProjectA", "projectResources": {"resources": [{"folderUri": %q}]}},
+					{"id": %q, "name": "ProjectB", "projectResources": {"resources": [{"folderUri": %q}]}},
+					{"id": %q, "name": "ProjectC", "projectResources": {"resources": [{"folderUri": %q}]}}
+				]
+			}`, idA, sharedURI, idB, sharedURI, idC, sharedURI)
+			_, _ = w.Write([]byte(resp))
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			resp := fmt.Sprintf(`{
+				"trajectorySummaries": {
+					"conv-a-1": {
+						"lastModifiedTime": "2026-11-26T10:00:00Z",
+						"trajectoryMetadata": {"projectId": %q, "workspaceUris": [%q]}
+					},
+					"conv-a-2": {
+						"lastModifiedTime": "2026-11-26T11:00:00Z",
+						"trajectoryMetadata": {"projectId": %q, "workspaceUris": [%q]}
+					},
+					"conv-b-1": {
+						"lastModifiedTime": "2026-11-26T12:00:00Z",
+						"trajectoryMetadata": {"projectId": %q, "workspaceUris": [%q]}
+					},
+					"conv-unassigned": {
+						"lastModifiedTime": "2026-11-26T13:00:00Z",
+						"trajectoryMetadata": {"workspaceUris": [%q]}
+					}
+				}
+			}`, idA, sharedURI, idA, sharedURI, idB, sharedURI, sharedURI)
+			_, _ = w.Write([]byte(resp))
+		case strings.HasSuffix(r.URL.Path, "/StartCascade"):
+			lastStartPayload = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastStartPayload)
+			_, _ = w.Write([]byte(`{"cascadeId":"cascade-multi-proj-b"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer mockUpstream.Close()
+
+	// 1. fetchProjectsFromGeminiConfig must retain both disk projects sharing the same folderUri.
+	cfgItems := fetchProjectsFromGeminiConfig()
+	if len(cfgItems) != 2 {
+		t.Fatalf("expected 2 projects from gemini config, got %d: %+v", len(cfgItems), cfgItems)
+	}
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	insp := inspector.NewInspector(5 * time.Second)
+	p := NewProxy(insp)
+	p.activePort = port
+	p.activeToken = "test-token"
+
+	assertProjects := func(label string, projects []ProjectItem) {
+		t.Helper()
+		if len(projects) != 3 {
+			t.Fatalf("%s: expected 3 distinct projects, got %d: %+v", label, len(projects), projects)
+		}
+		byID := make(map[string]ProjectItem, len(projects))
+		for _, item := range projects {
+			byID[item.ID] = item
+		}
+
+		pA, okA := byID[idA]
+		pB, okB := byID[idB]
+		pC, okC := byID[idC]
+		if !okA || !okB || !okC {
+			t.Fatalf("%s: missing expected projects in %+v", label, projects)
+		}
+		if pA.Name != "ProjectA" || pA.SessionCount != 2 {
+			t.Errorf("%s: ProjectA got Name=%q SessionCount=%d, want Name=ProjectA SessionCount=2", label, pA.Name, pA.SessionCount)
+		}
+		if pB.Name != "ProjectB" || pB.SessionCount != 1 {
+			t.Errorf("%s: ProjectB got Name=%q SessionCount=%d, want Name=ProjectB SessionCount=1", label, pB.Name, pB.SessionCount)
+		}
+		if pC.Name != "ProjectC" || pC.SessionCount != 0 {
+			t.Errorf("%s: ProjectC got Name=%q SessionCount=%d, want Name=ProjectC SessionCount=0", label, pC.Name, pC.SessionCount)
+		}
+
+		// Verify timestamps did not bleed across sibling projects: B (12:00) > A (11:00) > C (nil).
+		if pA.LastActive == nil || !pA.LastActive.Equal(time.Date(2026, 11, 26, 11, 0, 0, 0, time.UTC)) {
+			t.Errorf("%s: ProjectA LastActive = %v, want 2026-11-26T11:00:00Z", label, pA.LastActive)
+		}
+		if pB.LastActive == nil || !pB.LastActive.Equal(time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)) {
+			t.Errorf("%s: ProjectB LastActive = %v, want 2026-11-26T12:00:00Z", label, pB.LastActive)
+		}
+		if pC.LastActive != nil {
+			t.Errorf("%s: ProjectC LastActive = %v, want nil (no sessions, RPC-only)", label, pC.LastActive)
+		}
+		if projects[0].ID != idB || projects[1].ID != idA || projects[2].ID != idC {
+			t.Errorf("%s: expected order [ProjectB, ProjectA, ProjectC], got [%s, %s, %s]",
+				label, projects[0].Name, projects[1].Name, projects[2].Name)
+		}
+	}
+
+	// 2. GET /gateway/projects returns all 3 projects with isolated per-projectId session counts.
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/gateway/projects", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /gateway/projects returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var gotProjects []ProjectItem
+	if err := json.Unmarshal(rec.Body.Bytes(), &gotProjects); err != nil {
+		t.Fatalf("decode /gateway/projects: %v", err)
+	}
+	assertProjects("default", gotProjects)
+
+	// 3. Even with MGY_INCLUDE_WORKSPACE_CACHE=true, legacy workspaceStorage does not duplicate the shared folder.
+	t.Setenv("MGY_INCLUDE_WORKSPACE_CACHE", "true")
+	p.invalidateProjectsCache()
+	gotWithCache, err := p.GetProjects()
+	if err != nil {
+		t.Fatalf("GetProjects(cache=true) failed: %v", err)
+	}
+	assertProjects("with-workspace-cache", gotWithCache)
+
+	// 4. Workspace resolver maps each projectId to its own project name despite sharing folderUri.
+	resolve := p.BuildWorkspaceResolver()
+	if resA := resolve(idA, []string{sharedURI}, nil); resA.ProjectID != idA || resA.WorkspaceName != "ProjectA" {
+		t.Errorf("resolve(idA) = %+v, want (idA, ProjectA)", resA)
+	}
+	if resB := resolve(idB, []string{sharedURI}, nil); resB.ProjectID != idB || resB.WorkspaceName != "ProjectB" {
+		t.Errorf("resolve(idB) = %+v, want (idB, ProjectB)", resB)
+	}
+
+	// 5. Creating a new cascade targeting ProjectB forwards ProjectB's projectId accurately.
+	createBody, _ := json.Marshal(CreateCascadeRequest{
+		WorkspaceURI: sharedURI,
+		ProjectID:    idB,
+		Prompt:       "hello project B",
+	})
+	recCreate := httptest.NewRecorder()
+	p.HandleCreateCascade(recCreate, httptest.NewRequest(http.MethodPost, "/gateway/cascade/new", bytes.NewReader(createBody)))
+	if recCreate.Code != http.StatusOK {
+		t.Fatalf("HandleCreateCascade returned %d: %s", recCreate.Code, recCreate.Body.String())
+	}
+	envCfg, _ := lastStartPayload["projectEnvConfig"].(map[string]interface{})
+	if envCfg["projectId"] != idB {
+		t.Fatalf("expected StartCascade projectId %q, got %+v", idB, lastStartPayload)
+	}
+}
+
+func TestGetProjects_SingleProjectFoldsLegacyUnassignedSessions(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("APPDATA", tmpHome)
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", filepath.Join(tmpHome, ".gemini", "antigravity"))
+	t.Setenv("MULTIGRAVITY_DATA_DIR", filepath.Join(tmpHome, ".multigravity"))
+	t.Setenv("MGY_INCLUDE_WORKSPACE_CACHE", "")
+	invalidateGeminiConfigCaches()
+	t.Cleanup(invalidateGeminiConfigCaches)
+
+	repoDir := filepath.Join(tmpHome, "solo-repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoURI := filePathToURI(repoDir)
+
+	cfgRoot := filepath.Join(tmpHome, ".gemini", "config")
+	projCfgDir := filepath.Join(cfgRoot, "projects")
+	if err := os.MkdirAll(projCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		soloID    = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+		sidecarID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+	)
+
+	if err := os.WriteFile(filepath.Join(cfgRoot, "config.json"),
+		[]byte(fmt.Sprintf(`{"sidecars":{"nightly-job":{"enabled":true,"projectId":%q}}}`, sidecarID)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	soloCfg := fmt.Sprintf(`{"id":%q,"name":"SoloRepo","projectResources":{"resources":[{"folderUri":%q}]}}`, soloID, repoURI)
+	soloCfgPath := filepath.Join(projCfgDir, soloID+".json")
+	if err := os.WriteFile(soloCfgPath, []byte(soloCfg), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseMod := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(soloCfgPath, baseMod, baseMod); err != nil {
+		t.Fatal(err)
+	}
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			resp := fmt.Sprintf(`{
+				"trajectorySummaries": {
+					"conv-new": {
+						"lastModifiedTime": "2026-11-26T09:00:00Z",
+						"trajectoryMetadata": {"projectId": %q, "workspaceUris": [%q]}
+					},
+					"conv-legacy": {
+						"lastModifiedTime": "2026-11-26T10:00:00Z",
+						"trajectoryMetadata": {"workspaceUris": [%q]}
+					},
+					"conv-sidecar": {
+						"lastModifiedTime": "2026-11-26T11:00:00Z",
+						"trajectoryMetadata": {"projectId": %q, "workspaceUris": [%q]}
+					}
+				}
+			}`, soloID, repoURI, repoURI, sidecarID, repoURI)
+			_, _ = w.Write([]byte(resp))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer mockUpstream.Close()
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	insp := inspector.NewInspector(5 * time.Second)
+	p := NewProxy(insp)
+	p.activePort = port
+	p.activeToken = "test-token"
+
+	projects, err := p.GetProjects()
+	if err != nil {
+		t.Fatalf("GetProjects failed: %v", err)
+	}
+	if len(projects) != 1 {
+		t.Fatalf("expected 1 project, got %d: %+v", len(projects), projects)
+	}
+	// Should fold conv-new (by soloID) + conv-legacy (unassigned URI) = 2, while excluding conv-sidecar.
+	if projects[0].SessionCount != 2 {
+		t.Errorf("expected SessionCount=2 (1 projectId + 1 legacy unassigned, excluding sidecar), got %d", projects[0].SessionCount)
+	}
+	wantActive := time.Date(2026, 11, 26, 10, 0, 0, 0, time.UTC)
+	if projects[0].LastActive == nil || !projects[0].LastActive.Equal(wantActive) {
+		t.Errorf("expected LastActive=%v, got %v", wantActive, projects[0].LastActive)
 	}
 }

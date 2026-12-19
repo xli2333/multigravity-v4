@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -152,6 +153,9 @@ type SwarmSnapshot struct {
 	Brief         SwarmBrief          `json:"brief"`
 	Members       []SwarmMemberInfo   `json:"members"`
 	Messages      []SwarmBoardMessage `json:"messages"`
+	TotalMessages int                 `json:"totalMessages,omitempty"`
+	HasMoreBefore bool                `json:"hasMoreBefore,omitempty"`
+	OldestSeq     int                 `json:"oldestSeq,omitempty"`
 	View          *SwarmView          `json:"view,omitempty"`
 	Plan          *SwarmPlan          `json:"plan,omitempty"`
 }
@@ -159,21 +163,23 @@ type SwarmSnapshot struct {
 type swarmBrainTopology struct {
 	brainModTime  int64
 	scannedAt     time.Time
-	knownCoords   map[string]int64  // coordID -> members.json mtime
-	noSwarmDirs   map[string]int64  // non-swarm dirName -> dir mtime
-	memberToCoord map[string]string // memberConvID -> coordID
+	knownCoords   map[string]int64    // coordID -> members.json mtime
+	coordMembers  map[string][]string // coordID -> valid member conversation IDs
+	noSwarmDirs   map[string]int64    // non-swarm dirName -> dir mtime
+	memberToCoord map[string]string   // memberConvID -> coordID
 }
 
 const swarmTopologyScanTTL = 3 * time.Second
 
 var (
-	mentionRegex        = regexp.MustCompile(`@([a-zA-Z0-9_\-]+)`)
-	narratorNameRegex   = regexp.MustCompile(`^narrator(-\d+)?$`)
-	roleWorkerNameRegex = regexp.MustCompile(`^(narrator|monitor)(-\d+)?$`)
-	thinkingHeadingRe   = regexp.MustCompile(`(?:^|\n)\s*\*\*([^*\n]{3,96})\*\*\s*(?:\n|$)`)
-	swarmCoordMu        sync.RWMutex
-	memberToCoordCache  = make(map[string]string)
-	swarmTopologyByBase = make(map[string]*swarmBrainTopology)
+	mentionRegex         = regexp.MustCompile(`@([a-zA-Z0-9_\-]+)`)
+	narratorNameRegex    = regexp.MustCompile(`^narrator(-\d+)?$`)
+	roleWorkerNameRegex  = regexp.MustCompile(`^(narrator|monitor)(-\d+)?$`)
+	thinkingHeadingRe    = regexp.MustCompile(`(?:^|\n)\s*\*\*([^*\n]{3,96})\*\*\s*(?:\n|$)`)
+	swarmCoordMu         sync.RWMutex
+	memberToCoordCache   = make(map[string]string)
+	swarmTopologyByBase  = make(map[string]*swarmBrainTopology)
+	swarmTopologyFlights flightGroup[*swarmBrainTopology]
 )
 
 // flexString unmarshals either a JSON string, number, or null into a string.
@@ -199,15 +205,14 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func indexCoordinatorMembersLocked(topo *swarmBrainTopology, brainBase, coordID string, mtime int64) {
+func readCoordinatorMemberIDs(brainBase, coordID string) ([]string, bool) {
 	if !cascadeIDRe.MatchString(coordID) {
-		return
+		return nil, false
 	}
 	membersPath := filepath.Join(brainBase, coordID, ".system_generated", "swarm", "members.json")
 	data, err := os.ReadFile(membersPath)
 	if err != nil {
-		delete(topo.knownCoords, coordID)
-		return
+		return nil, false
 	}
 	var raw struct {
 		Members map[string]struct {
@@ -215,18 +220,15 @@ func indexCoordinatorMembersLocked(topo *swarmBrainTopology, brainBase, coordID 
 		} `json:"members"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return
+		return nil, false
 	}
-	topo.knownCoords[coordID] = mtime
+	ids := make([]string, 0, len(raw.Members))
 	for _, m := range raw.Members {
 		if m.ConversationID != "" && cascadeIDRe.MatchString(m.ConversationID) {
-			topo.memberToCoord[m.ConversationID] = coordID
-			if len(memberToCoordCache) > 2048 {
-				memberToCoordCache = make(map[string]string)
-			}
-			memberToCoordCache[m.ConversationID] = coordID
+			ids = append(ids, m.ConversationID)
 		}
 	}
+	return ids, true
 }
 
 // resolveSwarmDir locates the .system_generated/swarm directory for a conversation ID.
@@ -237,19 +239,22 @@ func resolveSwarmDir(cascadeID string) (string, string) {
 	if cascadeID == "" || !cascadeIDRe.MatchString(cascadeID) {
 		return "", ""
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", ""
+	for _, agDir := range antigravityHomeCandidates() {
+		if dir, coordID := resolveSwarmDirInBase(filepath.Join(agDir, "brain"), cascadeID); dir != "" {
+			return dir, coordID
+		}
 	}
-	brainBase := filepath.Join(home, ".gemini", "antigravity", "brain")
+	return "", ""
+}
 
+func resolveSwarmDirInBase(brainBase, cascadeID string) (string, string) {
 	// 1. Direct check: is cascadeID the coordinator?
 	directDir := filepath.Join(brainBase, cascadeID, ".system_generated", "swarm")
 	if fi, err := os.Stat(filepath.Join(directDir, "members.json")); err == nil && !fi.IsDir() {
 		return directDir, cascadeID
 	}
 
-	// 2. Positive cache check
+	// 2. Positive cache check (immutable topology snapshot + member map)
 	swarmCoordMu.RLock()
 	topo := swarmTopologyByBase[brainBase]
 	cachedCoord := ""
@@ -267,88 +272,126 @@ func resolveSwarmDir(cascadeID string) (string, string) {
 		}
 	}
 
-	// 3. Topology & negative cache check
+	// 3. Topology & negative cache check (all disk I/O runs outside swarmCoordMu)
 	brainFi, err := os.Stat(brainBase)
 	if err != nil || !brainFi.IsDir() {
 		return "", ""
 	}
 	brainMtime := brainFi.ModTime().UnixNano()
 
-	swarmCoordMu.Lock()
-	defer swarmCoordMu.Unlock()
-
-	if len(swarmTopologyByBase) > 8 {
-		swarmTopologyByBase = make(map[string]*swarmBrainTopology)
+	// Fast negative hit when brain/ mtime and known coordinator members.json mtimes haven't changed within TTL.
+	// Safe without holding swarmCoordMu because published *swarmBrainTopology snapshots are immutable.
+	if topo != nil && !topo.scannedAt.IsZero() && time.Since(topo.scannedAt) < swarmTopologyScanTTL && topo.brainModTime == brainMtime {
+		coordsUnchanged := true
+		for coordID, prevMod := range topo.knownCoords {
+			mPath := filepath.Join(brainBase, coordID, ".system_generated", "swarm", "members.json")
+			fi, sErr := os.Stat(mPath)
+			if sErr != nil || fi.IsDir() || fi.ModTime().UnixNano() != prevMod {
+				coordsUnchanged = false
+				break
+			}
+		}
+		if coordsUnchanged {
+			if coordID := topo.memberToCoord[cascadeID]; coordID != "" {
+				return filepath.Join(brainBase, coordID, ".system_generated", "swarm"), coordID
+			}
+			return "", ""
+		}
 	}
-	topo = swarmTopologyByBase[brainBase]
-	if topo == nil {
-		topo = &swarmBrainTopology{
+
+	// 4. Coalesced per-brainBase directory scan outside swarmCoordMu + atomic snapshot swap.
+	nextTopo, scanErr := swarmTopologyFlights.do(brainBase, func() (*swarmBrainTopology, error) {
+		swarmCoordMu.RLock()
+		prev := swarmTopologyByBase[brainBase]
+		swarmCoordMu.RUnlock()
+
+		// Re-check brain mtime inside singleflight in case an earlier flight already refreshed it.
+		curBrainMtime := brainMtime
+		if bfi, bErr := os.Stat(brainBase); bErr == nil && bfi.IsDir() {
+			curBrainMtime = bfi.ModTime().UnixNano()
+		}
+
+		entries, readErr := os.ReadDir(brainBase)
+		if readErr != nil {
+			return nil, readErr
+		}
+
+		next := &swarmBrainTopology{
+			brainModTime:  curBrainMtime,
+			scannedAt:     time.Now(),
 			knownCoords:   make(map[string]int64),
+			coordMembers:  make(map[string][]string),
 			noSwarmDirs:   make(map[string]int64),
 			memberToCoord: make(map[string]string),
 		}
-		swarmTopologyByBase[brainBase] = topo
-	}
 
-	// Fast negative hit when brain/ mtime and known coordinator members.json mtimes haven't changed within TTL.
-	if !topo.scannedAt.IsZero() && time.Since(topo.scannedAt) < swarmTopologyScanTTL && topo.brainModTime == brainMtime {
-		for coordID, prevMod := range topo.knownCoords {
-			mPath := filepath.Join(brainBase, coordID, ".system_generated", "swarm", "members.json")
-			if fi, sErr := os.Stat(mPath); sErr == nil && !fi.IsDir() {
-				if fi.ModTime().UnixNano() != prevMod {
-					indexCoordinatorMembersLocked(topo, brainBase, coordID, fi.ModTime().UnixNano())
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			dirName := e.Name()
+			var dirMod int64
+			if info, iErr := e.Info(); iErr == nil {
+				dirMod = info.ModTime().UnixNano()
+			}
+			if prev != nil {
+				if prevNoMod, isNoSwarm := prev.noSwarmDirs[dirName]; isNoSwarm && prevNoMod == dirMod && dirMod != 0 {
+					if len(next.noSwarmDirs) < 4096 {
+						next.noSwarmDirs[dirName] = dirMod
+					}
+					continue
 				}
-			} else {
-				delete(topo.knownCoords, coordID)
+			}
+			mPath := filepath.Join(brainBase, dirName, ".system_generated", "swarm", "members.json")
+			fi, sErr := os.Stat(mPath)
+			if sErr != nil || fi.IsDir() {
+				if len(next.noSwarmDirs) < 4096 {
+					next.noSwarmDirs[dirName] = dirMod
+				}
+				continue
+			}
+			mMod := fi.ModTime().UnixNano()
+			var memberIDs []string
+			if prev != nil && prev.knownCoords[dirName] == mMod {
+				if cachedMembers, ok := prev.coordMembers[dirName]; ok {
+					memberIDs = cachedMembers
+				}
+			}
+			if memberIDs == nil {
+				parsedIDs, ok := readCoordinatorMemberIDs(brainBase, dirName)
+				if !ok {
+					continue
+				}
+				memberIDs = parsedIDs
+			}
+			next.knownCoords[dirName] = mMod
+			next.coordMembers[dirName] = memberIDs
+			for _, mid := range memberIDs {
+				if len(next.memberToCoord) < 2048 {
+					next.memberToCoord[mid] = dirName
+				}
 			}
 		}
-		if coordID := topo.memberToCoord[cascadeID]; coordID != "" {
-			return filepath.Join(brainBase, coordID, ".system_generated", "swarm"), coordID
+
+		swarmCoordMu.Lock()
+		if len(swarmTopologyByBase) > 8 {
+			swarmTopologyByBase = make(map[string]*swarmBrainTopology)
 		}
+		swarmTopologyByBase[brainBase] = next
+		for mid, cid := range next.memberToCoord {
+			if len(memberToCoordCache) > 2048 {
+				memberToCoordCache = make(map[string]string)
+			}
+			memberToCoordCache[mid] = cid
+		}
+		swarmCoordMu.Unlock()
+
+		return next, nil
+	})
+	if scanErr != nil || nextTopo == nil {
 		return "", ""
 	}
-
-	entries, err := os.ReadDir(brainBase)
-	if err != nil {
-		return "", ""
-	}
-	if len(topo.noSwarmDirs) > 4096 {
-		topo.noSwarmDirs = make(map[string]int64)
-	}
-	if len(topo.memberToCoord) > 2048 {
-		topo.memberToCoord = make(map[string]string)
-	}
-
-	for _, e := range entries {
-		if !e.IsDir() || e.Name() == cascadeID {
-			continue
-		}
-		dirName := e.Name()
-		var dirMod int64
-		if info, iErr := e.Info(); iErr == nil {
-			dirMod = info.ModTime().UnixNano()
-		}
-		if prevNoMod, isNoSwarm := topo.noSwarmDirs[dirName]; isNoSwarm && prevNoMod == dirMod && dirMod != 0 {
-			continue
-		}
-		mPath := filepath.Join(brainBase, dirName, ".system_generated", "swarm", "members.json")
-		fi, sErr := os.Stat(mPath)
-		if sErr != nil || fi.IsDir() {
-			topo.noSwarmDirs[dirName] = dirMod
-			delete(topo.knownCoords, dirName)
-			continue
-		}
-		delete(topo.noSwarmDirs, dirName)
-		mMod := fi.ModTime().UnixNano()
-		if prevMod, ok := topo.knownCoords[dirName]; !ok || prevMod != mMod {
-			indexCoordinatorMembersLocked(topo, brainBase, dirName, mMod)
-		}
-	}
-
-	topo.brainModTime = brainMtime
-	topo.scannedAt = time.Now()
-
-	if coordID := topo.memberToCoord[cascadeID]; coordID != "" {
+	if coordID := nextTopo.memberToCoord[cascadeID]; coordID != "" {
 		return filepath.Join(brainBase, coordID, ".system_generated", "swarm"), coordID
 	}
 	return "", ""
@@ -478,20 +521,14 @@ func GetSwarmSignature(cascadeID string) string {
 		pSize = fi.Size()
 	}
 
-	home, _ := os.UserHomeDir()
-	brainBase := ""
-	if home != "" {
-		brainBase = filepath.Join(home, ".gemini", "antigravity", "brain")
-	}
+	brainBase := swarmBrainBaseFromSwarmDir(swarmDir)
 
 	var tDigest uint64
-	if membersData, err := os.ReadFile(membersPath); err == nil {
-		var rawMembers struct {
-			Members map[string]rawSwarmMemberEntry `json:"members"`
-		}
-		if json.Unmarshal(membersData, &rawMembers) == nil {
-			_, vMod = resolveSwarmViewPath(brainBase, swarmDir, rawMembers.Members)
-			tDigest = computeMembersTranscriptDigest(brainBase, rawMembers.Members)
+	if fiMembers, err := os.Stat(membersPath); err == nil && !fiMembers.IsDir() {
+		cacheKey := brainBase + "\x00" + coordID
+		if members, mErr := loadCachedSwarmMembers(cacheKey, membersPath, fiMembers); mErr == nil {
+			_, vMod = resolveSwarmViewPath(brainBase, swarmDir, members)
+			tDigest = computeThrottledMembersTranscriptDigest(cacheKey, brainBase, members)
 		}
 	} else if fi, err := os.Stat(filepath.Join(swarmDir, "view.json")); err == nil {
 		vMod = fi.ModTime().UnixNano()
@@ -504,11 +541,618 @@ type cachedSwarmBriefEntry struct {
 	brief SwarmBrief
 }
 
-var (
-	swarmBriefCacheMu sync.RWMutex
-	swarmBriefCache   = make(map[string]cachedSwarmBriefEntry)
-	swarmWorkerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
+type cachedSwarmDigestEntry struct {
+	computedAt time.Time
+	digest     uint64
+}
+
+type cachedMemberTranscriptEntry struct {
+	modTime int64
+	size    int64
+	summary memberTranscriptSummary
+}
+
+type cachedSwarmBoardEntry struct {
+	modTime       int64
+	size          int64
+	offset        int64
+	totalMessages int
+	latestSeq     int
+	postCounts    map[string]int
+	lastPostSeqs  map[string]int
+	messages      []SwarmBoardMessage
+	truncatedHead bool // true when older messages beyond maxCachedBoardMessages were trimmed
+}
+
+const (
+	swarmLargeMemberThreshold     = 32
+	swarmLargeDigestThrottle      = 1500 * time.Millisecond
+	maxSwarmTranscriptCacheSize   = 1024
+	maxSwarmBoardCacheEntries     = 32
+	maxCachedBoardMessages        = 4000
+	defaultSwarmSnapshotMsgLimit  = 200
 )
+
+var (
+	swarmBriefCacheMu      sync.RWMutex
+	swarmBriefCache        = make(map[string]cachedSwarmBriefEntry)
+	swarmMembersCacheMu    sync.RWMutex
+	swarmMembersCache      = make(map[string]cachedSwarmMembersEntry)
+	swarmDigestCacheMu     sync.Mutex
+	swarmDigestCache       = make(map[string]cachedSwarmDigestEntry)
+	swarmTranscriptCacheMu sync.RWMutex
+	swarmTranscriptCache   = make(map[string]cachedMemberTranscriptEntry)
+	swarmBoardCacheMu      sync.RWMutex
+	swarmBoardCache        = make(map[string]*cachedSwarmBoardEntry)
+	swarmBoardFlights      flightGroup[*cachedSwarmBoardEntry]
+	swarmWorkerNameRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$`)
+)
+
+func computeThrottledMembersTranscriptDigest(cacheKey, brainBase string, members map[string]rawSwarmMemberEntry) uint64 {
+	if len(members) <= swarmLargeMemberThreshold {
+		return computeMembersTranscriptDigest(brainBase, members)
+	}
+	now := time.Now()
+	swarmDigestCacheMu.Lock()
+	if entry, ok := swarmDigestCache[cacheKey]; ok && now.Sub(entry.computedAt) < swarmLargeDigestThrottle {
+		d := entry.digest
+		swarmDigestCacheMu.Unlock()
+		return d
+	}
+	swarmDigestCacheMu.Unlock()
+
+	d := computeMembersTranscriptDigest(brainBase, members)
+	swarmDigestCacheMu.Lock()
+	if len(swarmDigestCache) > 128 {
+		swarmDigestCache = make(map[string]cachedSwarmDigestEntry)
+	}
+	swarmDigestCache[cacheKey] = cachedSwarmDigestEntry{computedAt: now, digest: d}
+	swarmDigestCacheMu.Unlock()
+	return d
+}
+
+type cachedSwarmMembersEntry struct {
+	modTime int64
+	size    int64
+	members map[string]rawSwarmMemberEntry
+}
+
+type cachedSwarmMissEntry struct {
+	modTimeNano int64
+	checkedAt   time.Time
+}
+
+var (
+	swarmListMissMu    sync.RWMutex
+	swarmListMissCache = make(map[string]cachedSwarmMissEntry)
+)
+
+const (
+	maxSwarmListMissEntries = 4096
+	swarmMissIdleTTL        = 60 * time.Second
+	swarmMissRunningTTL     = 2 * time.Second
+)
+
+// SwarmListSummary is lightweight swarm metadata attached to conversation list entries.
+type SwarmListSummary struct {
+	HasSwarm           bool
+	WorkingCount       int
+	TotalMembers       int
+	LatestActivityTime time.Time
+}
+
+func loadCachedSwarmMembers(cacheKey, membersPath string, fi os.FileInfo) (map[string]rawSwarmMemberEntry, error) {
+	modTime := fi.ModTime().UnixNano()
+	size := fi.Size()
+
+	swarmMembersCacheMu.RLock()
+	if entry, ok := swarmMembersCache[cacheKey]; ok && entry.modTime == modTime && entry.size == size {
+		members := entry.members
+		swarmMembersCacheMu.RUnlock()
+		return members, nil
+	}
+	swarmMembersCacheMu.RUnlock()
+
+	data, err := os.ReadFile(membersPath)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Members map[string]rawSwarmMemberEntry `json:"members"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	if raw.Members == nil {
+		raw.Members = make(map[string]rawSwarmMemberEntry)
+	}
+
+	swarmMembersCacheMu.Lock()
+	if len(swarmMembersCache) > 128 {
+		swarmMembersCache = make(map[string]cachedSwarmMembersEntry)
+	}
+	swarmMembersCache[cacheKey] = cachedSwarmMembersEntry{
+		modTime: modTime,
+		size:    size,
+		members: raw.Members,
+	}
+	swarmMembersCacheMu.Unlock()
+	return raw.Members, nil
+}
+
+func swarmBrainBaseFromSwarmDir(swarmDir string) string {
+	if swarmDir != "" {
+		// swarmDir is <brainBase>/<coordID>/.system_generated/swarm
+		if base := filepath.Dir(filepath.Dir(filepath.Dir(swarmDir))); base != "" && base != "." {
+			return base
+		}
+	}
+	if agDir := resolveAntigravityHomeDir(); agDir != "" {
+		return filepath.Join(agDir, "brain")
+	}
+	return ""
+}
+
+// InspectSwarmCoordinatorForList inspects whether coordID owns a swarm session and summarizes
+// its active worker count and latest activity time for the conversation list.
+// Non-swarm conversations incur at most two stat syscalls and return nil.
+func InspectSwarmCoordinatorForList(
+	coordID string,
+	rawMemberStatuses map[string]string,
+	rawMemberModTimes map[string]time.Time,
+) *SwarmListSummary {
+	if coordID == "" || !cascadeIDRe.MatchString(coordID) {
+		return nil
+	}
+
+	candidates := antigravityHomeCandidates()
+	isRunning := rawMemberStatuses[coordID] == "CASCADE_RUN_STATUS_RUNNING"
+	var modNano int64
+	if mt, ok := rawMemberModTimes[coordID]; ok && !mt.IsZero() {
+		modNano = mt.UnixNano()
+	}
+	missKey := candidatesCachePrefix(candidates) + "\x00" + coordID
+	now := time.Now()
+	missTTL := swarmMissIdleTTL
+	if isRunning {
+		missTTL = swarmMissRunningTTL
+	}
+	swarmListMissMu.RLock()
+	if miss, ok := swarmListMissCache[missKey]; ok && miss.modTimeNano == modNano && now.Sub(miss.checkedAt) < missTTL {
+		swarmListMissMu.RUnlock()
+		return nil
+	}
+	swarmListMissMu.RUnlock()
+
+	var brainBase, swarmDir, membersPath string
+	var fiMembers os.FileInfo
+	hasInitOnlySwarm := false
+	for _, agDir := range candidates {
+		candBase := filepath.Join(agDir, "brain")
+		candSwarm := filepath.Join(candBase, coordID, ".system_generated", "swarm")
+		candMembers := filepath.Join(candSwarm, "members.json")
+		if fi, err := os.Stat(candMembers); err == nil && !fi.IsDir() {
+			brainBase = candBase
+			swarmDir = candSwarm
+			membersPath = candMembers
+			fiMembers = fi
+			break
+		}
+		if fiSwarm, sErr := os.Stat(filepath.Join(candSwarm, "swarm.json")); sErr == nil && !fiSwarm.IsDir() {
+			hasInitOnlySwarm = true
+		}
+	}
+	if fiMembers == nil {
+		if hasInitOnlySwarm {
+			return &SwarmListSummary{HasSwarm: true}
+		}
+		swarmListMissMu.Lock()
+		if len(swarmListMissCache) >= maxSwarmListMissEntries {
+			swarmListMissCache = make(map[string]cachedSwarmMissEntry)
+		}
+		swarmListMissCache[missKey] = cachedSwarmMissEntry{
+			modTimeNano: modNano,
+			checkedAt:   now,
+		}
+		swarmListMissMu.Unlock()
+		return nil
+	}
+
+	cacheKey := brainBase + "\x00" + coordID
+	members, err := loadCachedSwarmMembers(cacheKey, membersPath, fiMembers)
+	if err != nil {
+		return &SwarmListSummary{HasSwarm: true}
+	}
+
+	totalMembers := len(members)
+	workingCount := 0
+	var latestMod time.Time
+	recordMod := func(t time.Time) {
+		if !t.IsZero() && t.After(latestMod) {
+			latestMod = t
+		}
+	}
+
+	for _, m := range members {
+		cid := strings.TrimSpace(m.ConversationID)
+		if cid != "" {
+			if mt, ok := rawMemberModTimes[cid]; ok {
+				recordMod(mt)
+			}
+		}
+		if m.Killed {
+			continue
+		}
+		tPath := ""
+		if brainBase != "" && cid != "" && cascadeIDRe.MatchString(cid) {
+			tPath = filepath.Join(brainBase, cid, ".system_generated", "logs", "transcript.jsonl")
+		}
+		if rawSt, hasUpstream := rawMemberStatuses[cid]; hasUpstream && rawSt != "" {
+			if rawSt == "CASCADE_RUN_STATUS_RUNNING" {
+				if tPath != "" {
+					if st, _ := readMemberTranscriptActivity(tPath); st == "error" || st == "waiting" {
+						continue
+					}
+				}
+				workingCount++
+			}
+			continue
+		}
+		wakeMode := strings.TrimSpace(m.WakeMode)
+		if strings.EqualFold(wakeMode, "working") {
+			if tPath != "" {
+				if st, _ := readMemberTranscriptActivity(tPath); st == "error" || st == "waiting" {
+					continue
+				}
+			}
+			workingCount++
+		} else if wakeMode == "" && tPath != "" {
+			if st, _ := readMemberTranscriptActivity(tPath); st == "working" {
+				workingCount++
+			}
+		}
+	}
+
+	// While the swarm is actively executing, fold in live filesystem mtimes so the coordinator
+	// reflects real-time progress even before upstream flushes worker summaries.
+	if workingCount > 0 {
+		recordMod(fiMembers.ModTime())
+		if fiBoard, bErr := os.Stat(filepath.Join(swarmDir, "board.jsonl")); bErr == nil && !fiBoard.IsDir() {
+			recordMod(fiBoard.ModTime())
+		}
+		if _, vMod := resolveSwarmViewPath(brainBase, swarmDir, members); vMod > 0 {
+			recordMod(time.Unix(0, vMod))
+		}
+		for _, m := range members {
+			if m.Killed {
+				continue
+			}
+			cid := strings.TrimSpace(m.ConversationID)
+			if cid == "" || !cascadeIDRe.MatchString(cid) {
+				continue
+			}
+			tPath := filepath.Join(brainBase, cid, ".system_generated", "logs", "transcript.jsonl")
+			if fi, tErr := os.Stat(tPath); tErr == nil && !fi.IsDir() {
+				recordMod(fi.ModTime())
+			}
+		}
+	}
+
+	return &SwarmListSummary{
+		HasSwarm:           true,
+		WorkingCount:       workingCount,
+		TotalMembers:       totalMembers,
+		LatestActivityTime: latestMod,
+	}
+}
+
+const swarmPendingBoardWakeWindow = 2 * time.Minute
+
+// SwarmActivityState summarizes live Swarm activity for Watcher notification decisions.
+// Unlike SwarmBrief.Active (which is true whenever members.json exists on disk),
+// SwarmActivityState distinguishes actively collaborating Swarms from finished ones.
+type SwarmActivityState struct {
+	HasSwarm            bool
+	LiveWorkerCount     int
+	LiveWorkerIDs       []string
+	KilledWorkerIDs     map[string]bool
+	WorkingWorkerCount  int
+	BusyWorkerCount     int
+	HasPendingBoardWake bool
+	LatestActivityTime  time.Time
+}
+
+// IsActivelyWorking reports whether any non-killed, non-narrator Swarm worker is currently
+// running, holding a non-daemon background task / notFullyIdle state, or has an unread
+// recent board wakeup assignment in flight.
+func (s *SwarmActivityState) IsActivelyWorking() bool {
+	return s != nil && (s.WorkingWorkerCount > 0 || s.BusyWorkerCount > 0 || s.HasPendingBoardWake)
+}
+
+// IsRecentlyActive reports whether Swarm metadata, board posts, or live workers had activity
+// within window relative to now.
+func (s *SwarmActivityState) IsRecentlyActive(now time.Time, window time.Duration) bool {
+	if s == nil || s.LatestActivityTime.IsZero() || window <= 0 {
+		return false
+	}
+	diff := now.Sub(s.LatestActivityTime)
+	if diff < -5*time.Second {
+		return false
+	}
+	return diff <= window
+}
+
+func isSwarmCoordinatorMember(name, cid, role, coordID string) bool {
+	return (cid != "" && cid == coordID) ||
+		strings.EqualFold(strings.TrimSpace(name), "coordinator") ||
+		strings.EqualFold(strings.TrimSpace(role), "coordinator")
+}
+
+func isSwarmNarratorMember(name, role string) bool {
+	return strings.EqualFold(strings.TrimSpace(role), "narrator") || narratorNameRegex.MatchString(strings.TrimSpace(name))
+}
+
+func boardMessageMentionsWorker(msg SwarmBoardMessage, workerName string) bool {
+	if strings.EqualFold(strings.TrimSpace(msg.Agent), strings.TrimSpace(workerName)) {
+		return false
+	}
+	found := mentionRegex.FindAllStringSubmatch(msg.Text, -1)
+	for _, m := range found {
+		if len(m) <= 1 {
+			continue
+		}
+		target := strings.TrimSpace(m[1])
+		if strings.EqualFold(target, workerName) || strings.EqualFold(target, "all") {
+			return true
+		}
+	}
+	return false
+}
+
+// InspectSwarmActivityForWatcher evaluates whether coordID owns a Swarm with active workers,
+// waiting workers holding background tasks/timers (rawMemberBusy), or recent unread board handoffs.
+// Non-swarm conversations reuse swarmListMissCache and incur at most two stat syscalls.
+func InspectSwarmActivityForWatcher(
+	coordID string,
+	rawMemberStatuses map[string]string,
+	rawMemberBusy map[string]bool,
+	rawMemberModTimes map[string]time.Time,
+	now time.Time,
+) *SwarmActivityState {
+	return inspectSwarmActivityForWatcherInDirs(nil, coordID, rawMemberStatuses, rawMemberBusy, rawMemberModTimes, now)
+}
+
+func inspectSwarmActivityForWatcherInDirs(
+	candidates []string,
+	coordID string,
+	rawMemberStatuses map[string]string,
+	rawMemberBusy map[string]bool,
+	rawMemberModTimes map[string]time.Time,
+	now time.Time,
+) *SwarmActivityState {
+	if coordID == "" || !cascadeIDRe.MatchString(coordID) {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	if candidates == nil {
+		candidates = antigravityHomeCandidates()
+	}
+	isRunning := rawMemberStatuses[coordID] == "CASCADE_RUN_STATUS_RUNNING"
+	var modNano int64
+	if mt, ok := rawMemberModTimes[coordID]; ok && !mt.IsZero() {
+		modNano = mt.UnixNano()
+	}
+	missKey := candidatesCachePrefix(candidates) + "\x00" + coordID
+	wallNow := time.Now()
+	missTTL := swarmMissIdleTTL
+	if isRunning {
+		missTTL = swarmMissRunningTTL
+	}
+	swarmListMissMu.RLock()
+	if miss, ok := swarmListMissCache[missKey]; ok && miss.modTimeNano == modNano && wallNow.Sub(miss.checkedAt) < missTTL {
+		swarmListMissMu.RUnlock()
+		return nil
+	}
+	swarmListMissMu.RUnlock()
+
+	var brainBase, swarmDir, membersPath string
+	var fiMembers os.FileInfo
+	var fiSwarmOnly os.FileInfo
+	for _, agDir := range candidates {
+		candBase := filepath.Join(agDir, "brain")
+		candSwarm := filepath.Join(candBase, coordID, ".system_generated", "swarm")
+		candMembers := filepath.Join(candSwarm, "members.json")
+		if fi, err := os.Stat(candMembers); err == nil && !fi.IsDir() {
+			brainBase = candBase
+			swarmDir = candSwarm
+			membersPath = candMembers
+			fiMembers = fi
+			break
+		}
+		if fiSwarm, sErr := os.Stat(filepath.Join(candSwarm, "swarm.json")); sErr == nil && !fiSwarm.IsDir() {
+			fiSwarmOnly = fiSwarm
+		}
+	}
+	if fiMembers == nil {
+		if fiSwarmOnly != nil {
+			return &SwarmActivityState{
+				HasSwarm:           true,
+				LatestActivityTime: fiSwarmOnly.ModTime(),
+			}
+		}
+		swarmListMissMu.Lock()
+		if len(swarmListMissCache) >= maxSwarmListMissEntries {
+			swarmListMissCache = make(map[string]cachedSwarmMissEntry)
+		}
+		swarmListMissCache[missKey] = cachedSwarmMissEntry{
+			modTimeNano: modNano,
+			checkedAt:   wallNow,
+		}
+		swarmListMissMu.Unlock()
+		return nil
+	}
+
+	cacheKey := brainBase + "\x00" + coordID
+	members, err := loadCachedSwarmMembers(cacheKey, membersPath, fiMembers)
+	if err != nil {
+		return &SwarmActivityState{HasSwarm: true, LatestActivityTime: fiMembers.ModTime()}
+	}
+
+	state := &SwarmActivityState{
+		HasSwarm: true,
+	}
+	var latestActivity time.Time
+	recordActivity := func(t time.Time) {
+		if !t.IsZero() && t.After(latestActivity) {
+			latestActivity = t
+		}
+	}
+
+	type liveWorkerRef struct {
+		name  string
+		entry rawSwarmMemberEntry
+	}
+	liveWorkers := make([]liveWorkerRef, 0, len(members))
+
+	for name, m := range members {
+		cid := strings.TrimSpace(m.ConversationID)
+		if isSwarmCoordinatorMember(name, cid, m.Role, coordID) || isSwarmNarratorMember(name, m.Role) {
+			continue
+		}
+		if m.Killed {
+			if cid != "" {
+				if state.KilledWorkerIDs == nil {
+					state.KilledWorkerIDs = make(map[string]bool)
+				}
+				state.KilledWorkerIDs[cid] = true
+			}
+			continue
+		}
+		state.LiveWorkerCount++
+		if cid != "" {
+			state.LiveWorkerIDs = append(state.LiveWorkerIDs, cid)
+			if mt, ok := rawMemberModTimes[cid]; ok {
+				recordActivity(mt)
+			}
+		}
+		liveWorkers = append(liveWorkers, liveWorkerRef{name: name, entry: m})
+
+		tPath := ""
+		if brainBase != "" && cid != "" && cascadeIDRe.MatchString(cid) {
+			tPath = filepath.Join(brainBase, cid, ".system_generated", "logs", "transcript.jsonl")
+			if fiT, tErr := os.Stat(tPath); tErr == nil && !fiT.IsDir() {
+				recordActivity(fiT.ModTime())
+			}
+		}
+
+		if rawSt, hasUpstream := rawMemberStatuses[cid]; hasUpstream && rawSt != "" {
+			if rawSt == "CASCADE_RUN_STATUS_RUNNING" {
+				if tPath != "" {
+					if st, _ := readMemberTranscriptActivity(tPath); st == "error" || st == "waiting" {
+						continue
+					}
+				}
+				state.WorkingWorkerCount++
+				continue
+			}
+			if rawMemberBusy[cid] {
+				state.BusyWorkerCount++
+			}
+			continue
+		}
+
+		if cid != "" && rawMemberBusy[cid] {
+			state.BusyWorkerCount++
+			continue
+		}
+		wakeMode := strings.TrimSpace(m.WakeMode)
+		if strings.EqualFold(wakeMode, "working") {
+			if tPath != "" {
+				if st, _ := readMemberTranscriptActivity(tPath); st == "error" || st == "waiting" {
+					continue
+				}
+			}
+			state.WorkingWorkerCount++
+		} else if wakeMode == "" && tPath != "" {
+			if st, _ := readMemberTranscriptActivity(tPath); st == "working" {
+				state.WorkingWorkerCount++
+			}
+		}
+	}
+
+	// Only fold filesystem mtimes when live workers exist or board has recent posts,
+	// so historical finished swarms with upstream timestamps from yesterday don't look "recent"
+	// just because a file was copied or created during a test.
+	boardPath := filepath.Join(swarmDir, "board.jsonl")
+	fiBoard, boardErr := os.Stat(boardPath)
+	hasBoard := boardErr == nil && !fiBoard.IsDir() && fiBoard.Size() > 0
+
+	if state.LiveWorkerCount > 0 && hasBoard {
+		msgs, latestSeq, _, _, _, _ := readSwarmBoardWindow(boardPath, fiBoard.ModTime().UnixNano(), fiBoard.Size(), 0, 0, 30)
+		var latestBoardMsgTime time.Time
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if ts := strings.TrimSpace(msgs[i].Time); ts != "" {
+				if parsed, pErr := time.Parse(time.RFC3339Nano, ts); pErr == nil {
+					latestBoardMsgTime = parsed
+					break
+				}
+			}
+		}
+		if !latestBoardMsgTime.IsZero() {
+			recordActivity(latestBoardMsgTime)
+		} else {
+			recordActivity(fiBoard.ModTime())
+		}
+
+		if !state.IsActivelyWorking() && latestSeq > 0 {
+			boardRefTime := latestBoardMsgTime
+			if boardRefTime.IsZero() {
+				boardRefTime = fiBoard.ModTime()
+			}
+			age := now.Sub(boardRefTime)
+			if age >= -5*time.Second && age <= swarmPendingBoardWakeWindow {
+				for _, lw := range liveWorkers {
+					if lw.entry.LastNudgedSeq > lw.entry.LastReadSeq {
+						state.HasPendingBoardWake = true
+						break
+					}
+					if latestSeq <= lw.entry.LastReadSeq {
+						continue
+					}
+					for i := len(msgs) - 1; i >= 0; i-- {
+						msg := msgs[i]
+						if msg.Seq <= lw.entry.LastReadSeq {
+							break
+						}
+						if boardMessageMentionsWorker(msg, lw.name) {
+							state.HasPendingBoardWake = true
+							break
+						}
+					}
+					if state.HasPendingBoardWake {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	if state.WorkingWorkerCount > 0 || state.BusyWorkerCount > 0 || state.HasPendingBoardWake {
+		recordActivity(fiMembers.ModTime())
+		if hasBoard {
+			recordActivity(fiBoard.ModTime())
+		}
+	}
+	if latestActivity.IsZero() && state.LiveWorkerCount > 0 {
+		recordActivity(fiMembers.ModTime())
+	}
+
+	state.LatestActivityTime = latestActivity
+	return state
+}
 
 // readBoardLatestSeqTail reads the highest sequence number near the end of board.jsonl
 // using a bounded reverse-tail seek instead of scanning the entire file from byte 0.
@@ -594,11 +1238,7 @@ func GetSwarmBrief(cascadeID string) *SwarmBrief {
 		return nil
 	}
 
-	home, _ := os.UserHomeDir()
-	brainBase := ""
-	if home != "" {
-		brainBase = filepath.Join(home, ".gemini", "antigravity", "brain")
-	}
+	brainBase := swarmBrainBaseFromSwarmDir(swarmDir)
 
 	total := len(rawMembers.Members)
 	working := 0
@@ -700,8 +1340,8 @@ func oneLineSwarmLabel(s string, maxLen int) string {
 	s = strings.ReplaceAll(s, "`", "")
 	s = strings.ReplaceAll(s, "**", "")
 	s = strings.Join(strings.Fields(s), " ")
-	if maxLen > 0 && len(s) > maxLen {
-		return strings.TrimSpace(s[:maxLen-1]) + "…"
+	if maxLen > 1 {
+		return truncateGraphemeSafe(s, maxLen-1, "…")
 	}
 	return s
 }
@@ -773,7 +1413,23 @@ func extractThinkingHeading(thinking string) string {
 // readMemberTranscriptSummary inspects the tail of a member's transcript.jsonl
 // to extract live runtime status ("working", "waiting", "error"), crisp tool/thinking
 // activity (matching upstream swarm_board/main.mjs), and step count.
+// Cached per (transcriptPath, mtime, size) so large 100+ member swarms only re-read active writers.
 func readMemberTranscriptSummary(transcriptPath string) memberTranscriptSummary {
+	fi, statErr := os.Stat(transcriptPath)
+	if statErr != nil || fi.IsDir() {
+		return memberTranscriptSummary{}
+	}
+	modTime := fi.ModTime().UnixNano()
+	fileSize := fi.Size()
+
+	swarmTranscriptCacheMu.RLock()
+	if cached, ok := swarmTranscriptCache[transcriptPath]; ok && cached.modTime == modTime && cached.size == fileSize {
+		sum := cached.summary
+		swarmTranscriptCacheMu.RUnlock()
+		return sum
+	}
+	swarmTranscriptCacheMu.RUnlock()
+
 	tFile, err := os.Open(transcriptPath)
 	if err != nil {
 		return memberTranscriptSummary{}
@@ -782,10 +1438,31 @@ func readMemberTranscriptSummary(transcriptPath string) memberTranscriptSummary 
 
 	const tailWindow = 256 * 1024
 	discardFirstPartialLine := false
-	if fi, sErr := tFile.Stat(); sErr == nil && fi.Size() > tailWindow {
-		if _, seekErr := tFile.Seek(fi.Size()-tailWindow, io.SeekStart); seekErr == nil {
+	if fileSize > tailWindow {
+		if _, seekErr := tFile.Seek(fileSize-tailWindow, io.SeekStart); seekErr == nil {
 			discardFirstPartialLine = true
 		}
+	}
+
+	storeSummary := func(sum memberTranscriptSummary) memberTranscriptSummary {
+		swarmTranscriptCacheMu.Lock()
+		if len(swarmTranscriptCache) >= maxSwarmTranscriptCacheSize {
+			evicted := 0
+			for k := range swarmTranscriptCache {
+				delete(swarmTranscriptCache, k)
+				evicted++
+				if evicted >= maxSwarmTranscriptCacheSize/2 {
+					break
+				}
+			}
+		}
+		swarmTranscriptCache[transcriptPath] = cachedMemberTranscriptEntry{
+			modTime: modTime,
+			size:    fileSize,
+			summary: sum,
+		}
+		swarmTranscriptCacheMu.Unlock()
+		return sum
 	}
 
 	scanner := bufio.NewScanner(tFile)
@@ -842,7 +1519,7 @@ func readMemberTranscriptSummary(transcriptPath string) memberTranscriptSummary 
 		steps = newest.StepIndex + 1
 	}
 
-	if newest.Status == "ERROR" || newest.Type == "ERROR_MESSAGE" || (newest.ErrorMessage != nil && newest.ErrorMessage.Error.ShortError != "") {
+	if newest.Status == "ERROR" || newest.Type == "ERROR_MESSAGE" || (newest.ErrorMessage != nil && newest.ErrorMessage.Error.ShortError != "") || isSwarmQuotaOrFatalErrorStep(newest.Status, newest.Type, newest.Error, newest.Content) {
 		msg := strings.TrimSpace(newest.Content)
 		if msg == "" && newest.Error != "" {
 			msg = strings.TrimSpace(newest.Error)
@@ -850,10 +1527,8 @@ func readMemberTranscriptSummary(transcriptPath string) memberTranscriptSummary 
 		if msg == "" && newest.ErrorMessage != nil {
 			msg = newest.ErrorMessage.Error.ShortError
 		}
-		if len(msg) > 120 {
-			msg = msg[:120] + "..."
-		}
-		return memberTranscriptSummary{status: "error", activity: msg, steps: steps}
+		msg = truncateGraphemeSafe(msg, 120, "...")
+		return storeSummary(memberTranscriptSummary{status: "error", activity: msg, steps: steps})
 	}
 
 	// 1. Determine whether the member's turn has ended (turnEnded in main.mjs).
@@ -952,12 +1627,12 @@ func readMemberTranscriptSummary(transcriptPath string) memberTranscriptSummary 
 	if idle {
 		status = "waiting"
 	}
-	return memberTranscriptSummary{
+	return storeSummary(memberTranscriptSummary{
 		status:       status,
 		activity:     activity,
 		activityKind: activityKind,
 		steps:        steps,
-	}
+	})
 }
 
 func readMemberTranscriptActivity(transcriptPath string) (statusOverride string, lastActivity string) {
@@ -965,8 +1640,311 @@ func readMemberTranscriptActivity(transcriptPath string) (statusOverride string,
 	return sum.status, sum.activity
 }
 
+func readSwarmBoardWindow(boardPath string, boardMod, boardSize int64, afterSeq, beforeSeq, limit int) (
+	messages []SwarmBoardMessage,
+	latestSeq int,
+	totalMessages int,
+	hasMoreBefore bool,
+	postCounts map[string]int,
+	lastPostSeqs map[string]int,
+) {
+	postCounts = make(map[string]int)
+	lastPostSeqs = make(map[string]int)
+	messages = make([]SwarmBoardMessage, 0)
+	if boardSize <= 0 {
+		return messages, 0, 0, false, postCounts, lastPostSeqs
+	}
+
+	swarmBoardCacheMu.RLock()
+	entry := swarmBoardCache[boardPath]
+	swarmBoardCacheMu.RUnlock()
+
+	needsRefresh := func(e *cachedSwarmBoardEntry) bool {
+		if e == nil {
+			return true
+		}
+		// Cache is already strictly fresher than the caller's stat and fully parsed.
+		if e.modTime > boardMod && e.offset == e.size {
+			return false
+		}
+		return e.offset != boardSize || e.modTime != boardMod
+	}
+
+	if needsRefresh(entry) {
+		for attempt := 0; attempt < 2 && needsRefresh(entry); attempt++ {
+			refreshed, _ := swarmBoardFlights.do(boardPath, func() (*cachedSwarmBoardEntry, error) {
+				swarmBoardCacheMu.RLock()
+				prev := swarmBoardCache[boardPath]
+				swarmBoardCacheMu.RUnlock()
+
+				// Stat live file so coalesced callers pick up the latest appended bytes in one read.
+				curMod, curSize := boardMod, boardSize
+				if fi, sErr := os.Stat(boardPath); sErr == nil && !fi.IsDir() {
+					curMod = fi.ModTime().UnixNano()
+					curSize = fi.Size()
+				}
+				if prev != nil && prev.offset == curSize && prev.modTime == curMod {
+					return prev, nil
+				}
+
+				next := &cachedSwarmBoardEntry{
+					postCounts:   make(map[string]int),
+					lastPostSeqs: make(map[string]int),
+				}
+				if prev != nil && curSize >= prev.offset && !(curSize == prev.size && curMod != prev.modTime) {
+					next.modTime = prev.modTime
+					next.size = prev.size
+					next.offset = prev.offset
+					next.totalMessages = prev.totalMessages
+					next.latestSeq = prev.latestSeq
+					next.truncatedHead = prev.truncatedHead
+					for k, v := range prev.postCounts {
+						next.postCounts[k] = v
+					}
+					for k, v := range prev.lastPostSeqs {
+						next.lastPostSeqs[k] = v
+					}
+					next.messages = make([]SwarmBoardMessage, len(prev.messages))
+					copy(next.messages, prev.messages)
+				}
+
+				if next.offset < curSize || next.modTime != curMod {
+					if boardFile, err := os.Open(boardPath); err == nil {
+						startOffset := next.offset
+						if startOffset > 0 {
+							if _, sErr := boardFile.Seek(startOffset, io.SeekStart); sErr != nil {
+								startOffset = 0
+								next.offset = 0
+								next.totalMessages = 0
+								next.latestSeq = 0
+								next.postCounts = make(map[string]int)
+								next.lastPostSeqs = make(map[string]int)
+								next.messages = nil
+								next.truncatedHead = false
+								_, _ = boardFile.Seek(0, io.SeekStart)
+							}
+						}
+						reader := bufio.NewReaderSize(boardFile, 64*1024)
+						consumed := startOffset
+						for {
+							lineBytes, rErr := reader.ReadBytes('\n')
+							if len(lineBytes) > 0 {
+								// Only advance offset past complete lines (or clean EOF JSON) so partial writes are retried cleanly.
+								trimmed := bytes.TrimSpace(lineBytes)
+								if len(trimmed) > 0 {
+									var msg SwarmBoardMessage
+									if uErr := json.Unmarshal(trimmed, &msg); uErr == nil {
+										consumed += int64(len(lineBytes))
+										next.totalMessages++
+										if msg.Seq > next.latestSeq {
+											next.latestSeq = msg.Seq
+										}
+										if msg.Agent != "" && !strings.HasPrefix(msg.Text, "[channel]") {
+											next.postCounts[msg.Agent]++
+											if msg.Seq > next.lastPostSeqs[msg.Agent] {
+												next.lastPostSeqs[msg.Agent] = msg.Seq
+											}
+										}
+										next.messages = append(next.messages, msg)
+									} else if rErr == nil {
+										consumed += int64(len(lineBytes))
+									}
+								} else if rErr == nil {
+									consumed += int64(len(lineBytes))
+								}
+							}
+							if rErr != nil {
+								break
+							}
+						}
+						_ = boardFile.Close()
+						if len(next.messages) > maxCachedBoardMessages {
+							drop := len(next.messages) - maxCachedBoardMessages
+							next.messages = append([]SwarmBoardMessage(nil), next.messages[drop:]...)
+							next.truncatedHead = true
+						}
+						next.offset = consumed
+						next.size = curSize
+						next.modTime = curMod
+					}
+				}
+
+				swarmBoardCacheMu.Lock()
+				if len(swarmBoardCache) >= maxSwarmBoardCacheEntries {
+					swarmBoardCache = make(map[string]*cachedSwarmBoardEntry)
+				}
+				swarmBoardCache[boardPath] = next
+				swarmBoardCacheMu.Unlock()
+				return next, nil
+			})
+			if refreshed != nil {
+				entry = refreshed
+			}
+		}
+	}
+
+	if entry == nil {
+		return messages, 0, 0, false, postCounts, lastPostSeqs
+	}
+
+	// Published *cachedSwarmBoardEntry snapshots are immutable; safe to read without holding swarmBoardCacheMu.
+	latestSeq = entry.latestSeq
+	totalMessages = entry.totalMessages
+	for k, v := range entry.postCounts {
+		postCounts[k] = v
+	}
+	for k, v := range entry.lastPostSeqs {
+		lastPostSeqs[k] = v
+	}
+	needDiskFallback := entry.truncatedHead && (beforeSeq > 0 || (afterSeq > 0 && len(entry.messages) > 0 && afterSeq < entry.messages[0].Seq))
+	cachedCopy := entry.messages
+	truncatedHead := entry.truncatedHead
+
+	if needDiskFallback {
+		if boardFile, err := os.Open(boardPath); err == nil {
+			defer boardFile.Close()
+			scanner := bufio.NewScanner(boardFile)
+			scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+			for scanner.Scan() {
+				line := bytes.TrimSpace(scanner.Bytes())
+				if len(line) == 0 {
+					continue
+				}
+				var msg SwarmBoardMessage
+				if json.Unmarshal(line, &msg) == nil {
+					if beforeSeq > 0 {
+						if msg.Seq < beforeSeq {
+							messages = append(messages, msg)
+						}
+					} else if msg.Seq > afterSeq {
+						messages = append(messages, msg)
+					}
+				}
+			}
+		}
+	} else {
+		for _, msg := range cachedCopy {
+			if beforeSeq > 0 {
+				if msg.Seq < beforeSeq {
+					messages = append(messages, msg)
+				}
+			} else if msg.Seq > afterSeq {
+				messages = append(messages, msg)
+			}
+		}
+		if truncatedHead && beforeSeq == 0 && afterSeq == 0 {
+			hasMoreBefore = true
+		}
+	}
+
+	if limit > 0 && len(messages) > limit {
+		if beforeSeq > 0 || afterSeq == 0 {
+			messages = messages[len(messages)-limit:]
+			hasMoreBefore = true
+		} else {
+			messages = messages[:limit]
+		}
+	}
+	return messages, latestSeq, totalMessages, hasMoreBefore, postCounts, lastPostSeqs
+}
+
 // GetSwarmSnapshot returns full details of the swarm, checking ETag.
 func GetSwarmSnapshot(cascadeID string, afterSeq int, clientETag string) (*SwarmSnapshot, bool, error) {
+	return GetSwarmSnapshotPaged(cascadeID, afterSeq, 0, 0, clientETag)
+}
+
+// GetSwarmSnapshotPaged returns swarm state with optional tail-window pagination (limit),
+// backward paging (beforeSeq), or forward incremental polling (afterSeq), plus ETag short-circuit.
+func GetSwarmSnapshotPaged(cascadeID string, afterSeq, beforeSeq, limit int, clientETag string) (*SwarmSnapshot, bool, error) {
+	return GetSwarmSnapshotPagedWithETagSuffix(cascadeID, afterSeq, beforeSeq, limit, clientETag, "")
+}
+
+// isSwarmQuotaOrFatalErrorStep detects quota-exhausted, rate-limit, or fatal error payloads
+// recorded in a swarm member's trailing transcript step even when its status is not "ERROR".
+func isSwarmQuotaOrFatalErrorStep(stepStatus, stepType, errField, content string) bool {
+	if strings.TrimSpace(errField) != "" {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(stepStatus), "FAILED") || strings.EqualFold(strings.TrimSpace(stepStatus), "CANCELED") || strings.EqualFold(strings.TrimSpace(stepStatus), "CANCELLED") {
+		return true
+	}
+	if stepType != "GENERIC" && stepType != "SYSTEM_MESSAGE" && stepType != "" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(content))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "quota exhausted") ||
+		strings.Contains(lower, "out of quota") ||
+		strings.Contains(lower, "resource_exhausted") ||
+		strings.Contains(lower, "model quota limit") ||
+		strings.Contains(lower, "usage limit reached") ||
+		strings.Contains(lower, "rate limit exceeded")
+}
+
+// reconcileSwarmMemberStatus aligns a swarm member's display status with both its transcript tail
+// and live upstream trajectory run status (Antigravity 2.41 parity: failed, stuck, or quota-exhausted
+// workers must never continue appearing as "working" or inflate workingCount).
+func reconcileSwarmMemberStatus(rm rawSwarmMemberEntry, trSum memberTranscriptSummary, hasUpstream bool, rawStatus string) (string, string) {
+	if rm.Killed {
+		return "killed", trSum.activity
+	}
+	if trSum.status == "error" {
+		return "error", trSum.activity
+	}
+	if hasUpstream {
+		up := strings.ToUpper(strings.TrimSpace(rawStatus))
+		switch up {
+		case "CASCADE_RUN_STATUS_ERROR", "CASCADE_RUN_STATUS_FAILED":
+			act := trSum.activity
+			if act == "" {
+				act = "Execution failed"
+			}
+			return "error", act
+		case "CASCADE_RUN_STATUS_RUNNING":
+			if trSum.status == "waiting" {
+				return "waiting", trSum.activity
+			}
+			return "working", trSum.activity
+		case "CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_CANCELED", "CASCADE_RUN_STATUS_CANCELLED", "CASCADE_RUN_STATUS_STOPPED":
+			if trSum.status == "waiting" {
+				return "waiting", trSum.activity
+			}
+			if trSum.status == "working" {
+				act := trSum.activity
+				if act == "" {
+					act = "Stopped mid-turn"
+				}
+				return "stuck", act
+			}
+			if strings.EqualFold(strings.TrimSpace(rm.WakeMode), "waiting") || strings.TrimSpace(string(rm.WaitSince)) != "" {
+				return "waiting", trSum.activity
+			}
+			if up == "CASCADE_RUN_STATUS_CANCELED" || up == "CASCADE_RUN_STATUS_CANCELLED" || up == "CASCADE_RUN_STATUS_STOPPED" {
+				return "stuck", trSum.activity
+			}
+			return "waiting", trSum.activity
+		}
+	}
+	if trSum.status != "" {
+		return trSum.status, trSum.activity
+	}
+	if strings.EqualFold(strings.TrimSpace(rm.WakeMode), "waiting") {
+		return "waiting", trSum.activity
+	}
+	return "working", trSum.activity
+}
+
+// GetSwarmSnapshotPagedWithETagSuffix behaves like GetSwarmSnapshotPaged while incorporating an
+// optional caller-supplied ETag suffix (e.g. translation preference & cache version) before 304 matching.
+func GetSwarmSnapshotPagedWithETagSuffix(cascadeID string, afterSeq, beforeSeq, limit int, clientETag, etagSuffix string) (*SwarmSnapshot, bool, error) {
+	return GetSwarmSnapshotPagedWithUpstream(cascadeID, afterSeq, beforeSeq, limit, clientETag, etagSuffix, nil)
+}
+
+// GetSwarmSnapshotPagedWithUpstream behaves like GetSwarmSnapshotPagedWithETagSuffix and additionally
+// reconciles each member's live status against upstream GetAllCascadeTrajectories run states.
+func GetSwarmSnapshotPagedWithUpstream(cascadeID string, afterSeq, beforeSeq, limit int, clientETag, etagSuffix string, rawMemberStatuses map[string]string) (*SwarmSnapshot, bool, error) {
 	swarmDir, coordID := resolveSwarmDir(cascadeID)
 	if swarmDir == "" {
 		return nil, false, os.ErrNotExist
@@ -998,80 +1976,65 @@ func GetSwarmSnapshot(cascadeID string, afterSeq int, clientETag string) (*Swarm
 		return nil, false, err
 	}
 
-	home, _ := os.UserHomeDir()
-	brainBase := ""
-	if home != "" {
-		brainBase = filepath.Join(home, ".gemini", "antigravity", "brain")
-	}
+	brainBase := swarmBrainBaseFromSwarmDir(swarmDir)
 
 	viewPath, viewMod := resolveSwarmViewPath(brainBase, swarmDir, rawMembers.Members)
 	plan, planMod, planSize := readSwarmPlan(swarmDir)
 	tDigest := computeMembersTranscriptDigest(brainBase, rawMembers.Members)
 
-	currentETag := fmt.Sprintf(`"%d-%d-%d-%d-%d-%d-%d-%x"`, fiMembers.ModTime().UnixNano(), fiMembers.Size(), boardMod, boardSize, viewMod, planMod, planSize, tDigest)
-	if clientETag != "" && clientETag == currentETag {
+	var upDigest uint64
+	if len(rawMemberStatuses) > 0 {
+		h := newFNV64()
+		names := make([]string, 0, len(rawMembers.Members))
+		for name := range rawMembers.Members {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			cid := rawMembers.Members[name].ConversationID
+			if st, ok := rawMemberStatuses[cid]; ok && st != "" {
+				h.str(name)
+				h.str(st)
+			}
+		}
+		upDigest = uint64(h)
+	}
+
+	currentETag := fmt.Sprintf(`"%d-%d-%d-%d-%d-%d-%d-%x-%x-%d-%d-%d%s"`,
+		fiMembers.ModTime().UnixNano(), fiMembers.Size(), boardMod, boardSize,
+		viewMod, planMod, planSize, tDigest, upDigest, afterSeq, beforeSeq, limit, etagSuffix)
+	if clientETag != "" && ifNoneMatchMatches(clientETag, currentETag) {
 		return nil, true, nil
 	}
 
-	// Read board.jsonl
-	messages := make([]SwarmBoardMessage, 0)
-	latestSeq := 0
-	postCounts := make(map[string]int)
-	lastPostSeqs := make(map[string]int)
-	if boardFile, err := os.Open(boardPath); err == nil {
-		defer boardFile.Close()
-		scanner := bufio.NewScanner(boardFile)
-		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
-			var msg SwarmBoardMessage
-			if err := json.Unmarshal(line, &msg); err == nil {
-				if msg.Seq > latestSeq {
-					latestSeq = msg.Seq
-				}
-				if msg.Agent != "" && !strings.HasPrefix(msg.Text, "[channel]") {
-					postCounts[msg.Agent]++
-					if msg.Seq > lastPostSeqs[msg.Agent] {
-						lastPostSeqs[msg.Agent] = msg.Seq
-					}
-				}
-				if msg.Seq > afterSeq {
-					// extract mentions
-					found := mentionRegex.FindAllStringSubmatch(msg.Text, -1)
-					mentions := make([]string, 0, len(found))
-					for _, m := range found {
-						if len(m) > 1 {
-							mentions = append(mentions, m[1])
-						}
-					}
-					msg.Mentions = mentions
-					messages = append(messages, msg)
-				}
+	// Read board.jsonl incrementally via cached byte offset so long-running swarms
+	// do not re-parse tens of megabytes of JSONL on every poll tick.
+	messages, latestSeq, totalMessages, hasMoreBefore, postCounts, lastPostSeqs := readSwarmBoardWindow(boardPath, boardMod, boardSize, afterSeq, beforeSeq, limit)
+	for i := range messages {
+		found := mentionRegex.FindAllStringSubmatch(messages[i].Text, -1)
+		mentions := make([]string, 0, len(found))
+		for _, m := range found {
+			if len(m) > 1 {
+				mentions = append(mentions, m[1])
 			}
 		}
+		messages[i].Mentions = mentions
+	}
+	oldestSeq := 0
+	if len(messages) > 0 {
+		oldestSeq = messages[0].Seq
 	}
 
 	members := make([]SwarmMemberInfo, 0, len(rawMembers.Members))
 	workingCount := 0
 	for name, rm := range rawMembers.Members {
-		status := "waiting"
-		if rm.Killed {
-			status = "killed"
-		} else {
-			status = "working"
-		}
-
 		var trSum memberTranscriptSummary
 		if !rm.Killed && rm.ConversationID != "" && cascadeIDRe.MatchString(rm.ConversationID) {
 			tPath := filepath.Join(brainBase, rm.ConversationID, ".system_generated", "logs", "transcript.jsonl")
 			trSum = readMemberTranscriptSummary(tPath)
-			if trSum.status != "" {
-				status = trSum.status
-			}
 		}
+		rawSt, hasUpstream := rawMemberStatuses[rm.ConversationID]
+		status, activity := reconcileSwarmMemberStatus(rm, trSum, hasUpstream && rawSt != "", rawSt)
 		if status == "working" {
 			workingCount++
 		}
@@ -1081,10 +2044,21 @@ func GetSwarmSnapshot(cascadeID string, afterSeq int, clientETag string) (*Swarm
 			unread = 0
 		}
 
+		memberModel := strings.TrimSpace(rm.Model)
+		if rm.ConversationID != "" && cascadeIDRe.MatchString(rm.ConversationID) {
+			actual := strings.TrimSpace(resolveSubagentRuntimeModel(rm.ConversationID))
+			if actual == "" {
+				actual = peekSubagentLiveModel(rm.ConversationID)
+			}
+			if actual != "" {
+				memberModel = actual
+			}
+		}
+
 		members = append(members, SwarmMemberInfo{
 			Name:           name,
 			ConversationID: rm.ConversationID,
-			Model:          rm.Model,
+			Model:          memberModel,
 			Role:           rm.Role,
 			WakeMode:       rm.WakeMode,
 			WaitSince:      string(rm.WaitSince),
@@ -1092,7 +2066,7 @@ func GetSwarmSnapshot(cascadeID string, afterSeq int, clientETag string) (*Swarm
 			LastNudgedSeq:  rm.LastNudgedSeq,
 			Killed:         rm.Killed,
 			Status:         status,
-			LastActivity:   trSum.activity,
+			LastActivity:   activity,
 			ActivityKind:   trSum.activityKind,
 			Steps:          trSum.steps,
 			Posts:          postCounts[name],
@@ -1163,6 +2137,9 @@ func GetSwarmSnapshot(cascadeID string, afterSeq int, clientETag string) (*Swarm
 		Brief:         brief,
 		Members:       members,
 		Messages:      messages,
+		TotalMessages: totalMessages,
+		HasMoreBefore: hasMoreBefore,
+		OldestSeq:     oldestSeq,
 		View:          view,
 		Plan:          plan,
 	}
@@ -1199,9 +2176,47 @@ func (p *Proxy) HandleGetSwarm(w http.ResponseWriter, r *http.Request) {
 			afterSeq = n
 		}
 	}
+	beforeSeq := 0
+	if s := r.URL.Query().Get("beforeSeq"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			beforeSeq = n
+		}
+	} else if s := r.URL.Query().Get("before_seq"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			beforeSeq = n
+		}
+	}
+	limit := 0
+	if s := r.URL.Query().Get("limit"); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			if n > 500 {
+				n = 500
+			}
+			limit = n
+		}
+	} else if afterSeq == 0 && beforeSeq == 0 {
+		limit = defaultSwarmSnapshotMsgLimit
+	}
 	clientETag := r.Header.Get("If-None-Match")
+	reqLangHint := extractRequestLangHint(r)
+	swarmDir, preCoordID := resolveSwarmDir(cascadeID)
+	preSuffix := p.swarmTranslateETagSuffix(preCoordID, reqLangHint)
 
-	snap, notModified, err := GetSwarmSnapshot(cascadeID, afterSeq, clientETag)
+	var rawMemberStatuses map[string]string
+	if swarmDir != "" {
+		if memberIDs := readSwarmMemberConversationIDs(swarmDir); len(memberIDs) > 0 {
+			if live := p.liveSummaries(memberIDs); len(live) > 0 {
+				rawMemberStatuses = make(map[string]string, len(live))
+				for id, info := range live {
+					if info.Status != "" {
+						rawMemberStatuses[id] = info.Status
+					}
+				}
+			}
+		}
+	}
+
+	snap, notModified, err := GetSwarmSnapshotPagedWithUpstream(cascadeID, afterSeq, beforeSeq, limit, clientETag, preSuffix, rawMemberStatuses)
 	if err != nil {
 		if os.IsNotExist(err) {
 			writeJSONError(w, "no active swarm found for this conversation", http.StatusNotFound)
@@ -1214,6 +2229,40 @@ func (p *Proxy) HandleGetSwarm(w http.ResponseWriter, r *http.Request) {
 	if notModified {
 		w.WriteHeader(http.StatusNotModified)
 		return
+	}
+
+	if snap != nil {
+		rpcBudget := maxSubagentLiveModelRPCProbes
+		for i := range snap.Members {
+			m := &snap.Members[i]
+			if m.Killed || m.ConversationID == "" || !cascadeIDRe.MatchString(m.ConversationID) {
+				continue
+			}
+			curLower := strings.ToLower(strings.TrimSpace(m.Model))
+			if curLower == "" || curLower == "inherit" || curLower == "default" {
+				if actual := p.resolveSubagentRuntimeModelLive(m.ConversationID, m.Status == "working", true, &rpcBudget); actual != "" {
+					m.Model = actual
+				}
+			}
+		}
+	}
+
+	waitCap := swarmTranslateInitialWait
+	if afterSeq > 0 || beforeSeq > 0 {
+		waitCap = swarmTranslatePollWait
+	}
+	if snap != nil {
+		uiLang := resolveRequestUILang(r)
+		if snap.Title == "蜂群协作" {
+			snap.Title = LocalizeAPITextForLang(uiLang, snap.Title)
+		}
+		if snap.Brief.Title == "蜂群协作" {
+			snap.Brief.Title = LocalizeAPITextForLang(uiLang, snap.Brief.Title)
+		}
+	}
+	p.ApplySwarmSnapshotTranslation(r.Context(), snap, reqLangHint, waitCap)
+	if postSuffix := p.swarmTranslateETagSuffix(snap.CoordinatorID, reqLangHint); postSuffix != preSuffix && strings.HasSuffix(snap.ETag, preSuffix+`"`) {
+		snap.ETag = strings.TrimSuffix(snap.ETag, preSuffix+`"`) + postSuffix + `"`
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1272,7 +2321,7 @@ func (p *Proxy) HandleSwarmFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := fmt.Sprintf("@narrator user feedback: %s", feedback)
-	if err := p.sendCascadeTextMessage(targetConv, msg); err != nil {
+	if err := p.sendCascadeTextMessage(r.Context(), targetConv, msg); err != nil {
 		slog.Warn("[Swarm] Failed to send feedback to coordinator", "conv", targetConv, "err", err)
 		writeJSONError(w, "failed to dispatch feedback: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -1336,8 +2385,8 @@ func (p *Proxy) HandleSwarmNudge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	msg := fmt.Sprintf("@%s 请汇报当前进展与卡点", worker)
-	if err := p.sendCascadeTextMessage(targetConv, msg); err != nil {
+	msg := LocalizeAPITextForLang(resolveRequestUILang(r), fmt.Sprintf("@%s 请汇报当前进展与卡点", worker))
+	if err := p.sendCascadeTextMessage(r.Context(), targetConv, msg); err != nil {
 		slog.Warn("[Swarm] Failed to send nudge to worker", "worker", worker, "conv", targetConv, "err", err)
 		writeJSONError(w, "failed to dispatch nudge: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -1348,7 +2397,10 @@ func (p *Proxy) HandleSwarmNudge(w http.ResponseWriter, r *http.Request) {
 }
 
 // sendCascadeTextMessage sends a single text prompt to the upstream language_server for a cascade.
-func (p *Proxy) sendCascadeTextMessage(cascadeID, text string) error {
+func (p *Proxy) sendCascadeTextMessage(ctx context.Context, cascadeID, text string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	port, token := p.ActiveUpstream()
 	if p.insp != nil {
 		if cur := p.insp.Current(); cur != nil && cur.IsHealthy && cur.Port > 0 {
@@ -1372,7 +2424,7 @@ func (p *Proxy) sendCascadeTextMessage(cascadeID, text string) error {
 	}
 
 	msgURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage")
-	msgReq, err := http.NewRequest(http.MethodPost, msgURL, strings.NewReader(string(msgBytes)))
+	msgReq, err := http.NewRequestWithContext(ctx, http.MethodPost, msgURL, strings.NewReader(string(msgBytes)))
 	if err != nil {
 		return err
 	}
@@ -1388,6 +2440,7 @@ func (p *Proxy) sendCascadeTextMessage(cascadeID, text string) error {
 	}
 	defer resp.Body.Close()
 
+	drainResponseBody(resp.Body)
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("upstream returned status %d", resp.StatusCode)
 	}

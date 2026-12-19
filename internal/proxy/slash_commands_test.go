@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"antigravity-mobile/internal/cockpit"
 	"antigravity-mobile/internal/inspector"
+	"antigravity-mobile/internal/testutil"
 )
 
 func TestBuildSlashCommandTables(t *testing.T) {
@@ -21,7 +23,8 @@ func TestBuildSlashCommandTables(t *testing.T) {
 	raw := []upstreamSlashCommand{
 		mk("plan", "SLASH_COMMAND_TYPE_SYSTEM", "ballot"),
 		mk("zeta-skill", "SLASH_COMMAND_TYPE_SKILL", "z"),
-		mk("schedule", "SLASH_COMMAND_TYPE_SYSTEM", "schedule"), // 隐藏
+		mk("schedule", "SLASH_COMMAND_TYPE_SYSTEM", "schedule"),  // 隐藏
+		mk("automation", "SLASH_COMMAND_TYPE_SKILL", "schedule"), // 定时任务创建向导：开放给移动端
 		mk("alpha-skill", "SLASH_COMMAND_TYPE_SKILL", "a"),
 		mk("goal", "SLASH_COMMAND_TYPE_SYSTEM", "timer"),
 		mk("plan", "SLASH_COMMAND_TYPE_SYSTEM", "dup"), // 重复名：忽略
@@ -34,7 +37,7 @@ func TestBuildSlashCommandTables(t *testing.T) {
 	for _, o := range options {
 		names = append(names, o.Kind+":"+o.Name)
 	}
-	want := "system:goal,system:plan,system:workflow,skill:alpha-skill,skill:zeta-skill"
+	want := "system:btw,system:goal,system:plan,system:workflow,skill:alpha-skill,skill:automation,skill:zeta-skill"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("menu = %v, want %s", names, want)
 	}
@@ -53,12 +56,14 @@ func TestBuildSlashCommandTables(t *testing.T) {
 
 func newSlashTestProxy(t *testing.T, slashCalls *int32, sent *map[string]interface{}) *Proxy {
 	t.Helper()
+	testutil.TempHome(t)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/GetSlashCommands"):
 			atomic.AddInt32(slashCalls, 1)
 			_, _ = w.Write([]byte(`{"commands":[
+			  {"info":{"name":"compact","type":"SLASH_COMMAND_TYPE_SYSTEM","icon":"collapse_all","modelFacingText":"<COMPACT>summarize context</COMPACT>"},"title":"compact","description":"Compact context"},
 			  {"info":{"name":"plan","type":"SLASH_COMMAND_TYPE_SYSTEM","icon":"ballot","modelFacingText":"<PLAN>think first</PLAN>"},"title":"plan","description":"Plan carefully"},
 			  {"info":{"name":"bird-twitter","type":"SLASH_COMMAND_TYPE_SKILL","definitionPath":"/x/SKILL.md","modelFacingText":"<SKILL>use bird</SKILL>"},"title":"bird-twitter","description":"Twitter"},
 			  {"info":{"name":"schedule","type":"SLASH_COMMAND_TYPE_SYSTEM","modelFacingText":"S"},"title":"schedule","description":"hidden"}]}`))
@@ -106,7 +111,7 @@ func TestSlashCommandsEndpointAndCache(t *testing.T) {
 		return res
 	}
 	res := get("/gateway/slash-commands")
-	if len(res.Commands) != 3 || res.Commands[0].Name != "plan" || res.Commands[1].Name != "workflow" || res.Commands[2].Name != "bird-twitter" {
+	if len(res.Commands) != 5 || res.Commands[0].Name != "btw" || res.Commands[1].Name != "compact" || res.Commands[2].Name != "plan" || res.Commands[3].Name != "workflow" || res.Commands[4].Name != "bird-twitter" {
 		t.Fatalf("commands = %+v", res.Commands)
 	}
 	get("/gateway/slash-commands")
@@ -161,6 +166,30 @@ func TestSendExpandsSlashCommandToAuthoritativeInfo(t *testing.T) {
 	// 隐藏命令仍可被解析
 	if rec = doSend(p, `{"cascadeId":"c1","items":[{"item":{"slashCommand":{"info":{"name":"schedule"}}}}]}`, nil); rec.Code != http.StatusOK {
 		t.Errorf("hidden command must still resolve, got %d", rec.Code)
+	}
+
+	// 多斜杠命令组合：按顺序展开所有命令条目，并保留中间空格分隔项与尾部正文
+	rec = doSend(p, `{"cascadeId":"c1","items":[{"item":{"slashCommand":{"info":{"name":"plan"}}}},{"text":" "},{"item":{"slashCommand":{"info":{"name":"bird-twitter"}}}},{"text":" 联合执行"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-slash => %d %s", rec.Code, rec.Body.String())
+	}
+	items, _ = sent["items"].([]interface{})
+	if len(items) != 4 {
+		t.Fatalf("multi-slash forwarded items = %v", sent["items"])
+	}
+	firstInfo := items[0].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	secondInfo := items[2].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	if firstInfo["modelFacingText"] != "<PLAN>think first</PLAN>" {
+		t.Errorf("first slash command not expanded: %v", firstInfo)
+	}
+	if items[1].(map[string]interface{})["text"] != " " {
+		t.Errorf("spacer between slash commands lost: %v", items[1])
+	}
+	if secondInfo["modelFacingText"] != "<SKILL>use bird</SKILL>" || secondInfo["definitionPath"] != "/x/SKILL.md" {
+		t.Errorf("second slash command not expanded: %v", secondInfo)
+	}
+	if items[3].(map[string]interface{})["text"] != " 联合执行" {
+		t.Errorf("trailing text lost: %v", items[3])
 	}
 }
 
@@ -252,5 +281,189 @@ func TestExtractUserInputSlashCommands(t *testing.T) {
 	}
 	if cmds[1].Name != "vip-memory" || cmds[1].Icon != "code_blocks" || cmds[1].Kind != "skill" {
 		t.Errorf("unexpected cmd[1]: %+v", cmds[1])
+	}
+}
+
+func TestSendUpgradesLeadingPlainTextSystemSlashCommands(t *testing.T) {
+	var calls int32
+	var sent map[string]interface{}
+	p := newSlashTestProxy(t, &calls, &sent)
+
+	// 1. Plain-text "/compact" from older clients or manual typing upgrades to structured slashCommand
+	rec := doSend(p, `{"cascadeId":"c-plain-1","items":[{"text":"/compact"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	items, _ := sent["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("expected 1 upgraded item for /compact, got %v", sent["items"])
+	}
+	info := items[0].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	if info["name"] != "compact" || info["modelFacingText"] != "<COMPACT>summarize context</COMPACT>" {
+		t.Fatalf("unexpected upgraded compact info: %v", info)
+	}
+
+	// 2. Leading "/Plan 帮我拆分步骤" (case-insensitive + trailing text) upgrades and preserves remainder
+	sent = nil
+	rec = doSend(p, `{"cascadeId":"c-plain-2","items":[{"text":"  /Plan 帮我拆分步骤"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	items, _ = sent["items"].([]interface{})
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items for /Plan + text, got %v", sent["items"])
+	}
+	info = items[0].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	if info["name"] != "plan" || info["modelFacingText"] != "<PLAN>think first</PLAN>" {
+		t.Fatalf("unexpected upgraded plan info: %v", info)
+	}
+	if items[1].(map[string]interface{})["text"] != " 帮我拆分步骤" {
+		t.Fatalf("trailing text mismatch: %v", items[1])
+	}
+
+	// 3. Legacy text-only payload {"text": "/compact"} also upgrades
+	sent = nil
+	rec = doSend(p, `{"cascadeId":"c-plain-3","text":"/compact"}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	items, _ = sent["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("expected 1 upgraded item for legacy text /compact, got %v", sent["items"])
+	}
+	info = items[0].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	if info["name"] != "compact" {
+		t.Fatalf("unexpected legacy compact info: %v", info)
+	}
+
+	// 4. Mid-sentence mention, file path, unknown slash, skill, and hidden system command stay plain text
+	for _, tc := range []struct {
+		id   string
+		text string
+	}{
+		{"c-keep-1", "为什么 /compact 没生效"},
+		{"c-keep-2", "/Users/hal9000/Projects/test.go"},
+		{"c-keep-3", "/plan/readme.md"},
+		{"c-keep-4", "/unknown-cmd hello"},
+		{"c-keep-5", "/bird-twitter 搜一下"},
+		{"c-keep-6", "/schedule 明天提醒我"},
+	} {
+		sent = nil
+		body, _ := json.Marshal(map[string]interface{}{
+			"cascadeId": tc.id,
+			"items":     []interface{}{map[string]interface{}{"text": tc.text}},
+		})
+		rec = doSend(p, string(body), nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status %d: %s", tc.id, rec.Code, rec.Body.String())
+		}
+		items, _ = sent["items"].([]interface{})
+		if len(items) != 1 || items[0].(map[string]interface{})["text"] != tc.text {
+			t.Errorf("%s must stay plain text %q, got %v", tc.id, tc.text, items)
+		}
+	}
+
+	// 5. File paths starting with "/" must NOT even trigger GetSlashCommands
+	var pathCalls int32
+	var pathSent map[string]interface{}
+	p2 := newSlashTestProxy(t, &pathCalls, &pathSent)
+	rec = doSend(p2, `{"cascadeId":"c-path","items":[{"text":"/Users/hal9000/file.txt"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("path status %d", rec.Code)
+	}
+	if atomic.LoadInt32(&pathCalls) != 0 {
+		t.Errorf("file path must not trigger GetSlashCommands, calls = %d", pathCalls)
+	}
+}
+
+func TestSlashCommandsUsageCountPropagation(t *testing.T) {
+	testutil.TempHome(t)
+	cockpit.ResetSlashUsageCache()
+	t.Cleanup(cockpit.ResetSlashUsageCache)
+
+	var calls int32
+	var sent map[string]interface{}
+	p := newSlashTestProxy(t, &calls, &sent)
+
+	// Send /plan twice and /bird-twitter once through gateway.
+	rec := doSend(p, `{"cascadeId":"c-u1","items":[{"item":{"slashCommand":{"info":{"name":"plan"}}}},{"text":" step 1"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send plan 1 => %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doSend(p, `{"cascadeId":"c-u2","items":[{"text":"/plan step 2"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send plan 2 => %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doSend(p, `{"cascadeId":"c-u3","items":[{"item":{"slashCommand":{"info":{"name":"bird-twitter"}}}}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("send bird-twitter => %d %s", rec.Code, rec.Body.String())
+	}
+
+	getRec := httptest.NewRecorder()
+	p.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/gateway/slash-commands", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /gateway/slash-commands => %d %s", getRec.Code, getRec.Body.String())
+	}
+	var res SlashCommandsResponse
+	if err := json.Unmarshal(getRec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]int{}
+	for _, cmd := range res.Commands {
+		byName[cmd.Name] = cmd.UsageCount
+	}
+	if byName["plan"] != 2 {
+		t.Errorf("plan usageCount = %d, want 2 (all=%v)", byName["plan"], byName)
+	}
+	if byName["bird-twitter"] != 1 {
+		t.Errorf("bird-twitter usageCount = %d, want 1 (all=%v)", byName["bird-twitter"], byName)
+	}
+}
+
+func TestSyntheticSlashCommandsEnumAndExpansion(t *testing.T) {
+	// 1. Synthetic info entries must use valid SLASH_COMMAND_TYPE_SYSTEM enum (never COMMAND_TYPE_SYSTEM).
+	_, info := buildSlashCommandTables(nil)
+	for _, name := range []string{"workflow", "btw"} {
+		raw := string(info[name])
+		if strings.Contains(raw, "COMMAND_TYPE_SYSTEM") && !strings.Contains(raw, "SLASH_COMMAND_TYPE_SYSTEM") {
+			t.Fatalf("synthetic %s has wrong enum: %s", name, raw)
+		}
+		if !strings.Contains(raw, `"type":"SLASH_COMMAND_TYPE_SYSTEM"`) {
+			t.Fatalf("synthetic %s missing SLASH_COMMAND_TYPE_SYSTEM: %s", name, raw)
+		}
+	}
+
+	var calls int32
+	var sent map[string]interface{}
+	p := newSlashTestProxy(t, &calls, &sent)
+
+	// 2. Synthetic /workflow downgrades cleanly to plain text "/workflow" (even when combined with real /plan).
+	rec := doSend(p, `{"cascadeId":"c-wf","items":[{"item":{"slashCommand":{"info":{"name":"plan"}}}},{"text":" "},{"item":{"slashCommand":{"info":{"name":"workflow"}}}},{"text":" run parallel audit"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("synthetic workflow send => %d %s", rec.Code, rec.Body.String())
+	}
+	items, _ := sent["items"].([]interface{})
+	if len(items) != 4 {
+		t.Fatalf("unexpected items after workflow downgrade: %v", items)
+	}
+	firstInfo := items[0].(map[string]interface{})["item"].(map[string]interface{})["slashCommand"].(map[string]interface{})["info"].(map[string]interface{})
+	if firstInfo["modelFacingText"] != "<PLAN>think first</PLAN>" {
+		t.Errorf("real /plan not expanded: %v", firstInfo)
+	}
+	if items[2].(map[string]interface{})["text"] != "/workflow" {
+		t.Errorf("synthetic /workflow must downgrade to plain text, got: %v", items[2])
+	}
+	if _, hasItem := items[2].(map[string]interface{})["item"]; hasItem {
+		t.Errorf("downgraded /workflow must not retain slashCommand item: %v", items[2])
+	}
+
+	// 3. Synthetic /btw in SendUserCascadeMessage must be rejected with 400 and never reach LS.
+	sent = map[string]interface{}{"sentinel": true}
+	rec = doSend(p, `{"cascadeId":"c-btw","items":[{"item":{"slashCommand":{"info":{"name":"btw"}}}},{"text":" side question with attachment"}]}`, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("synthetic /btw via SendUserCascadeMessage => %d %s, want 400", rec.Code, rec.Body.String())
+	}
+	if sent["sentinel"] != true {
+		t.Errorf("rejected /btw must never reach language_server, got: %v", sent)
 	}
 }

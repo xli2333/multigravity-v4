@@ -15,6 +15,20 @@ private struct P3TerminalCreateResponse: Decodable {
 }
 
 extension APIClient {
+    // MARK: - Strict Query Value Encoding
+
+    nonisolated private static let strictQueryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=+;#%?")
+        return set
+    }()
+
+    /// Percent-encodes a single URL query parameter value safely for Go `url.ParseQuery`,
+    /// escaping `&`, `=`, `+`, `;`, `#`, `%`, `?` without double-encoding.
+    nonisolated public static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: strictQueryValueAllowed) ?? value
+    }
+
     // MARK: - Phase 3 Gateway HTTP & WebSocket Helpers
 
     private func p3Get<Resp: Decodable>(pathAndQuery: String, baseURL: URL, timeout: TimeInterval = 15) async throws -> Resp {
@@ -25,6 +39,7 @@ extension APIClient {
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
 
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await transport.send(request: request)
@@ -36,11 +51,13 @@ extension APIClient {
         }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
-                NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil)
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data, response: http)
             }
-            let msg = (try? Self.sharedDecoder.decode(P3GatewayErrorBody.self, from: data))?.error
-                ?? String(data: data, encoding: .utf8)
-                ?? "HTTP \(http.statusCode)"
+            if let upstreamErr = APIError.upstreamUnavailableIfMatched(statusCode: http.statusCode, headers: http.allHeaderFields, data: data) {
+                throw upstreamErr
+            }
+            let msg = Self.formattedServerErrorMessage(data: data, headers: http.allHeaderFields, statusCode: http.statusCode)
+            DiagnosticLogStore.shared.record(tag: "API", message: "GET \(pathAndQuery) HTTP \(http.statusCode): \(msg)", level: "ERROR")
             throw APIError.serverError(statusCode: http.statusCode, message: msg)
         }
         return try Self.sharedDecoder.decode(Resp.self, from: data)
@@ -52,13 +69,27 @@ extension APIClient {
         baseURL: URL,
         timeout: TimeInterval = 25
     ) async throws -> Resp {
+        try await p3PostEncodable(path: path, body: payload, baseURL: baseURL, timeout: timeout)
+    }
+
+    private func p3PostEncodable<Req: Encodable, Resp: Decodable>(
+        path: String,
+        body: Req,
+        baseURL: URL,
+        timeout: TimeInterval = 25,
+        extraHeaders: [String: String] = [:]
+    ) async throws -> Resp {
         let endpoint = baseURL.appendingPathComponent(path.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try Self.sharedEncoder.encode(payload)
+        for (header, value) in extraHeaders {
+            request.setValue(value, forHTTPHeaderField: header)
+        }
+        request.httpBody = try Self.sharedEncoder.encode(body)
         request.timeoutInterval = timeout
 
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         let (data, response): (Data, URLResponse)
         do {
             (data, response) = try await transport.send(request: request)
@@ -70,16 +101,19 @@ extension APIClient {
         }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
-                NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil)
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data, response: http)
             }
-            let msg = (try? Self.sharedDecoder.decode(P3GatewayErrorBody.self, from: data))?.error
-                ?? String(data: data, encoding: .utf8)
-                ?? "HTTP \(http.statusCode)"
+            if let upstreamErr = APIError.upstreamUnavailableIfMatched(statusCode: http.statusCode, headers: http.allHeaderFields, data: data) {
+                throw upstreamErr
+            }
+            let msg = Self.formattedServerErrorMessage(data: data, headers: http.allHeaderFields, statusCode: http.statusCode)
+            DiagnosticLogStore.shared.record(tag: "API", message: "POST \(path) HTTP \(http.statusCode): \(msg)", level: "ERROR")
             throw APIError.serverError(statusCode: http.statusCode, message: msg)
         }
         return try Self.sharedDecoder.decode(Resp.self, from: data)
     }
 
+    @MainActor
     public func authorizedWebSocketRequest(pathAndQuery: String, baseURL: URL) -> URLRequest? {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
         components?.scheme = (baseURL.scheme?.lowercased() == "https") ? "wss" : "ws"
@@ -149,6 +183,32 @@ extension APIClient {
         )
     }
 
+    private struct BtwPromoteRequest: Encodable {
+        let cascadeId: String
+        let parentCascadeId: String?
+        let createWorktree: Bool
+    }
+
+    public func promoteBtwSideQuestion(
+        cascadeId: String,
+        parentCascadeId: String? = nil,
+        createWorktree: Bool = false,
+        baseURL: URL
+    ) async throws -> BtwPromoteResponse {
+        let trimmedParent = parentCascadeId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let req = BtwPromoteRequest(
+            cascadeId: cascadeId,
+            parentCascadeId: (trimmedParent?.isEmpty == false) ? trimmedParent : nil,
+            createWorktree: createWorktree
+        )
+        return try await p3PostEncodable(
+            path: "gateway/btw/promote",
+            body: req,
+            baseURL: baseURL,
+            timeout: 45
+        )
+    }
+
     public func createWorktreeSession(
         repoUri: String,
         workspacePath: String,
@@ -169,30 +229,90 @@ extension APIClient {
 
     public func cloneGitHubRepo(
         repoSlug: String,
+        parentDir: String? = nil,
+        folderName: String? = nil,
         startSession: Bool = true,
         baseURL: URL
     ) async throws -> CloneRepoResponse {
-        try await p3PostJSON(
-            path: "gateway/projects/clone",
-            payload: [
-                "repoSlug": .string(repoSlug),
-                "startSession": .bool(startSession)
-            ],
-            baseURL: baseURL,
-            timeout: 120
+        try await startCloneGitHubRepo(
+            repoSlug: repoSlug,
+            parentDir: parentDir,
+            folderName: folderName,
+            asyncMode: false,
+            importExisting: false,
+            startSession: startSession,
+            baseURL: baseURL
         )
     }
 
     // MARK: - Permissions
 
-    public func fetchPermissionSettings(baseURL: URL) async throws -> PermissionStateResponse {
-        try await p3Get(pathAndQuery: "gateway/permissions", baseURL: baseURL)
+    public func fetchPermissionSettings(cascadeId: String? = nil, baseURL: URL) async throws -> PermissionStateResponse {
+        if let cid = cascadeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !cid.isEmpty,
+           !cid.hasPrefix("local_draft_"),
+           !cid.hasPrefix("draft_") {
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "cascadeId", value: cid)]
+            let query = comps.percentEncodedQuery ?? ""
+            let cascadePath = query.isEmpty ? "gateway/cascade/permissions" : "gateway/cascade/permissions?\(query)"
+            do {
+                return try await p3Get(pathAndQuery: cascadePath, baseURL: baseURL)
+            } catch {
+                // Backward compatibility: older gateways without /gateway/cascade/permissions fall back to global GET.
+                let desc = error.localizedDescription
+                if desc.contains("404") || desc.lowercased().contains("not found") {
+                    return try await p3Get(pathAndQuery: "gateway/permissions", baseURL: baseURL)
+                }
+                throw error
+            }
+        }
+        return try await p3Get(pathAndQuery: "gateway/permissions", baseURL: baseURL)
+    }
+
+    public func updateCascadePermissionPreset(cascadeId: String, mode: String, baseURL: URL) async throws -> PermissionStateResponse {
+        let norm = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        do {
+            return try await p3PostJSON(
+                path: "gateway/cascade/permissions",
+                payload: [
+                    "cascadeId": .string(cascadeId),
+                    "mode": .string(norm)
+                ],
+                baseURL: baseURL
+            )
+        } catch {
+            let desc = error.localizedDescription
+            if desc.contains("404") || desc.lowercased().contains("not found") {
+                throw NSError(
+                    domain: "Multigravity.Permissions",
+                    code: 404,
+                    userInfo: [NSLocalizedDescriptionKey: String(localized: "当前电脑端网关版本暂不支持单会话权限，请升级 mgy 网关")]
+                )
+            }
+            throw error
+        }
     }
 
     public func updatePermissionPreset(preset: String, baseURL: URL) async throws -> PermissionStateResponse {
-        try await p3PostJSON(
+        let norm = preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let mode: String
+        let legacyPreset: String
+        switch norm {
+        case "strict", "request_review":
+            mode = "strict"; legacyPreset = "strict"
+        case "default", "sandbox":
+            mode = "default"; legacyPreset = "sandbox"
+        case "auto", "smart_auto":
+            mode = "auto"; legacyPreset = "smart_auto"
+        case "turbo":
+            mode = "turbo"; legacyPreset = "auto"
+        default:
+            mode = norm; legacyPreset = norm
+        }
+        return try await p3PostJSON(
             path: "gateway/permissions",
-            payload: ["preset": .string(preset)],
+            payload: ["mode": .string(mode), "preset": .string(legacyPreset)],
             baseURL: baseURL
         )
     }
@@ -201,8 +321,8 @@ extension APIClient {
 
     public func fetchMemories(workspacePath: String? = nil, baseURL: URL) async throws -> [MemoryRuleItem] {
         var path = "gateway/memories"
-        if let workspacePath, !workspacePath.isEmpty,
-           let encoded = workspacePath.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+        if let workspacePath, !workspacePath.isEmpty {
+            let encoded = Self.encodeQueryValue(workspacePath)
             path += "?workspacePath=\(encoded)"
         }
         let resp: MemoriesResponse = try await p3Get(pathAndQuery: path, baseURL: baseURL)
@@ -215,6 +335,7 @@ extension APIClient {
         content: String,
         path: String? = nil,
         workspacePath: String? = nil,
+        existingItem: MemoryRuleItem? = nil,
         baseURL: URL
     ) async throws -> [MemoryRuleItem] {
         var payload: [String: JSONValue] = [
@@ -225,6 +346,14 @@ extension APIClient {
         ]
         if let path, !path.isEmpty { payload["path"] = .string(path) }
         if let workspacePath, !workspacePath.isEmpty { payload["workspacePath"] = .string(workspacePath) }
+        if let existingItem, existingItem.source == "native" {
+            payload["id"] = .string(existingItem.id)
+            payload["source"] = .string("native")
+            if let ns = existingItem.nativeScope, !ns.isEmpty { payload["nativeScope"] = .string(ns) }
+            if let np = existingItem.nativePath, !np.isEmpty { payload["nativePath"] = .string(np) }
+            if let etag = existingItem.etag, !etag.isEmpty { payload["etag"] = .string(etag) }
+            if let desc = existingItem.description, !desc.isEmpty { payload["description"] = .string(desc) }
+        }
         let resp: MemoriesResponse = try await p3PostJSON(
             path: "gateway/memories",
             payload: payload,
@@ -233,13 +362,21 @@ extension APIClient {
         return resp.items ?? []
     }
 
-    public func deleteMemory(path: String, baseURL: URL) async throws -> [MemoryRuleItem] {
+    public func deleteMemory(path: String, item: MemoryRuleItem? = nil, baseURL: URL) async throws -> [MemoryRuleItem] {
+        var payload: [String: JSONValue] = [
+            "action": .string("delete"),
+            "path": .string(path)
+        ]
+        if let item, item.source == "native" {
+            payload["id"] = .string(item.id)
+            payload["source"] = .string("native")
+            if let ns = item.nativeScope, !ns.isEmpty { payload["nativeScope"] = .string(ns) }
+            if let np = item.nativePath, !np.isEmpty { payload["nativePath"] = .string(np) }
+            if let etag = item.etag, !etag.isEmpty { payload["etag"] = .string(etag) }
+        }
         let resp: MemoriesResponse = try await p3PostJSON(
             path: "gateway/memories",
-            payload: [
-                "action": .string("delete"),
-                "path": .string(path)
-            ],
+            payload: payload,
             baseURL: baseURL
         )
         return resp.items ?? []
@@ -311,7 +448,7 @@ extension APIClient {
     }
 
     public func fetchBrowserSubagent(cascadeId: String, baseURL: URL) async throws -> BrowserSubagentResponse {
-        let encoded = cascadeId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cascadeId
+        let encoded = Self.encodeQueryValue(cascadeId)
         return try await p3Get(pathAndQuery: "gateway/subagent/browser?cascadeId=\(encoded)", baseURL: baseURL)
     }
 
@@ -358,6 +495,7 @@ extension APIClient {
         arguments: JSONValue?,
         appUri: String = "",
         serverName: String = "",
+        cascadeId: String = "",
         baseURL: URL
     ) async throws -> String {
         var payload: [String: JSONValue] = [
@@ -369,6 +507,9 @@ extension APIClient {
         }
         if !serverName.isEmpty {
             payload["serverName"] = .string(serverName)
+        }
+        if !cascadeId.isEmpty {
+            payload["cascadeId"] = .string(cascadeId)
         }
         let endpoint = baseURL.appendingPathComponent("gateway/mcp/app/call")
         var request = URLRequest(url: endpoint)
@@ -413,7 +554,16 @@ extension APIClient {
 
     // MARK: - Automations CRUD
 
-    public func createAutomation(name: String, schedule: String, prompt: String, model: String = "", workspace: String = "", baseURL: URL) async throws {
+    public func createAutomation(
+        name: String,
+        schedule: String,
+        prompt: String,
+        model: String = "",
+        projectId: String = "",
+        workspace: String = "",
+        reuseConversation: Bool? = nil,
+        baseURL: URL
+    ) async throws {
         var payload: [String: JSONValue] = [
             "name": .string(name),
             "cron": .string(schedule),
@@ -421,7 +571,9 @@ extension APIClient {
             "prompt": .string(prompt)
         ]
         if !model.isEmpty { payload["model"] = .string(model) }
+        if !projectId.isEmpty { payload["projectId"] = .string(projectId) }
         if !workspace.isEmpty { payload["workspace"] = .string(workspace) }
+        if let reuseConversation { payload["reuseConversation"] = .bool(reuseConversation) }
         let _: P3OkResponse = try await p3PostJSON(path: "gateway/automations/create", payload: payload, baseURL: baseURL)
     }
 
@@ -432,6 +584,8 @@ extension APIClient {
         cron: String? = nil,
         model: String? = nil,
         prompt: String? = nil,
+        projectId: String? = nil,
+        reuseConversation: Bool? = nil,
         baseURL: URL
     ) async throws {
         var payload: [String: JSONValue] = [
@@ -442,6 +596,8 @@ extension APIClient {
         if let cron { payload["cron"] = .string(cron) }
         if let model { payload["model"] = .string(model) }
         if let prompt { payload["prompt"] = .string(prompt) }
+        if let projectId { payload["projectId"] = .string(projectId) }
+        if let reuseConversation { payload["reuseConversation"] = .bool(reuseConversation) }
         let _: P3OkResponse = try await p3PostJSON(path: "gateway/automations/update", payload: payload, baseURL: baseURL)
     }
 
@@ -508,11 +664,11 @@ extension APIClient {
     public func fetchProjectTrustStatus(cascadeId: String? = nil, projectId: String? = nil, baseURL: URL) async throws -> ProjectTrustStatusResponse {
         var params: [String] = []
         if let projectId, !projectId.isEmpty {
-            let q = projectId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? projectId
+            let q = Self.encodeQueryValue(projectId)
             params.append("projectId=\(q)")
         }
         if let cascadeId, !cascadeId.isEmpty {
-            let q = cascadeId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cascadeId
+            let q = Self.encodeQueryValue(cascadeId)
             params.append("cascadeId=\(q)")
         }
         let path = params.isEmpty ? "gateway/projects/trust" : "gateway/projects/trust?\(params.joined(separator: "&"))"
@@ -541,17 +697,120 @@ extension APIClient {
 
     // MARK: - /btw Side Questions
 
-    public func startBtwSideQuestion(parentCascadeId: String, question: String, quote: String? = nil, model: String? = nil, baseURL: URL) async throws -> BtwStartResponse {
-        var payload: [String: JSONValue] = [
-            "parentCascadeId": .string(parentCascadeId),
-            "question": .string(question)
-        ]
-        if let quote, !quote.isEmpty { payload["quote"] = .string(quote) }
-        if let model, !model.isEmpty { payload["model"] = .string(model) }
-        return try await p3PostJSON(path: "gateway/btw/start", payload: payload, baseURL: baseURL, timeout: 20)
+    private struct BtwStartRequest: Encodable {
+        let parentCascadeId: String
+        let question: String
+        let quote: String?
+        let stepIndex: Int?
+        let model: String?
+        let media: [MediaDataPayload]?
+        let attachments: [AttachmentRef]?
+        let mediaAttachmentIds: [String]?
+        let contextItems: [ContextMentionItem]?
     }
 
-    public func replyBtwSideQuestion(cascadeId: String, question: String, quote: String? = nil, model: String? = nil, baseURL: URL) async throws -> BtwReplyResponse {
+    private struct BtwReplyRequest: Encodable {
+        let cascadeId: String
+        let message: String
+        let model: String?
+        let media: [MediaDataPayload]?
+        let attachments: [AttachmentRef]?
+        let mediaAttachmentIds: [String]?
+        let contextItems: [ContextMentionItem]?
+    }
+
+    public func startBtwSideQuestion(
+        parentCascadeId: String,
+        question: String,
+        quote: String? = nil,
+        stepIndex: Int? = nil,
+        model: String? = nil,
+        images: [Data]? = nil,
+        attachmentIds: [String]? = nil,
+        mediaAttachmentIds: [String]? = nil,
+        contextItems: [ContextMentionItem]? = nil,
+        clientMessageId: String = UUID().uuidString,
+        baseURL: URL
+    ) async throws -> BtwStartResponse {
+        let mediaPayloads = (images?.isEmpty == false)
+            ? images?.map { MediaDataPayload(inlineData: $0.base64EncodedString(), mimeType: "image/jpeg") }
+            : nil
+        let attRefs = (attachmentIds?.isEmpty == false)
+            ? attachmentIds?.map { AttachmentRef(id: $0) }
+            : nil
+        let cleanMediaIds = (mediaAttachmentIds?.isEmpty == false) ? mediaAttachmentIds : nil
+        let ctxPayloads = (contextItems?.isEmpty == false) ? contextItems : nil
+        let req = BtwStartRequest(
+            parentCascadeId: parentCascadeId,
+            question: question,
+            quote: (quote?.isEmpty == false) ? quote : nil,
+            stepIndex: (stepIndex ?? -1) >= 0 ? stepIndex : nil,
+            model: (model?.isEmpty == false) ? model : nil,
+            media: mediaPayloads,
+            attachments: attRefs,
+            mediaAttachmentIds: cleanMediaIds,
+            contextItems: ctxPayloads
+        )
+        let btwTimeout: TimeInterval = (mediaPayloads != nil || attRefs != nil || cleanMediaIds != nil)
+            ? Self.sendMessageMediaTimeout
+            : 30
+        return try await p3PostEncodable(
+            path: "gateway/btw/start",
+            body: req,
+            baseURL: baseURL,
+            timeout: btwTimeout,
+            extraHeaders: ["X-Client-Message-Id": clientMessageId]
+        )
+    }
+
+    public func replyBtwSideQuestion(
+        cascadeId: String,
+        message: String,
+        model: String? = nil,
+        images: [Data]? = nil,
+        attachmentIds: [String]? = nil,
+        mediaAttachmentIds: [String]? = nil,
+        contextItems: [ContextMentionItem]? = nil,
+        clientMessageId: String = UUID().uuidString,
+        baseURL: URL
+    ) async throws {
+        let mediaPayloads = (images?.isEmpty == false)
+            ? images?.map { MediaDataPayload(inlineData: $0.base64EncodedString(), mimeType: "image/jpeg") }
+            : nil
+        let attRefs = (attachmentIds?.isEmpty == false)
+            ? attachmentIds?.map { AttachmentRef(id: $0) }
+            : nil
+        let cleanMediaIds = (mediaAttachmentIds?.isEmpty == false) ? mediaAttachmentIds : nil
+        let ctxPayloads = (contextItems?.isEmpty == false) ? contextItems : nil
+        let req = BtwReplyRequest(
+            cascadeId: cascadeId,
+            message: message,
+            model: (model?.isEmpty == false) ? model : nil,
+            media: mediaPayloads,
+            attachments: attRefs,
+            mediaAttachmentIds: cleanMediaIds,
+            contextItems: ctxPayloads
+        )
+        let btwTimeout: TimeInterval = (mediaPayloads != nil || attRefs != nil || cleanMediaIds != nil)
+            ? Self.sendMessageMediaTimeout
+            : 30
+        let _: P3OkResponse = try await p3PostEncodable(
+            path: "gateway/btw/reply",
+            body: req,
+            baseURL: baseURL,
+            timeout: btwTimeout,
+            extraHeaders: ["X-Client-Message-Id": clientMessageId]
+        )
+    }
+
+    /// v4 multi-turn `/btw` reply overload returning `BtwReplyResponse` and supporting optional `quote`.
+    public func replyBtwSideQuestion(
+        cascadeId: String,
+        question: String,
+        quote: String? = nil,
+        model: String? = nil,
+        baseURL: URL
+    ) async throws -> BtwReplyResponse {
         var payload: [String: JSONValue] = [
             "cascadeId": .string(cascadeId),
             "question": .string(question)
@@ -562,13 +821,13 @@ extension APIClient {
     }
 
     public func listBtwSideQuestions(cascadeId: String, baseURL: URL) async throws -> [BtwSideQuestionEntry] {
-        let q = cascadeId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cascadeId
+        let q = Self.encodeQueryValue(cascadeId)
         let res: BtwListResponse = try await p3Get(pathAndQuery: "gateway/btw/list?cascadeId=\(q)", baseURL: baseURL, timeout: 10)
         return res.items ?? []
     }
 
     public func fetchBtwStatus(cascadeId: String, baseURL: URL) async throws -> BtwStatusResponse {
-        let q = cascadeId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cascadeId
+        let q = Self.encodeQueryValue(cascadeId)
         return try await p3Get(pathAndQuery: "gateway/btw/status?cascadeId=\(q)", baseURL: baseURL, timeout: 15)
     }
 }

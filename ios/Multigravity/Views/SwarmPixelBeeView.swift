@@ -311,8 +311,11 @@ private struct HexagonGridOverlay: View {
 }
 
 private enum PixelBeeSpriteCache {
-    private static let lock = NSLock()
-    private static var cache: [String: UIImage] = [:]
+    private static let cache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 96
+        return c
+    }()
 
     // Non-magenta hue palette preserving exact desktop bee hues where non-magenta
     private static let paletteHues: [Double] = [12, 150, 206, 40, 196, 228, 96, 28, 165, 175, 350, 60]
@@ -347,18 +350,13 @@ private enum PixelBeeSpriteCache {
 
     static func image(name: String, pose: PixelBeePose, frame: Int) -> UIImage {
         let f = pose == .working ? (frame % 2) : 0
-        let key = "\(name)|\(pose.rawValue)|\(f)"
-        lock.lock()
-        if let existing = cache[key] {
-            lock.unlock()
+        let key = "\(name)|\(pose.rawValue)|\(f)" as NSString
+        if let existing = cache.object(forKey: key) {
             return existing
         }
-        lock.unlock()
 
         let rendered = renderBee(name: name, pose: pose, frame: f)
-        lock.lock()
-        cache[key] = rendered
-        lock.unlock()
+        cache.setObject(rendered, forKey: key)
         return rendered
     }
 
@@ -612,7 +610,8 @@ private enum PixelBeeSpriteCache {
 // MARK: - Swarm Shared Formatting & Metadata Helpers
 
 enum SwarmHelpers {
-    private static let dateParsers: [DateFormatter] = {
+    private static let dateParserLock = NSLock()
+    private nonisolated static let dateParsers: [DateFormatter] = {
         let f1 = DateFormatter()
         f1.locale = Locale(identifier: "en_US_POSIX")
         f1.dateFormat = "yyyy-MM-dd HH:mm:ss"
@@ -628,17 +627,28 @@ enum SwarmHelpers {
         return [f1, f2, f3]
     }()
 
+    private nonisolated(unsafe) static let isoFractionParser: ISO8601DateFormatter = {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return iso
+    }()
+
+    private nonisolated(unsafe) static let isoStandardParser: ISO8601DateFormatter = {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return iso
+    }()
+
     static func parseDate(_ raw: String) -> Date? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !s.isEmpty else { return nil }
+        dateParserLock.lock()
+        defer { dateParserLock.unlock() }
         for fmt in dateParsers {
             if let d = fmt.date(from: s) { return d }
         }
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = iso.date(from: s) { return d }
-        iso.formatOptions = [.withInternetDateTime]
-        return iso.date(from: s)
+        if let d = isoFractionParser.date(from: s) { return d }
+        return isoStandardParser.date(from: s)
     }
 
     static func formatClock(_ raw: String) -> String {
@@ -678,6 +688,17 @@ enum SwarmHelpers {
                 out = String(out.dropLast(suffix.count))
             }
         }
+        let lower = out.lowercased()
+        if lower == "gemini-pro-orchestrator-neon" {
+            return "Orchestrator Neon"
+        }
+        if lower.hasPrefix("gemini-pro-orchestrator-") {
+            let suffix = out.dropFirst("gemini-pro-orchestrator-".count)
+            return "Orch · \(suffix.capitalized)"
+        }
+        if lower == "gemini-pro-orchestrator" {
+            return "Orchestrator"
+        }
         return out
     }
 
@@ -708,12 +729,15 @@ enum SwarmHelpers {
         return result
     }
 
+    private nonisolated static let leadingMentionsRegex = try? NSRegularExpression(
+        pattern: #"^(?:\s*@[A-Za-z0-9_\-\.]+[,:]?)+\s*"#
+    )
+
     static func stripLeadingMentions(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("@") else { return text }
         // Strip consecutive leading @mention tokens followed by whitespace/comma/colon
-        let pattern = #"^(?:\s*@[A-Za-z0-9_\-\.]+[,:]?)+\s*"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
+        if let regex = leadingMentionsRegex {
             let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
             let stripped = regex.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "")
             if !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -725,7 +749,7 @@ enum SwarmHelpers {
 
     static func extractRoleHint(for memberName: String, role: String, messages: [SwarmBoardMessage]) -> String {
         if memberName == "coordinator" || role == "coordinator" {
-            return "Coordinator"
+            return String(localized: "Coordinator")
         }
         // Look at earliest brief from coordinator mentioning this member
         if let brief = messages.first(where: { m in
@@ -741,7 +765,7 @@ enum SwarmHelpers {
                     break
                 }
             }
-            body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            body = CompactMarkdownPreviewRenderer.normalize(body)
             if body.hasSuffix(".") || body.hasSuffix(":") {
                 body = String(body.dropLast())
             }
@@ -750,6 +774,62 @@ enum SwarmHelpers {
             }
         }
         return role.isEmpty ? "worker" : role
+    }
+
+    static func needsBoardClamp(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.count > 160 { return true }
+        var newlineCount = 0
+        for ch in trimmed where ch == "\n" {
+            newlineCount += 1
+            if newlineCount >= 4 { return true }
+        }
+        return trimmed.contains("```") || trimmed.contains("~~~")
+    }
+
+    static func collapsedMarkdownPreview(_ text: String, maxLines: Int = 10, maxChars: Int = 520) -> String {
+        let unified = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let allLines = unified.components(separatedBy: "\n")
+        var picked: [String] = []
+        var charTotal = 0
+        var openFence: String? = nil
+
+        for rawLine in allLines {
+            if picked.count >= maxLines || charTotal >= maxChars {
+                break
+            }
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if let fence = openFence {
+                if trimmed.hasPrefix(fence) {
+                    openFence = nil
+                }
+            } else if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                let fc = trimmed.first!
+                var count = 0
+                for c in trimmed {
+                    if c == fc { count += 1 } else { break }
+                }
+                if count >= 3 {
+                    openFence = String(repeating: fc, count: count)
+                }
+            }
+            let remaining = maxChars - charTotal
+            if rawLine.count > remaining && picked.isEmpty {
+                picked.append(String(rawLine.prefix(remaining)))
+                charTotal = maxChars
+                break
+            }
+            picked.append(rawLine)
+            charTotal += rawLine.count + 1
+        }
+
+        if let fence = openFence {
+            picked.append(fence)
+        }
+        return picked.joined(separator: "\n")
     }
 
     static func inlineAttributed(_ text: String, baseSize: CGFloat = 13) -> AttributedString {
@@ -778,13 +858,202 @@ enum SwarmHelpers {
               let d1 = parseDate(startRaw), let d2 = parseDate(endRaw) else { return nil }
         let sec = max(0, Int(d2.timeIntervalSince(d1).rounded()))
         if sec <= 0 { return nil }
-        if sec < 60 { return "\(sec)s" }
+        if sec < 60 { return String(localized: "\(sec)秒", locale: AppUILanguage.westernDigitLocale) }
         let mins = sec / 60
         let rem = sec % 60
-        if mins < 60 { return rem > 0 ? "\(mins)m \(rem)s" : "\(mins)m" }
+        if mins < 60 {
+            return rem > 0 ? String(localized: "\(mins)分\(rem)秒", locale: AppUILanguage.westernDigitLocale) : String(localized: "\(mins)分", locale: AppUILanguage.westernDigitLocale)
+        }
         let hrs = mins / 60
         let remMins = mins % 60
-        return remMins > 0 ? "\(hrs)h \(remMins)m" : "\(hrs)h"
+        return remMins > 0 ? String(localized: "\(hrs)小时\(remMins)分", locale: AppUILanguage.westernDigitLocale) : String(localized: "\(hrs)小时", locale: AppUILanguage.westernDigitLocale)
+    }
+}
+
+// MARK: - Swarm Board Markdown Renderer
+
+struct SwarmMarkdownBodyView: View {
+    let markdown: String
+    var collapsed: Bool = false
+    var maxCollapsedHeight: CGFloat = 112
+    var fadeColor: Color = SwarmTheme.bg
+    var scaleMultiplier: CGFloat = 0.88
+    var blockSpacing: CGFloat = 6
+
+    @Environment(\.currentCascadeId) private var currentCascadeId
+    @State private var aiAssist = AIAssistManager.shared
+    @State private var translatedMarkdown: String? = nil
+
+    private var targetTranslationSource: String {
+        collapsed ? SwarmHelpers.collapsedMarkdownPreview(markdown) : markdown
+    }
+
+    private var displayedMarkdown: String {
+        guard aiAssist.isSwarmTranslateActive else { return markdown }
+        if let tr = translatedMarkdown, !tr.isEmpty {
+            return tr
+        }
+        if let cachedFull = aiAssist.cachedSwarmMarkdownTranslation(markdown) {
+            return cachedFull
+        }
+        if collapsed, let cachedPreview = aiAssist.cachedSwarmMarkdownTranslation(targetTranslationSource) {
+            return cachedPreview
+        }
+        return markdown
+    }
+
+    var body: some View {
+        Group {
+            if collapsed {
+                let preview = SwarmHelpers.collapsedMarkdownPreview(displayedMarkdown)
+                SwarmClampedMarkdownLayout(maxHeight: maxCollapsedHeight) {
+                    MarkdownContentView(content: preview)
+                        .environment(\.markdownFontScaleMultiplier, scaleMultiplier)
+                        .environment(\.markdownBlockSpacing, blockSpacing)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    LinearGradient(
+                        colors: [fadeColor.opacity(0), fadeColor],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 28)
+                    .allowsHitTesting(false)
+                }
+                .clipped()
+            } else {
+                MarkdownContentView(content: displayedMarkdown)
+                    .environment(\.markdownFontScaleMultiplier, scaleMultiplier)
+                    .environment(\.markdownBlockSpacing, blockSpacing)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .task(id: "\(markdown)|\(collapsed)|\(aiAssist.isSwarmTranslateActive)") {
+            guard aiAssist.isSwarmTranslateActive else {
+                translatedMarkdown = nil
+                return
+            }
+            if let cachedFull = aiAssist.cachedSwarmMarkdownTranslation(markdown) {
+                translatedMarkdown = cachedFull
+                if !collapsed {
+                    // Still allow any partially uncached lines in full body to finish below.
+                } else {
+                    return
+                }
+            }
+            let sourceToTranslate = targetTranslationSource
+            if collapsed, let cachedPreview = aiAssist.cachedSwarmMarkdownTranslation(sourceToTranslate) {
+                translatedMarkdown = cachedPreview
+            }
+            if let tr = await aiAssist.translateSwarmMarkdownOnDemand(
+                sourceToTranslate,
+                sourceModule: "ios.swarm_board",
+                cascadeId: currentCascadeId
+            ) {
+                translatedMarkdown = tr
+            }
+        }
+    }
+}
+
+/// Lightweight inline translator for Swarm fallback text derived from board posts
+/// (e.g. idle member last-post preview, fallback role hints, coordinator status, or stall banner).
+/// Performs zero work when `swarmTranslateEnabled` is off or text is already localized.
+struct SwarmTranslatableText: View {
+    let text: String
+    var sourceModule: String = "ios.swarm_member"
+    var font: Font = .system(size: 12.5)
+    var color: Color = SwarmTheme.muted
+    var lineLimit: Int? = 1
+    var compactMarkdownFontSize: CGFloat? = nil
+
+    @Environment(\.currentCascadeId) private var currentCascadeId
+    @State private var aiAssist = AIAssistManager.shared
+    @State private var translatedText: String? = nil
+
+    private var displayedText: String {
+        guard aiAssist.isSwarmTranslateActive else { return text }
+        if let tr = translatedText, !tr.isEmpty {
+            return tr
+        }
+        if let cached = aiAssist.cachedStepDetailTranslation(kind: "swarm", text: text) {
+            return cached
+        }
+        return text
+    }
+
+    var body: some View {
+        Group {
+            if let mdSize = compactMarkdownFontSize {
+                Text(CompactMarkdownPreviewRenderer.attributed(displayedText, fontSize: mdSize))
+                    .font(font)
+                    .foregroundColor(color)
+                    .lineLimit(lineLimit)
+            } else {
+                Text(displayedText)
+                    .font(font)
+                    .foregroundColor(color)
+                    .lineLimit(lineLimit)
+            }
+        }
+        .task(id: "\(text)|\(aiAssist.isSwarmTranslateActive)") {
+            guard aiAssist.isSwarmTranslateActive,
+                  AIAssistManager.needsStepDetailTranslation(text) else {
+                translatedText = nil
+                return
+            }
+            if let cached = aiAssist.cachedStepDetailTranslation(kind: "swarm", text: text) {
+                translatedText = cached
+                return
+            }
+            if let tr = await aiAssist.translateSwarmTextOnDemand(
+                text,
+                kind: "swarm",
+                sourceModule: sourceModule,
+                cascadeId: currentCascadeId
+            ) {
+                translatedText = tr
+            }
+        }
+    }
+}
+
+private struct SwarmClampedMarkdownLayout: Layout {
+    let maxHeight: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let content = subviews.first else { return .zero }
+        let measured = content.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        let width = proposal.width ?? measured.width
+        return CGSize(width: width, height: min(measured.height, maxHeight))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let content = subviews.first else { return }
+        let measured = content.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
+        content.place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: measured.height)
+        )
+        if subviews.count > 1 {
+            let fade = subviews[1]
+            if measured.height > maxHeight + 1 {
+                let fadeH = min(28, bounds.height)
+                fade.place(
+                    at: CGPoint(x: bounds.minX, y: bounds.maxY - fadeH),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: bounds.width, height: fadeH)
+                )
+            } else {
+                fade.place(
+                    at: CGPoint(x: bounds.minX, y: bounds.maxY),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: 0, height: 0)
+                )
+            }
+        }
     }
 }
 
@@ -1047,7 +1316,7 @@ enum SwarmHiveEngine {
             }()
 
             let roleTitle: String = {
-                if k == "coordinator" { return "Coordinator" }
+                if k == "coordinator" { return String(localized: "Coordinator") }
                 if let pt = planTasks[m.name]?.trimmingCharacters(in: .whitespacesAndNewlines), !pt.isEmpty {
                     return pt
                 }
@@ -1082,7 +1351,7 @@ enum SwarmHiveEngine {
                 name: "coordinator",
                 conversationId: snap.coordinatorId,
                 role: "coordinator",
-                title: "Coordinator",
+                title: String(localized: "Coordinator"),
                 model: "",
                 status: "parked",
                 waitingOn: nil,
@@ -1230,13 +1499,13 @@ enum SwarmHiveEngine {
                 case .needs: return String(localized: "待你确认")
                 case .waiting:
                     if waiters.count == 1, let only = waiters.first {
-                        return "Waiting on @\(only)"
+                        return String(localized: "Waiting on @\(only)")
                     }
-                    return waiters.count > 1 ? "Waiting on \(waiters.count)" : "Waiting"
-                case .stuck: return "Stuck"
-                case .running: return "Moving"
-                case .queued: return "Not started"
-                case .done: return "Done"
+                    return waiters.count > 1 ? String(localized: "Waiting on \(waiters.count)", locale: AppUILanguage.westernDigitLocale) : String(localized: "Waiting")
+                case .stuck: return String(localized: "Stuck")
+                case .running: return String(localized: "Moving")
+                case .queued: return String(localized: "Not started")
+                case .done: return String(localized: "Done")
                 }
             }()
             let derivedNow: String = {
@@ -1282,7 +1551,7 @@ enum SwarmHiveEngine {
 
         let remaining = allTasks.filter { !usedIds.contains($0.id) }.filter(matchesFilter)
         if !remaining.isEmpty, !rawSpecs.isEmpty {
-            if let otherTh = buildThread(id: "t-other", title: "Other", goal: "", explicitNow: "", items: remaining) {
+            if let otherTh = buildThread(id: "t-other", title: String(localized: "Other"), goal: "", explicitNow: "", items: remaining) {
                 synthThreads.append(otherTh)
             }
         }
@@ -1315,7 +1584,7 @@ enum SwarmHiveEngine {
             }
         }
 
-        let waitingChips = waitMap.sorted { $0.value > $1.value }.prefix(2).map { "\($0.value) waiting on @\($0.key)" }
+        let waitingChips = waitMap.sorted { $0.value > $1.value }.prefix(2).map { String(localized: "\($0.value) waiting on @\($0.key)", locale: AppUILanguage.westernDigitLocale) }
         let stuckCount = synthMembers.values.filter { !$0.killed && $0.hasIssue }.count
         let openThreads = synthThreads.filter { $0.state != .done }.count
         let needsYouCount = askByMember["coordinator"] != nil ? 1 : 0
@@ -1585,20 +1854,20 @@ enum SwarmHiveEngine {
             let rest = workers.filter { !homed.contains($0) }
             if !rest.isEmpty {
                 let doneRest = rest.filter { beeStates[$0] == .done || beeStates[$0] == .retired }.count
-                tempCells.append(TempCell(id: "_other", title: "Other", goal: "", ws: [], bees: rest, done: doneRest, total: rest.count, countOnly: nil))
+                tempCells.append(TempCell(id: "_other", title: String(localized: "Other"), goal: "", ws: [], bees: rest, done: doneRest, total: rest.count, countOnly: nil))
             }
         } else {
-            let buckets: [(String, (SwarmHiveBeeState) -> Bool)] = [
-                ("Working", { $0 == .working }),
-                ("Waiting", { $0 == .wait || $0 == .issue }),
-                ("Resting", { $0 == .idle }),
-                ("Done", { $0 == .done || $0 == .retired })
+            let buckets: [(String, String, (SwarmHiveBeeState) -> Bool)] = [
+                ("Working", String(localized: "Working"), { $0 == .working }),
+                ("Waiting", String(localized: "Waiting"), { $0 == .wait || $0 == .issue }),
+                ("Resting", String(localized: "Resting"), { $0 == .idle }),
+                ("Done", String(localized: "Done"), { $0 == .done || $0 == .retired })
             ]
-            for (title, pred) in buckets {
+            for (bucketKey, title, pred) in buckets {
                 let matched = workers.filter { pred(beeStates[$0] ?? .idle) }
                 if !matched.isEmpty {
                     tempCells.append(TempCell(
-                        id: "_\(title)",
+                        id: "_\(bucketKey)",
                         title: title,
                         goal: "",
                         ws: [],

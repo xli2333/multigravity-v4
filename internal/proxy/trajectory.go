@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -15,48 +17,462 @@ import (
 
 var (
 	imgRegex     = regexp.MustCompile(`!\[.*?\]\((https?://[^\s\)]+|/static/[^\s\)]+)\)`)
-	titleRegex   = regexp.MustCompile(`title:\s*"([^"]+)"`)
+	titleRegex   = regexp.MustCompile(`\btitle:\s*"((?:\\.|[^"\\])*)"`)
 	xmlMetaRegex = regexp.MustCompile(`(?s)<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
 	xmlTagRegex  = regexp.MustCompile(`</?[a-zA-Z0-9_-]+(\s+[^>]*)?>`)
-
-	// P8: single combined regex replaces 4 sequential scans. Groups:
-	//   1 = badge-style image link    [![...](...)](/url)
-	//   2 = standard markdown image   ![...](url)
-	//   3 = MEDIA: prefix             MEDIA: url
-	//   4 = link to image file ext    [...](url.png)
-	combinedImgRegex = regexp.MustCompile(
-		`\[!\[.*?\]\([^\s\)]+\)\]\((https?://[^\s\)]+|/static/[^\s\)]+|file://[^\s\)]+|/[^\s\)]+)\)` +
-			`|!\[.*?\]\((https?://[^\s\)]+|/static/[^\s\)]+|file://[^\s\)]+|/[^\s\)]+)\)` +
-			`|(?:^|\s|<br\s*/?>)MEDIA:\s*([^\s)<>"'` + "`" + `]+)` +
-			`|\[.*?\]\((https?://[^\s\)]+\.(?:png|jpg|jpeg|webp|gif|svg|bmp|heic|ico)|file://[^\s\)]+\.(?:png|jpg|jpeg|webp|gif|svg|bmp|heic|ico)|/[^\s\)]+\.(?:png|jpg|jpeg|webp|gif|svg|bmp|heic|ico))\)`)
 )
+
+// unquotePbtxtString decodes the inner text of a protobuf text-format double-quoted string.
+// Unlike Go string literals, protobuf text format permits escaped single quotes (\'), so we
+// normalize unescaped \' before delegating to strconv.Unquote and fall back to the raw inner string.
+func unquotePbtxtString(inner string) string {
+	if !strings.ContainsRune(inner, '\\') {
+		return inner
+	}
+	if unquoted, err := strconv.Unquote(`"` + inner + `"`); err == nil {
+		return unquoted
+	}
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		if inner[i] == '\\' && i+1 < len(inner) {
+			if inner[i+1] == '\'' {
+				b.WriteByte('\'')
+				i++
+				continue
+			}
+			b.WriteByte(inner[i])
+			b.WriteByte(inner[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(inner[i])
+	}
+	if unquoted, err := strconv.Unquote(`"` + b.String() + `"`); err == nil {
+		return unquoted
+	}
+	return inner
+}
+
+func isHorizontalSpaceByte(b byte) bool { return b == ' ' || b == '\t' }
+func isNewlineByte(b byte) bool         { return b == '\n' || b == '\r' }
+func isWhitespaceByte(b byte) bool      { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+func isEscapedAtByte(s string, idx int) bool {
+	count := 0
+	for k := idx - 1; k >= 0 && s[k] == '\\'; k-- {
+		count++
+	}
+	return (count & 1) == 1
+}
+
+func scanMarkdownBracketText(s string, openIdx int) (int, bool) {
+	n := len(s)
+	if openIdx >= n || s[openIdx] != '[' {
+		return 0, false
+	}
+	depth := 1
+	for j := openIdx + 1; j < n; j++ {
+		c := s[j]
+		if isNewlineByte(c) {
+			return 0, false
+		}
+		if c == '\\' && j+1 < n {
+			if isNewlineByte(s[j+1]) {
+				return 0, false
+			}
+			j++
+			continue
+		}
+		if c == '[' {
+			depth++
+		} else if c == ']' {
+			depth--
+			if depth == 0 {
+				return j, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func tryScanQuotedTitleCloseParen(s string, quoteIdx int) (int, bool) {
+	n := len(s)
+	if quoteIdx >= n {
+		return 0, false
+	}
+	quote := s[quoteIdx]
+	for k := quoteIdx + 1; k < n; k++ {
+		c := s[k]
+		if isNewlineByte(c) {
+			return 0, false
+		}
+		if c == '\\' && k+1 < n {
+			if isNewlineByte(s[k+1]) {
+				return 0, false
+			}
+			k++
+			continue
+		}
+		if c == quote {
+			after := k + 1
+			for after < n && isHorizontalSpaceByte(s[after]) {
+				after++
+			}
+			if after < n && s[after] == ')' {
+				return after, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+func scanMarkdownParenDestination(s string, openIdx int) (string, int, bool) {
+	n := len(s)
+	if openIdx >= n || s[openIdx] != '(' {
+		return "", 0, false
+	}
+	j := openIdx + 1
+	for j < n && isHorizontalSpaceByte(s[j]) {
+		j++
+	}
+	if j >= n || isNewlineByte(s[j]) {
+		return "", 0, false
+	}
+
+	// CommonMark angle-bracketed destination: (<...>)
+	if s[j] == '<' {
+		urlStart := j + 1
+		for j = urlStart; j < n; j++ {
+			c := s[j]
+			if isNewlineByte(c) || c == '<' {
+				return "", 0, false
+			}
+			if c == '\\' && j+1 < n {
+				if isNewlineByte(s[j+1]) {
+					return "", 0, false
+				}
+				j++
+				continue
+			}
+			if c == '>' {
+				rawURL := strings.TrimSpace(s[urlStart:j])
+				if rawURL == "" {
+					return "", 0, false
+				}
+				after := j + 1
+				for after < n && isHorizontalSpaceByte(s[after]) {
+					after++
+				}
+				if after >= n {
+					return "", 0, false
+				}
+				if s[after] == ')' {
+					return rawURL, after, true
+				}
+				if s[after] == '"' || s[after] == '\'' {
+					if closeParen, ok := tryScanQuotedTitleCloseParen(s, after); ok {
+						return rawURL, closeParen, true
+					}
+				}
+				return "", 0, false
+			}
+		}
+		return "", 0, false
+	}
+
+	// Single-line balanced parenthesis destination with spaces and optional trailing quoted title.
+	rawStart := j
+	parenDepth := 1
+	for ; j < n; j++ {
+		c := s[j]
+		if isNewlineByte(c) {
+			return "", 0, false
+		}
+		if parenDepth == 1 && (c == '"' || c == '\'') && j > rawStart && isHorizontalSpaceByte(s[j-1]) {
+			if closeParen, ok := tryScanQuotedTitleCloseParen(s, j); ok {
+				rawURL := strings.TrimSpace(s[rawStart:j])
+				if rawURL == "" {
+					return "", 0, false
+				}
+				return rawURL, closeParen, true
+			}
+		}
+		if c == '(' {
+			parenDepth++
+		} else if c == ')' {
+			parenDepth--
+			if parenDepth == 0 {
+				rawURL := strings.TrimSpace(s[rawStart:j])
+				if rawURL == "" {
+					return "", 0, false
+				}
+				return rawURL, j, true
+			}
+		}
+	}
+	return "", 0, false
+}
+
+func cleanExtractedMarkdownDest(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && s[0] == '<' && s[len(s)-1] == '>' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return strings.Trim(s, "`\"'")
+}
+
+func isExtractableImageTarget(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "/static/") ||
+		strings.HasPrefix(lower, "file://") ||
+		strings.HasPrefix(raw, "/") {
+		return true
+	}
+	// Windows drive path without leading slash (e.g. C:/Users/... or C:\Users\...)
+	if len(raw) >= 3 &&
+		((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) &&
+		raw[1] == ':' && (raw[2] == '/' || raw[2] == '\\') {
+		return true
+	}
+	return false
+}
+
+func hasExtractableLinkImageExt(raw string) bool {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(clean, "?#"); idx >= 0 {
+		clean = clean[:idx]
+	}
+	for _, ext := range []string{".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".bmp", ".heic", ".ico"} {
+		if strings.HasSuffix(clean, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasMediaLineExtension(raw string) bool {
+	if hasExtractableLinkImageExt(raw) {
+		return true
+	}
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(clean, "?#"); idx >= 0 {
+		clean = clean[:idx]
+	}
+	for _, ext := range []string{".heif", ".mp4", ".mov", ".webm", ".m4v", ".avi", ".mkv"} {
+		if strings.HasSuffix(clean, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasValidMediaPrefixBoundary(s string, start int) bool {
+	if start == 0 {
+		return true
+	}
+	prev := s[start-1]
+	if isWhitespaceByte(prev) {
+		return true
+	}
+	if prev == '>' {
+		for k, steps := start-2, 0; k >= 0 && steps < 8; k, steps = k-1, steps+1 {
+			if s[k] == '<' {
+				inner := strings.ToLower(strings.NewReplacer(" ", "", "\t", "", "/", "").Replace(s[k+1 : start-1]))
+				return inner == "br"
+			}
+		}
+	}
+	return false
+}
+
+func isStartOfLineByte(s string, start int) bool {
+	for k := start - 1; k >= 0; k-- {
+		if isNewlineByte(s[k]) {
+			return true
+		}
+		if !isHorizontalSpaceByte(s[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func scanMediaPrefixToken(s string, start int) (string, int, bool) {
+	n := len(s)
+	if start+6 > n || !strings.EqualFold(s[start:start+6], "MEDIA:") || !hasValidMediaPrefixBoundary(s, start) {
+		return "", 0, false
+	}
+	pos := start + 6
+	for pos < n && isHorizontalSpaceByte(s[pos]) {
+		pos++
+	}
+	if pos >= n || isNewlineByte(s[pos]) {
+		return "", 0, false
+	}
+
+	// 1. Angle-bracketed MEDIA:<path with spaces>
+	if s[pos] == '<' {
+		urlStart := pos + 1
+		for j := urlStart; j < n; j++ {
+			if isNewlineByte(s[j]) || s[j] == '<' {
+				return "", 0, false
+			}
+			if s[j] == '>' {
+				raw := cleanExtractedMarkdownDest(s[urlStart:j])
+				if raw == "" {
+					return "", 0, false
+				}
+				return raw, j + 1, true
+			}
+		}
+		return "", 0, false
+	}
+
+	// 2. Standalone line MEDIA:/C:/Users/.../AGY Lab/demo.png
+	if isStartOfLineByte(s, start) {
+		lineEnd := pos
+		for lineEnd < n && !isNewlineByte(s[lineEnd]) {
+			lineEnd++
+		}
+		trimmedEnd := lineEnd
+		for trimmedEnd > pos && isHorizontalSpaceByte(s[trimmedEnd-1]) {
+			trimmedEnd--
+		}
+		if trimmedEnd > pos {
+			hasSpace := false
+			hasForbidden := false
+			for idx := pos; idx < trimmedEnd; idx++ {
+				ch := s[idx]
+				if isHorizontalSpaceByte(ch) {
+					hasSpace = true
+				}
+				if ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '`' {
+					hasForbidden = true
+					break
+				}
+			}
+			if hasSpace && !hasForbidden {
+				candidate := s[pos:trimmedEnd]
+				if hasMediaLineExtension(candidate) {
+					return candidate, trimmedEnd, true
+				}
+			}
+		}
+	}
+
+	// 3. Inline bare MEDIA: token
+	end := pos
+	for end < n {
+		ch := s[end]
+		if isWhitespaceByte(ch) || ch == ')' || ch == '<' || ch == '>' || ch == '"' || ch == '\'' || ch == '`' {
+			break
+		}
+		end++
+	}
+	if end <= pos {
+		return "", 0, false
+	}
+	cleaned := strings.Trim(strings.TrimSpace(s[pos:end]), "`\"'()[]<>")
+	if cleaned == "" {
+		return "", 0, false
+	}
+	return cleaned, end, true
+}
+
+func containsMediaPrefixFold(s string) bool {
+	if strings.Contains(s, "MEDIA:") {
+		return true
+	}
+	for i := 0; i+6 <= len(s); i++ {
+		if (s[i] == 'M' || s[i] == 'm') && strings.EqualFold(s[i:i+6], "MEDIA:") {
+			return true
+		}
+	}
+	return false
+}
 
 func extractImageURLsFromText(text string) []string {
 	if text == "" {
 		return nil
 	}
-	if !strings.Contains(text, "![") && !strings.Contains(text, "](") && !strings.Contains(text, "MEDIA:") {
+	if !strings.Contains(text, "![") && !strings.Contains(text, "](") && !containsMediaPrefixFold(text) {
 		return nil
 	}
 	var imgURLs []string
 	seen := make(map[string]bool)
-
-	// P8: single combined pass over the text instead of 4 separate regex scans.
-	matches := combinedImgRegex.FindAllStringSubmatch(text, -1)
-	for _, m := range matches {
-		// Find the first non-empty capture group (groups 1–4 correspond to the 4 alternatives).
-		u := ""
-		for i := 1; i < len(m); i++ {
-			if m[i] != "" {
-				u = strings.TrimSpace(m[i])
-				u = strings.Trim(u, "`\"'()[]<>")
-				break
-			}
-		}
+	appendUnique := func(u string) {
 		if u != "" && !seen[u] {
 			seen[u] = true
 			imgURLs = append(imgURLs, u)
 		}
+	}
+
+	n := len(text)
+	for i := 0; i < n; {
+		c := text[i]
+
+		// 1. Badge-style linked image: [![alt](thumb)](orig)
+		if c == '[' && i+2 < n && text[i+1] == '!' && text[i+2] == '[' && !isEscapedAtByte(text, i) {
+			if altClose, ok := scanMarkdownBracketText(text, i+2); ok && altClose+1 < n && text[altClose+1] == '(' {
+				if _, thumbClose, ok := scanMarkdownParenDestination(text, altClose+1); ok &&
+					thumbClose+2 < n && text[thumbClose+1] == ']' && text[thumbClose+2] == '(' {
+					if orig, origClose, ok := scanMarkdownParenDestination(text, thumbClose+2); ok {
+						cleaned := cleanExtractedMarkdownDest(orig)
+						if isExtractableImageTarget(cleaned) {
+							appendUnique(cleaned)
+							i = origClose + 1
+							continue
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Standard markdown image: ![alt](url)
+		if c == '!' && i+1 < n && text[i+1] == '[' && !isEscapedAtByte(text, i) {
+			if altClose, ok := scanMarkdownBracketText(text, i+1); ok && altClose+1 < n && text[altClose+1] == '(' {
+				if rawURL, urlClose, ok := scanMarkdownParenDestination(text, altClose+1); ok {
+					cleaned := cleanExtractedMarkdownDest(rawURL)
+					if isExtractableImageTarget(cleaned) {
+						appendUnique(cleaned)
+						i = urlClose + 1
+						continue
+					}
+				}
+			}
+		}
+
+		// 3. Markdown link pointing to an image extension: [label](url.png)
+		if c == '[' && !(i > 0 && text[i-1] == '!') && !(i+2 < n && text[i+1] == '!' && text[i+2] == '[') && !isEscapedAtByte(text, i) {
+			if labelClose, ok := scanMarkdownBracketText(text, i); ok && labelClose+1 < n && text[labelClose+1] == '(' {
+				if rawURL, urlClose, ok := scanMarkdownParenDestination(text, labelClose+1); ok {
+					cleaned := cleanExtractedMarkdownDest(rawURL)
+					if isExtractableImageTarget(cleaned) && hasExtractableLinkImageExt(cleaned) {
+						appendUnique(cleaned)
+						i = urlClose + 1
+						continue
+					}
+				}
+			}
+		}
+
+		// 4. MEDIA: prefix
+		if c == 'M' || c == 'm' {
+			if mediaURL, nextIdx, ok := scanMediaPrefixToken(text, i); ok {
+				appendUnique(mediaURL)
+				i = nextIdx
+				continue
+			}
+		}
+
+		i++
 	}
 	return imgURLs
 }
@@ -95,12 +511,29 @@ func isArtifactApproval(status interface{}) bool {
 	return false
 }
 
+// CascadeMessagesMetaResponse is the slim response returned by GET /gateway/cascade/messages?fields=meta.
+type CascadeMessagesMetaResponse struct {
+	CascadeID               string            `json:"cascadeId"`
+	Status                  string            `json:"status"`
+	Title                   string            `json:"title,omitempty"`
+	TurnOutline             []TurnOutlineItem `json:"turnOutline,omitempty"`
+	ContextMeter            *ContextMeterItem `json:"contextMeter,omitempty"`
+	SuggestedResponses      []string          `json:"suggestedResponses,omitempty"`
+	SuggestedResponseSource string            `json:"suggestedResponseSource,omitempty"`
+	TotalSteps              int                    `json:"totalSteps"`
+	LastModifiedTime        string                 `json:"lastModifiedTime,omitempty"`
+	MessageTimestamps       []MessageTimestampMeta `json:"messageTimestamps,omitempty"`
+}
+
 func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 	cascadeID := r.URL.Query().Get("cascadeId")
 	if cascadeID == "" {
+		w.Header().Set(HeaderMgyError, ErrCodeInvalidCascadeID)
 		http.Error(w, `{"error":"missing cascadeId"}`, http.StatusBadRequest)
 		return
 	}
+
+	isMetaOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("fields")), "meta")
 
 	limit := 15
 	if l := r.URL.Query().Get("limit"); l != "" {
@@ -126,24 +559,27 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	afterOffset := -1
+	if ao := r.URL.Query().Get("afterOffset"); ao != "" {
+		if val, err := strconv.Atoi(ao); err == nil && val >= 0 {
+			afterOffset = val
+		}
+	}
+	knownEpoch := strings.TrimSpace(r.URL.Query().Get("knownEpoch"))
+
 	if verboseRPC {
-		slog.Info("[Proxy] CascadeMessages", "cascadeId", cascadeID, "limit", limit, "offset", offset, "fromOffset", fromOffset)
+		slog.Info("[Proxy] CascadeMessages", "cascadeId", cascadeID, "limit", limit, "offset", offset, "fromOffset", fromOffset, "afterOffset", afterOffset)
 	}
 
-	p.mu.RLock()
-	port := p.activePort
-	token := p.activeToken
-	p.mu.RUnlock()
-
+	port, token, _ := p.ensureActiveUpstream(r.Context())
 	if port == 0 {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		w.Write([]byte(`{"error":"Antigravity upstream not connected"}`))
+		p.writeUpstreamUnavailable(w)
 		return
 	}
 
 	if IsDeletedCascade(cascadeID) {
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(HeaderMgyError, ErrCodeUpstreamNotFound)
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte(`{"error":"cascade trajectory has been deleted"}`))
 		return
@@ -152,16 +588,36 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 	// Fetch or use cached trajectory
 	rawResp, err := p.fetchUpstreamTrajectory(cascadeID, port, token)
 	if err != nil {
+		statusCode := http.StatusBadGateway
+		if errors.Is(err, ErrUpstreamCascadeNotFound) {
+			statusCode = http.StatusNotFound
+		}
 		errBytes, _ := json.Marshal(map[string]string{"error": err.Error()})
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if statusCode == http.StatusNotFound {
+			w.Header().Set(HeaderMgyError, ErrCodeUpstreamNotFound)
+		} else {
+			annotateUpstreamErrorHeader(w.Header(), statusCode, errBytes)
+		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(errBytes)))
-		w.WriteHeader(http.StatusBadGateway)
+		w.WriteHeader(statusCode)
 		_, _ = w.Write(errBytes)
 		return
 	}
 
 	details := p.ParseTrajectoryDetailsCached(rawResp)
-	details.Subagents = p.enrichSubagents(details.Subagents)
+	p.enrichDetailsWithVoiceChats(r.Context(), cascadeID, port, token, &details, false)
+	if !isMetaOnly && !details.IsScheduledTask && details.ParentConversation == "" {
+		parentBranchID := ""
+		if details.BranchOrigin != nil {
+			parentBranchID = details.BranchOrigin.ParentCascadeID
+		}
+		if p.resolveCascadeScheduledTask(r.Context(), cascadeID, rawResp, parentBranchID, port, token) {
+			applyScheduledTaskFlag(&details, true)
+		}
+	}
+	subFrame := p.newSubagentFrameView()
+	details.Subagents = p.enrichSubagentsWithView(details.Subagents, subFrame)
 	for _, sa := range details.Subagents {
 		if sa.Status == subagentStatusRunning {
 			details.Status = "CASCADE_RUN_STATUS_RUNNING"
@@ -169,27 +625,157 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	details.AllMessages = p.enrichSubagentMessages(details.AllMessages)
+	if !details.HasRunningSubagents && subFrame.hasRunningDescendant(cascadeID) {
+		details.Status = "CASCADE_RUN_STATUS_RUNNING"
+		details.HasRunningSubagents = true
+	}
+	uiLang := resolveRequestUILang(r)
+	if !isMetaOnly {
+		details.AllMessages = p.enrichSubagentMessagesWithView(details.AllMessages, subFrame)
+		registerTrajectorySubagentLinks(cascadeID, details.ParentConversation, details.Subagents, details.AllMessages)
+		details.BranchOrigin = p.reconcileBranchOriginWithForkLineage(cascadeID, details.BranchOrigin, port, token)
+		if details.BranchOrigin != nil && details.BranchOrigin.ParentCascadeID != "" && details.BranchOrigin.ParentTitle == "" {
+			originCopy := *details.BranchOrigin
+			if pt := p.lookupCascadeTitle(originCopy.ParentCascadeID, port, token); pt != "" {
+				originCopy.ParentTitle = pt
+			}
+			details.BranchOrigin = &originCopy
+		}
+		if details.BranchOrigin == nil || !details.BranchOrigin.IsSideQuestion {
+			details.SideQuestions = p.buildSideQuestionCardsForLang(r.Context(), cascadeID, details.AllMessages, port, token, uiLang)
+		}
+	}
 	if details.Title == "" || details.Title == "未命名会话" {
 		if t := p.lookupCascadeTitle(cascadeID, port, token); t != "" {
 			details.Title = t
 		}
 	}
-	if qm := p.GetCachedOrFetchPendingMessages(cascadeID, port, token); qm != nil {
-		details.QueuedMessages = qm
-	} else if details.QueuedMessages == nil {
-		details.QueuedMessages = []QueuedMessageItem{}
+	lastActivityAt := extractLastActivityAt(rawResp.Trajectory.Steps)
+	if !isMetaOnly {
+		if qm := p.GetCachedOrFetchPendingMessages(cascadeID, port, token); qm != nil {
+			details.QueuedMessages = qm
+		} else if details.QueuedMessages == nil {
+			details.QueuedMessages = []QueuedMessageItem{}
+		}
+		details.QueuedMessages = p.MergeWithManagedQueuedMessages(cascadeID, details.QueuedMessages)
+		details.QueuedMessages = p.FilterQueuedMessagesAgainstTrajectory(cascadeID, details.QueuedMessages, rawResp.Trajectory.Steps, details.AllMessages)
+		details.AllMessages = p.AppendPendingImmediateUserMessages(cascadeID, rawResp, rawResp.Trajectory.Steps, details.AllMessages)
+		p.TryDispatchManagedQueueAsync(cascadeID, &details)
 	}
-	details.QueuedMessages = p.FilterQueuedMessagesAgainstTrajectory(cascadeID, details.QueuedMessages, rawResp.Trajectory.Steps, details.AllMessages)
-	details.ContextMeter = p.fetchUpstreamGeneratorMetadata(cascadeID, port, token)
+	details.ContextMeter = applyTrajectoryContextEnrichmentForLang(
+		withLastActivityAt(
+			p.fetchUpstreamGeneratorMetadataContext(r.Context(), cascadeID, port, token),
+			lastActivityAt,
+		),
+		rawResp.Trajectory.Steps,
+		details.AllMessages,
+		uiLang,
+	)
+
+	if isMetaOnly {
+		sugResponses, sugSource := p.ResolveOrScheduleNextPrompt(cascadeID, &details, rawResp, false)
+		lastMod := lastActivityAt
+		if lastMod == "" {
+			lastMod = details.StartedAt
+		}
+		msgTimestamps := make([]MessageTimestampMeta, 0, len(details.AllMessages))
+		for _, m := range details.AllMessages {
+			if m.StepIndex == nil || m.Timestamp == "" {
+				continue
+			}
+			if m.Type != "user" && m.Type != "agent" {
+				continue
+			}
+			msgTimestamps = append(msgTimestamps, MessageTimestampMeta{
+				StepIndex:  *m.StepIndex,
+				Role:       m.Role,
+				Timestamp:  m.Timestamp,
+				DurationMs: m.DurationMs,
+			})
+		}
+		respBytes, err := json.Marshal(CascadeMessagesMetaResponse{
+			CascadeID:               cascadeID,
+			Status:                  details.Status,
+			Title:                   details.Title,
+			TurnOutline:             details.TurnOutline,
+			ContextMeter:            sanitizeContextMeterForClient(details.ContextMeter),
+			SuggestedResponses:      sugResponses,
+			SuggestedResponseSource: sugSource,
+			TotalSteps:              details.TotalSteps,
+			LastModifiedTime:        lastMod,
+			MessageTimestamps:       msgTimestamps,
+		})
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		sum := sha256.Sum256(respBytes)
+		etag := fmt.Sprintf(`"mgy-%x"`, sum[:12])
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		if ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Content-Length", strconv.Itoa(len(respBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(respBytes)
+		return
+	}
+
+	liveTranslations := p.ApplyLiveTextTranslations(cascadeID, &details, extractRequestLangHint(r), true)
 
 	totalMsgs := len(details.AllMessages)
+	historyEpoch := ComputeCascadeHistoryEpoch(cascadeID, details.AllMessages)
 	sliced := make([]CascadeMessageItem, 0)
 	hasMore := false
 	nextOffset := 0
+	isIncremental := false
+	deltaFromOffset := 0
+	isTruncated := false
 
 	const maxRangeMessages = 500
-	if fromOffset >= 0 {
+	if afterOffset >= 0 {
+		// Incremental tail catch-up: client already holds [0 .. afterOffset) cached on disk.
+		// Verify epoch & message count so reverts cleanly trigger a fresh tail reset.
+		if (knownEpoch != "" && knownEpoch != historyEpoch) || afterOffset > totalMsgs {
+			isTruncated = true
+			start := totalMsgs - limit
+			if start < 0 {
+				start = 0
+			}
+			sliced = details.AllMessages[start:totalMsgs]
+			hasMore = (start > 0)
+			nextOffset = start
+		} else {
+			// Include up to 2 overlap tail messages so any in-progress last assistant/tool bubble
+			// that settled after the user left gets seamlessly refreshed without re-fetching history.
+			deltaStart := afterOffset - 2
+			if deltaStart < 0 {
+				deltaStart = 0
+			}
+			if totalMsgs-deltaStart > maxRangeMessages {
+				// Gap exceeds max incremental window: signal truncation with a clean tail reset
+				// instead of silently dropping mid-history messages [afterOffset .. deltaStart).
+				isTruncated = true
+				isIncremental = false
+				start := totalMsgs - limit
+				if start < 0 {
+					start = 0
+				}
+				sliced = details.AllMessages[start:totalMsgs]
+				hasMore = (start > 0)
+				nextOffset = start
+			} else {
+				isIncremental = true
+				deltaFromOffset = deltaStart
+				sliced = details.AllMessages[deltaStart:totalMsgs]
+				hasMore = (deltaStart > 0)
+				nextOffset = deltaStart
+			}
+		}
+	} else if fromOffset >= 0 {
 		// Range catch-up fetch for jumping directly to an earlier turn in the outline:
 		// returns [targetStart : targetEnd), capped at maxRangeMessages per request.
 		targetEnd := offset
@@ -232,45 +818,69 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 	if sliced == nil {
 		sliced = []CascadeMessageItem{}
 	}
+	sliced = localizeTrajectoryMessagesForLang(sliced, uiLang)
+	pendingInteraction := LocalizePendingInteractionForLang(details.PendingInteraction, uiLang)
+	turnOutline := localizeTurnOutlineForLang(details.TurnOutline, uiLang)
+	duration := localizeDurationTextForLang(details.Duration, uiLang)
+	errorMessage := localizeErrorMessageForLang(details.ErrorMessage, uiLang)
 
-	desktopModel, desktopModelName := readDesktopSelectedModel()
+	sugResponses, sugSource := p.ResolveOrScheduleNextPrompt(cascadeID, &details, rawResp, false)
+	desktopModel, desktopModelName := readDesktopSelectedModelCachedForPath(p.resolveAntigravitySubPath("antigravity_state.pbtxt"), time.Second)
 	respBytes, err := json.Marshal(CascadeMessagesResponse{
-		CascadeID:          cascadeID,
-		Title:              details.Title,
-		Status:             details.Status,
-		HasError:           details.HasError,
-		ErrorMessage:       details.ErrorMessage,
-		Duration:           details.Duration,
-		TotalSteps:         details.TotalSteps,
-		TotalTools:         details.TotalTools,
-		TotalMessages:      totalMsgs,
-		HasMore:            hasMore,
-		NextOffset:         nextOffset,
-		Messages:           sliced,
-		TurnOutline:        details.TurnOutline,
-		QueuedMessages:     details.QueuedMessages,
-		RunningTasks:       details.RunningTasks,
-		Subagents:          details.Subagents,
-		ParentConversation: details.ParentConversation,
-		SubagentRole:       details.SubagentRole,
-		ActiveModel:            details.ActiveModel,
-		ActiveModelName:        details.ActiveModelName,
-		ModelDisplayName:       details.ModelDisplayName,
-		DesktopActiveModel:     desktopModel,
-		DesktopActiveModelName: desktopModelName,
-		StartedAt:              details.StartedAt,
-		CascadeConfig:      details.CascadeConfig,
-		CascadeConfigRaw:   details.CascadeConfigRaw,
-		CanProceed:         details.CanProceed,
-		ProceedArtifactURI: details.ProceedArtifactURI,
-		PendingInteraction: details.PendingInteraction,
-		Swarm:              GetSwarmBrief(cascadeID),
-		ContextMeter:       details.ContextMeter,
-		SuggestedResponses: details.SuggestedResponses,
-		TaskProgress:       details.TaskProgress,
-		ActiveFocus:        details.ActiveFocus,
-		ActiveFocusStarted: details.ActiveFocusStarted,
-		ActivePlan:         details.ActivePlan,
+		CascadeID:               cascadeID,
+		Title:                   details.Title,
+		Status:                  details.Status,
+		HasError:                details.HasError,
+		ErrorMessage:            errorMessage,
+		Duration:                duration,
+		TotalSteps:              details.TotalSteps,
+		TotalTools:              details.TotalTools,
+		TotalMessages:           totalMsgs,
+		HasMore:                 hasMore,
+		NextOffset:              nextOffset,
+		HistoryEpoch:            historyEpoch,
+		Incremental:             isIncremental,
+		DeltaFromOffset:         deltaFromOffset,
+		Truncated:               isTruncated,
+		Messages:                sliced,
+		TurnOutline:             turnOutline,
+		QueuedMessages:          details.QueuedMessages,
+		QueueMode:               p.GetQueueMode(cascadeID),
+		ManagedQueueEnabled:     p.GetManagedQueueEnabled(),
+		DeliveryStrategy:        p.GetMessageDeliveryStrategy(),
+		RunningTasks:            details.RunningTasks,
+		Subagents:               details.Subagents,
+		ParentConversation:      details.ParentConversation,
+		SubagentRole:            details.SubagentRole,
+		SubagentModel:           resolveSubagentSessionModel(cascadeID, &details),
+		BranchOrigin:            details.BranchOrigin,
+		SideQuestions:           details.SideQuestions,
+		ActiveModel:             details.ActiveModel,
+		ActiveModelName:         details.ActiveModelName,
+		ModelDisplayName:        details.ModelDisplayName,
+		DesktopActiveModel:      desktopModel,
+		DesktopActiveModelName:  desktopModelName,
+		StartedAt:               details.StartedAt,
+		CascadeConfig:           details.CascadeConfig,
+		CascadeConfigRaw:        details.CascadeConfigRaw,
+		CanProceed:              details.CanProceed,
+		ProceedDismissed:        details.ProceedDismissed,
+		ErrorDismissed:          details.ErrorDismissed,
+		InteractionDismissed:    details.InteractionDismissed,
+		AttentionDismissed:      details.AttentionDismissed,
+		ProceedArtifactURI:      details.ProceedArtifactURI,
+		PendingInteraction:      pendingInteraction,
+		Swarm:                   p.ApplySwarmBriefTranslation(cascadeID, GetSwarmBrief(cascadeID), extractRequestLangHint(r), true),
+		ContextMeter:            sanitizeContextMeterForClient(details.ContextMeter),
+		SuggestedResponses:      sugResponses,
+		SuggestedResponseSource: sugSource,
+		TaskProgress:            details.TaskProgress,
+		ActiveFocus:             details.ActiveFocus,
+		ActiveFocusStarted:      details.ActiveFocusStarted,
+		ActivePlan:              details.ActivePlan,
+		LiveTextTranslations:    liveTranslations,
+		IsScheduledTask:         details.IsScheduledTask,
+		IsCloud:                 p.IsCloudCascade(cascadeID),
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -431,8 +1041,14 @@ func extractTitleFromUserInput(s TrajectoryStep) string {
 		return ""
 	}
 	prompt := strings.TrimSpace(s.UserInput.UserResponse)
-	if prompt == "" && len(s.UserInput.Items) > 0 {
-		prompt = strings.TrimSpace(s.UserInput.Items[0].Text)
+	if prompt == "" {
+		extracted, _ := s.UserInput.ExtractTextAndSlashCommands()
+		prompt = strings.TrimSpace(extracted)
+	}
+	if prompt == "" {
+		if quotes := s.UserInput.ExtractQuotes(); len(quotes) > 0 {
+			prompt = strings.TrimSpace(quotes[0].Content)
+		}
 	}
 	return SanitizeTitle(prompt)
 }
@@ -442,6 +1058,7 @@ func SetLastKnownCascadeConfig(cfg json.RawMessage) {
 	if len(cfg) == 0 || string(cfg) == "null" || string(cfg) == "{}" {
 		return
 	}
+	cfg = stripPermissionFieldsFromCascadeConfigBytes(cfg)
 	defaultTrajCache.lastKnownConfigMu.Lock()
 	defaultTrajCache.lastKnownConfig = cfg
 	defaultTrajCache.lastKnownConfigMu.Unlock()
@@ -472,6 +1089,7 @@ func SetCascadeModel(cascadeID, modelName string, cfg json.RawMessage) {
 		defaultTrajCache.cascadeModelsMu.Unlock()
 	}
 	if len(cfg) > 0 && string(cfg) != "null" && string(cfg) != "{}" {
+		cleanedCfg := stripPermissionFieldsFromCascadeConfigBytes(cfg)
 		defaultTrajCache.cascadeConfigsMu.Lock()
 		if defaultTrajCache.cascadeConfigs == nil {
 			defaultTrajCache.cascadeConfigs = make(map[string]json.RawMessage)
@@ -486,9 +1104,9 @@ func SetCascadeModel(cascadeID, modelName string, cfg json.RawMessage) {
 				}
 			}
 		}
-		defaultTrajCache.cascadeConfigs[cascadeID] = cfg
+		defaultTrajCache.cascadeConfigs[cascadeID] = cleanedCfg
 		defaultTrajCache.cascadeConfigsMu.Unlock()
-		SetLastKnownCascadeConfig(cfg)
+		SetLastKnownCascadeConfig(cleanedCfg)
 	}
 }
 
@@ -514,21 +1132,113 @@ func GetCascadeModel(cascadeID string) (string, json.RawMessage) {
 	return model, cfg
 }
 
+// SetCascadePlanExecute records whether a cascade is known to be running in Plan & Execute
+// (Orchestrator) mode so switching back to a regular model reliably clears planExecute even
+// if the client's cascadeConfigRaw omitted planExecuteConfig.
+func SetCascadePlanExecute(cascadeID string, enabled bool) {
+	if cascadeID == "" {
+		return
+	}
+	defaultTrajCache.cascadeModelsMu.Lock()
+	defer defaultTrajCache.cascadeModelsMu.Unlock()
+	if !enabled {
+		if defaultTrajCache.cascadePlanExecute != nil {
+			delete(defaultTrajCache.cascadePlanExecute, cascadeID)
+		}
+		return
+	}
+	if defaultTrajCache.cascadePlanExecute == nil {
+		defaultTrajCache.cascadePlanExecute = make(map[string]bool)
+	}
+	if len(defaultTrajCache.cascadePlanExecute) > maxMetadataMapSize {
+		count := 0
+		for k := range defaultTrajCache.cascadePlanExecute {
+			delete(defaultTrajCache.cascadePlanExecute, k)
+			count++
+			if count >= maxMetadataMapSize/2 {
+				break
+			}
+		}
+	}
+	defaultTrajCache.cascadePlanExecute[cascadeID] = true
+}
+
+// IsCascadePlanExecute reports whether cascadeID was observed in Plan & Execute mode.
+func IsCascadePlanExecute(cascadeID string) bool {
+	if cascadeID == "" {
+		return false
+	}
+	defaultTrajCache.cascadeModelsMu.RLock()
+	defer defaultTrajCache.cascadeModelsMu.RUnlock()
+	if defaultTrajCache.cascadePlanExecute == nil {
+		return false
+	}
+	return defaultTrajCache.cascadePlanExecute[cascadeID]
+}
+
+// SetCascadePlanExecuteSynced records the upstream 2xx-confirmed annotations.planExecute state
+// for cascadeID so transient 503/timeout failures during UpdateConversationAnnotations are
+// automatically retried on subsequent turns.
+func SetCascadePlanExecuteSynced(cascadeID string, enabled bool) {
+	if cascadeID == "" {
+		return
+	}
+	defaultTrajCache.cascadeModelsMu.Lock()
+	defer defaultTrajCache.cascadeModelsMu.Unlock()
+	if defaultTrajCache.cascadePlanExecuteSynced == nil {
+		defaultTrajCache.cascadePlanExecuteSynced = make(map[string]bool)
+	}
+	if len(defaultTrajCache.cascadePlanExecuteSynced) > maxMetadataMapSize {
+		count := 0
+		for k := range defaultTrajCache.cascadePlanExecuteSynced {
+			delete(defaultTrajCache.cascadePlanExecuteSynced, k)
+			count++
+			if count >= maxMetadataMapSize/2 {
+				break
+			}
+		}
+	}
+	defaultTrajCache.cascadePlanExecuteSynced[cascadeID] = enabled
+}
+
+// GetCascadePlanExecuteSynced returns the last upstream 2xx-confirmed annotations.planExecute
+// value and whether a confirmed state has been recorded for cascadeID.
+func GetCascadePlanExecuteSynced(cascadeID string) (bool, bool) {
+	if cascadeID == "" {
+		return false, false
+	}
+	defaultTrajCache.cascadeModelsMu.RLock()
+	defer defaultTrajCache.cascadeModelsMu.RUnlock()
+	if defaultTrajCache.cascadePlanExecuteSynced == nil {
+		return false, false
+	}
+	val, ok := defaultTrajCache.cascadePlanExecuteSynced[cascadeID]
+	return val, ok
+}
+
 // GetCascadeConfig retrieves the cascade config for the given conversation or falls back to last known.
 func (p *Proxy) GetCascadeConfig(cascadeID string, port int, token string) json.RawMessage {
+	return p.GetCascadeConfigContext(context.Background(), cascadeID, port, token)
+}
+
+func (p *Proxy) GetCascadeConfigContext(ctx context.Context, cascadeID string, port int, token string) json.RawMessage {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if cascadeID != "" {
 		if _, recordedCfg := GetCascadeModel(cascadeID); len(recordedCfg) > 0 {
 			return recordedCfg
 		}
 	}
 	if cascadeID != "" && port > 0 {
-		if rawResp, err := p.fetchUpstreamTrajectory(cascadeID, port, token); err == nil && rawResp != nil {
+		if rawResp, err := p.fetchUpstreamTrajectoryWithContext(ctx, cascadeID, port, token); err == nil && rawResp != nil {
 			metas := rawResp.Trajectory.ExecutorMetadatas
 			for i := len(metas) - 1; i >= 0; i-- {
 				cfg := metas[i].CascadeConfig
 				if len(cfg) > 0 && string(cfg) != "null" && string(cfg) != "{}" {
-					SetLastKnownCascadeConfig(cfg)
-					return cfg
+					cleaned := stripPermissionFieldsFromCascadeConfigBytes(cfg)
+					SetLastKnownCascadeConfig(cleaned)
+					return cleaned
 				}
 			}
 		}

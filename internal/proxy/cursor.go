@@ -50,10 +50,11 @@ func (p *Proxy) SetMobileFocus(cascadeID, title string) {
 	p.cursorMu.Lock()
 	defer p.cursorMu.Unlock()
 
+	changed := p.mobileCascadeID != cascadeID
 	p.mobileCascadeID = cascadeID
 	if title != "" && title != "未命名会话" {
 		p.mobileTitle = title
-	} else if p.mobileCascadeID != cascadeID || p.mobileTitle == "" {
+	} else if changed || p.mobileTitle == "" {
 		p.mobileTitle = title
 	}
 	p.mobileFocusedAt = now
@@ -204,9 +205,9 @@ func InvalidateCascadeValidCache(cascadeID string) {
 	cascadeValidCacheMu.Unlock()
 }
 
-// isValidCascade verifies that a cascade ID is not deleted, has a brain directory, and is not a ghost.
+// isValidCascade verifies that a cascade ID is well-formed, not deleted, has a brain directory, and is not a ghost.
 func isValidCascade(cascadeID string) bool {
-	if cascadeID == "" || IsDeletedCascade(cascadeID) {
+	if cascadeID == "" || !cascadeIDRe.MatchString(cascadeID) || IsDeletedCascade(cascadeID) {
 		return false
 	}
 
@@ -223,11 +224,10 @@ func isValidCascade(cascadeID string) bool {
 	}
 	cascadeValidCacheMu.RUnlock()
 
-	home, err := os.UserHomeDir()
-	if err != nil {
+	brainDir := resolveAntigravitySubPath("brain", cascadeID)
+	if brainDir == "" {
 		return false
 	}
-	brainDir := filepath.Join(home, ".gemini", "antigravity", "brain", cascadeID)
 	fi, err := os.Stat(brainDir)
 	valid := err == nil && fi.IsDir()
 
@@ -241,6 +241,14 @@ func isValidCascade(cascadeID string) bool {
 			}
 			if now.Sub(v.checkedAt) > ttl {
 				delete(cascadeValidCache, k)
+			}
+		}
+		for len(cascadeValidCache) > 512 {
+			for k := range cascadeValidCache {
+				delete(cascadeValidCache, k)
+				if len(cascadeValidCache) <= 256 {
+					break
+				}
 			}
 		}
 	}
@@ -262,7 +270,7 @@ func parseAnnotationFile(path string) (string, time.Time) {
 	title := ""
 	m := titleRegex.FindSubmatch(b)
 	if len(m) > 1 {
-		title = strings.TrimSpace(string(m[1]))
+		title = strings.TrimSpace(unquotePbtxtString(string(m[1])))
 	}
 
 	var viewTime time.Time
@@ -307,13 +315,13 @@ func ClearNewestAnnotationCache() {
 
 // scanNewestValidAnnotation scans annotations directory for the latest non-ghost cascade with a 5s TTL cache.
 func scanNewestValidAnnotation() (string, string, time.Time) {
-	home, err := os.UserHomeDir()
-	if err != nil {
+	annDir := resolveAntigravitySubPath("annotations")
+	if annDir == "" {
 		return "", "", time.Time{}
 	}
 
 	newestAnnotationCacheMu.RLock()
-	if home == cachedHomeDir && time.Since(newestAnnotationFetched) < 5*time.Second {
+	if annDir == cachedHomeDir && time.Since(newestAnnotationFetched) < 5*time.Second {
 		id, title, vt := cachedNewestID, cachedNewestTitle, cachedNewestTime
 		newestAnnotationCacheMu.RUnlock()
 		if id == "" || isValidCascade(id) {
@@ -323,11 +331,10 @@ func scanNewestValidAnnotation() (string, string, time.Time) {
 		newestAnnotationCacheMu.RUnlock()
 	}
 
-	annDir := filepath.Join(home, ".gemini", "antigravity", "annotations")
 	entries, err := os.ReadDir(annDir)
 	if err != nil {
 		newestAnnotationCacheMu.Lock()
-		cachedHomeDir = home
+		cachedHomeDir = annDir
 		cachedNewestID = ""
 		cachedNewestTitle = ""
 		cachedNewestTime = time.Time{}
@@ -359,7 +366,7 @@ func scanNewestValidAnnotation() (string, string, time.Time) {
 	}
 
 	newestAnnotationCacheMu.Lock()
-	cachedHomeDir = home
+	cachedHomeDir = annDir
 	cachedNewestID = bestID
 	cachedNewestTitle = bestTitle
 	cachedNewestTime = bestTime
@@ -386,6 +393,10 @@ func (p *Proxy) handleFocusSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cascadeID := strings.TrimSpace(req.CascadeID)
+	if !cascadeIDRe.MatchString(cascadeID) {
+		writeJSONError(w, "Invalid cascadeId", http.StatusBadRequest)
+		return
+	}
 	port, token := p.ActiveUpstream()
 	title := p.lookupCascadeTitle(cascadeID, port, token)
 	if title == "" || title == "未命名会话" {
@@ -395,7 +406,10 @@ func (p *Proxy) handleFocusSession(w http.ResponseWriter, r *http.Request) {
 	p.SetMobileFocus(cascadeID, title)
 
 	// Pre-warm cache for the newly focused cascade
-	go p.prewarmCascadeCache(cascadeID)
+	cid := cascadeID
+	safeGo("cursor.prewarmCascadeCache", func() {
+		p.prewarmCascadeCache(cid)
+	})
 
 	now := time.Now()
 	w.Header().Set("Content-Type", "application/json")
@@ -426,12 +440,10 @@ func (p *Proxy) StartDesktopFocusWatcher(ctx context.Context) {
 }
 
 func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interval time.Duration) {
-	home, err := os.UserHomeDir()
-	if err != nil {
+	if _, err := os.UserHomeDir(); err != nil && strings.TrimSpace(os.Getenv("ANTIGRAVITY_APP_DATA_DIR")) == "" {
 		slog.Info("[Cursor] Cannot determine home directory for desktop watcher", "err", err)
 		return
 	}
-	annDir := filepath.Join(home, ".gemini", "antigravity", "annotations")
 
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -439,10 +451,21 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	lastSeenMtimes := make(map[string]time.Time)
+	type annFileStamp struct {
+		mtime time.Time
+		size  int64
+	}
+	lastSeenStamps := make(map[string]annFileStamp)
+	firstPass := true
 
 	scanPass := func() {
-		if activeID, _ := p.ActiveStream(); activeID != "" {
+		activeStreamID, _ := p.ActiveStream()
+		candidates := p.antigravityHomeCandidates()
+		annDir := findExistingAntigravitySubPathInDirs(candidates, "annotations")
+		if annDir == "" {
+			annDir = p.resolveAntigravitySubPath("annotations")
+		}
+		if annDir == "" {
 			return
 		}
 		entries, err := os.ReadDir(annDir)
@@ -451,6 +474,7 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 		}
 
 		now := time.Now()
+		port, _ := p.ActiveUpstream()
 
 		// Check anti-reflection suppression
 		p.cursorMu.RLock()
@@ -460,6 +484,7 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 		p.cursorMu.RUnlock()
 
 		isSuppressed := now.Before(suppressUntil)
+		anyAnnotationChanged := false
 
 		for _, e := range entries {
 			if e.IsDir() || !strings.HasSuffix(e.Name(), ".pbtxt") {
@@ -472,15 +497,60 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 			if err != nil {
 				continue
 			}
-			mtime := info.ModTime()
-			lastMtime, seen := lastSeenMtimes[cid]
-			if seen && !mtime.After(lastMtime) {
+			stamp := annFileStamp{mtime: info.ModTime(), size: info.Size()}
+			lastStamp, seen := lastSeenStamps[cid]
+			if seen && !stamp.mtime.After(lastStamp.mtime) && stamp.size == lastStamp.size {
 				continue
 			}
-			lastSeenMtimes[cid] = mtime
+			lastSeenStamps[cid] = stamp
 
-			// Anti-reflection check: Ignore if within suppression window or matches mobile's recent focus
-			if isSuppressed || (cid == mobileID && now.Sub(mobileTime) < 2*time.Second) {
+			isFocusSuppressed := isSuppressed || (cid == mobileID && now.Sub(mobileTime) < 2*time.Second)
+
+			// Propagate Desktop annotation updates (title renames, read/unread, archive/star, new .pbtxt)
+			// to gateway caches & /gateway/events even while a mobile client holds an active chat stream
+			// open or during the short mobile focus anti-reflection window.
+			if !firstPass && cascadeIDRe.MatchString(cid) && !IsCascadeDeletedOrEvicted(cid) {
+				invalidateAnnotationCache(cid)
+				annFields := readAnnotationFieldsInDirs(candidates, cid)
+				patchedRead := false
+				if annFields.hasLastUserViewTime || annFields.hasMarkedAsUnread {
+					var markedPtr *bool
+					if annFields.hasMarkedAsUnread {
+						v := annFields.markedAsUnread
+						markedPtr = &v
+					} else if annFields.hasLastUserViewTime {
+						v := false
+						markedPtr = &v
+					}
+					patchedRead = p.summariesHub.PatchEntryReadState(port, cid, annFields.lastUserViewTime, markedPtr)
+				}
+				patchedTitle := false
+				titleChanged := false
+				trimmedTitle := strings.TrimSpace(annFields.title)
+				if trimmedTitle != "" && trimmedTitle != "未命名会话" {
+					prevTitle := strings.TrimSpace(getCachedCascadeTitleAny(cid))
+					titleChanged = trimmedTitle != prevTitle
+					patchedTitle = p.summariesHub.PatchEntryTitle(port, cid, trimmedTitle)
+					setCachedCascadeTitle(cid, trimmedTitle)
+					if !isFocusSuppressed {
+						p.MarkConversationTitleUserEdited(cid, trimmedTitle)
+					}
+				}
+				missingFromHub := p.summariesHub.IsLive() && len(p.summariesHub.LookupRaw(cid)) == 0
+				hasAnyField := annFields.hasLastUserViewTime || annFields.hasMarkedAsUnread ||
+					(trimmedTitle != "" && trimmedTitle != "未命名会话") ||
+					annFields.hasArchived || annFields.hasStarred || annFields.permissionPreset != ""
+				if patchedRead || patchedTitle || titleChanged || missingFromHub || (!isFocusSuppressed && hasAnyField) {
+					anyAnnotationChanged = true
+				}
+			}
+
+			// Anti-reflection check: suppress desktop focus migration if within suppression window or matches mobile's recent focus
+			if isFocusSuppressed {
+				continue
+			}
+
+			if activeStreamID != "" {
 				continue
 			}
 
@@ -505,18 +575,23 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 			}
 			p.cursorMu.Unlock()
 		}
+		firstPass = false
+		if anyAnnotationChanged {
+			p.invalidateAllTrajectories()
+			p.notifyEnrichedListChanged()
+		}
 
 		// Periodic cleanup of removed session mtimes when map grows
-		if len(lastSeenMtimes) > 256 {
+		if len(lastSeenStamps) > 256 {
 			activeCids := make(map[string]bool, len(entries))
 			for _, e := range entries {
 				if !e.IsDir() && strings.HasSuffix(e.Name(), ".pbtxt") {
 					activeCids[strings.TrimSuffix(e.Name(), ".pbtxt")] = true
 				}
 			}
-			for cid := range lastSeenMtimes {
+			for cid := range lastSeenStamps {
 				if !activeCids[cid] {
-					delete(lastSeenMtimes, cid)
+					delete(lastSeenStamps, cid)
 				}
 			}
 		}

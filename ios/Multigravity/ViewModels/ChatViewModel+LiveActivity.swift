@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import UIKit
 import SwiftUI
 
@@ -16,7 +17,8 @@ extension ChatViewModel {
         // so it can end once the turn completes.
         let blockingTasks = self.runningTasks.blockingTasks
         let hasRunningTasks = !blockingTasks.isEmpty
-        let hasPendingAction = self.canProceed || self.pendingInteraction != nil
+        let activeProceed = self.canProceed && !self.proceedDismissed && !activityManager.isProceedDismissed(cascadeId: cascadeId, stepCount: self.stepCount)
+        let hasPendingAction = activeProceed || self.pendingInteraction != nil
         let shouldBeActive = isAgentBusy || hasRunningTasks || hasPendingAction
         
         if shouldBeActive {
@@ -35,8 +37,8 @@ extension ChatViewModel {
                 status = "RUNNING"
             }
             
-            let pendingStepIndex: Int? = self.pendingInteraction?.stepIndex ?? (self.canProceed ? self.stepCount : nil)
-            let pendingActionKind: String? = self.pendingInteraction?.type ?? (self.canProceed ? "proceed" : nil)
+            let pendingStepIndex: Int? = self.pendingInteraction?.stepIndex ?? (activeProceed ? self.stepCount : nil)
+            let pendingActionKind: String? = self.pendingInteraction?.type ?? (activeProceed ? "proceed" : nil)
 
             var actionText = ""
             if let interaction = self.pendingInteraction {
@@ -44,15 +46,16 @@ extension ChatViewModel {
                 let title = interaction.title.trimmingCharacters(in: .whitespacesAndNewlines)
                 let summary = !target.isEmpty ? target : title
                 actionText = summary.isEmpty ? String(localized: "等待用户审批操作") : String(localized: "待审批: \(summary)")
-            } else if self.canProceed {
+            } else if activeProceed {
                 actionText = String(localized: "方案待确认，可点击 Proceed")
             } else if let title = taskTitle, !title.isEmpty {
                 actionText = title
             } else if let planOrFocus = liveActivityPlanOrFocusSummary(), !planOrFocus.isEmpty {
                 actionText = planOrFocus
-            } else if let lastMsg = self.messages.last, !lastMsg.content.isEmpty {
-                let trimmed = lastMsg.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                actionText = trimmed.count > 500 ? String(trimmed.prefix(500)) : trimmed
+            } else if let lastMsg = self.messages.last,
+                      let resolvedAction = liveActivityMessageActionSummary(for: lastMsg, isAgentBusy: isAgentBusy),
+                      !resolvedAction.isEmpty {
+                actionText = resolvedAction
             } else if isAgentBusy {
                 actionText = String(localized: "Agent 正在执行...")
             } else {
@@ -86,6 +89,16 @@ extension ChatViewModel {
                     pendingActionKind: pendingActionKind
                 )
             } else {
+                let knownMod = activityManager.knownLastModified(for: cascadeId)
+                let dismissedAtState = !self.isAwaitingResponse
+                    && activityManager.isDismissedForCurrentState(
+                        cascadeId: cascadeId,
+                        stepCount: self.stepCount,
+                        lastModified: knownMod
+                    )
+                let isStalePassiveAction = !isAgentBusy && !hasRunningTasks
+                    && (knownMod.map { Date().timeIntervalSince($0) > ActivityManager.autoStartNeedsActionMaxAge } ?? false)
+                guard !dismissedAtState, !isStalePassiveAction else { return }
                 activityManager.startActivity(
                     title: currentTitle,
                     cascadeId: cascadeId,
@@ -110,6 +123,60 @@ extension ChatViewModel {
     }
     
     @MainActor
+    private func liveActivityMessageActionSummary(for message: ChatMessage, isAgentBusy: Bool) -> String? {
+        switch message.sender {
+        case .toolBatch(let count, let tools):
+            if let focus = message.focusText?.trimmingCharacters(in: .whitespacesAndNewlines), !focus.isEmpty {
+                return focus.count > 500 ? String(focus.prefix(500)) : focus
+            }
+            let effectiveCount = max(message.toolDetails?.count ?? 0, max(count, tools.count))
+            if effectiveCount > 0 {
+                return String(localized: "已思考并执行 \(effectiveCount) 项操作", locale: AppUILanguage.westernDigitLocale)
+            }
+            let bestDuration = message.thinkingBlocks?.last(where: { !($0.duration ?? "").isEmpty })?.duration ?? message.thinkingDuration
+            if isAgentBusy && message.thinkingBlocks?.last?.status == "running" {
+                return DesktopToolSummaryFormatter.thinkingTitle(duration: nil, isRunning: true)
+            }
+            if let shortDur = DesktopToolSummaryFormatter.shortThinkingDuration(bestDuration) {
+                return String(localized: "已深度思考 · \(shortDur)")
+            }
+            let hasThinking = !(message.thinking?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                || !(message.thinkingBlocks?.isEmpty ?? true)
+            if hasThinking {
+                return String(localized: "已深度思考")
+            }
+            return nil
+        case .workflow:
+            if let desc = message.workflow?.description?.trimmingCharacters(in: .whitespacesAndNewlines), !desc.isEmpty {
+                return desc.count > 500 ? String(desc.prefix(500)) : desc
+            }
+            return nil
+        case .stepPlan:
+            if let plan = message.stepPlan, !plan.items.isEmpty {
+                let prefix = plan.totalCount > 0 ? "\(plan.doneCount)/\(plan.totalCount)" : ""
+                if let current = plan.items.first(where: { $0.status == "in_progress" })?.title.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !current.isEmpty {
+                    return prefix.isEmpty ? current : "\(prefix) · \(current)"
+                }
+                return prefix.isEmpty ? nil : prefix
+            }
+            return nil
+        case .subagent:
+            let role = message.subagent?.role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let typeName = message.subagent?.typeName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = !role.isEmpty ? role : typeName
+            guard !label.isEmpty else { return nil }
+            return label.count > 500 ? String(label.prefix(500)) : label
+        case .answeredQuestion:
+            return nil
+        case .user, .agent, .error:
+            let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return trimmed.count > 500 ? String(trimmed.prefix(500)) : trimmed
+        }
+    }
+
+    @MainActor
     private func liveActivityPlanOrFocusSummary() -> String? {
         let focus = activeFocus?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if let plan = activePlan, !plan.items.isEmpty {
@@ -129,15 +196,26 @@ extension ChatViewModel {
     func endBackgroundGraceTask() {
         backgroundDisconnectTask?.cancel()
         backgroundDisconnectTask = nil
-        if backgroundTaskId != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTaskId)
-            backgroundTaskId = .invalid
+        var idToEnd = backgroundTaskId
+        backgroundTaskId = .invalid
+        if let box = activeBackgroundTaskBox {
+            activeBackgroundTaskBox = nil
+            let boxedId = box.withLock { current -> UIBackgroundTaskIdentifier in
+                let prev = current
+                current = .invalid
+                return prev
+            }
+            idToEnd = boxedId
+        }
+        if idToEnd != .invalid {
+            UIApplication.shared.endBackgroundTask(idToEnd)
         }
     }
 
     @MainActor
     public func disconnectStream() {
         endBackgroundGraceTask()
+        streamFrameFence.reset()
         streamClient.disconnect(intentional: true)
         stopPollingFallback()
     }

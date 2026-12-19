@@ -61,13 +61,13 @@ public enum SlashCommandTextRenderer {
             mentions: mentions,
             availableCommands: availableCommands
         )
-        guard !segments.isEmpty else { return Text(text) }
+        guard !segments.isEmpty else { return renderPlainTextWithLinks(text) }
 
         var result = Text("")
         for seg in segments {
             switch seg {
             case .text(let str):
-                result = result + Text(str)
+                result = result + renderPlainTextWithLinks(str)
             case .slash(let mention):
                 let iconKey = SlashCommandIconCatalog.resolveIcon(name: mention.name, icon: mention.icon, kind: mention.kind)
                 let iconText: Text = {
@@ -93,12 +93,39 @@ public enum SlashCommandTextRenderer {
         }
         return result
     }
+
+    private static func renderPlainTextWithLinks(_ str: String) -> Text {
+        guard MarkdownContentView.containsWebURLScheme(str) else {
+            return Text(verbatim: str)
+        }
+        let matches = MarkdownContentView.findBareWebURLRanges(in: str)
+        guard !matches.isEmpty else {
+            return Text(verbatim: str)
+        }
+        var attr = AttributedString()
+        var cursor = str.startIndex
+        for item in matches {
+            if item.range.lowerBound > cursor {
+                attr.append(AttributedString(str[cursor..<item.range.lowerBound]))
+            }
+            var linkAttr = AttributedString(str[item.range])
+            linkAttr.link = item.url
+            linkAttr.underlineStyle = Text.LineStyle.single
+            attr.append(linkAttr)
+            cursor = item.range.upperBound
+        }
+        if cursor < str.endIndex {
+            attr.append(AttributedString(str[cursor..<str.endIndex]))
+        }
+        return Text(attr)
+    }
 }
 
 /// 输入框里键入 "/" 后浮在会话界面底部的命令气泡弹窗（系统命令 + 技能），与桌面端的斜杠菜单同源。
 struct SlashCommandPickerView: View {
     @Environment(\.colorScheme) private var colorScheme
     let commands: [SlashCommandOption]
+    var selectedNames: Set<String> = []
     let isLoading: Bool
     var maxListHeight: CGFloat = 280
     let onSelect: (SlashCommandOption) -> Void
@@ -189,10 +216,13 @@ struct SlashCommandPickerView: View {
                         }
                     }
                     .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.height
+                        proxy.size.height.rounded()
                     } action: { newHeight in
-                        if newHeight > 0 && abs(contentHeight - newHeight) > 0.5 {
-                            contentHeight = newHeight
+                        guard newHeight > 0, abs(contentHeight - newHeight) > 1 else { return }
+                        DispatchQueue.main.async {
+                            if abs(contentHeight - newHeight) > 1 {
+                                contentHeight = newHeight
+                            }
                         }
                     }
                 }
@@ -208,6 +238,7 @@ struct SlashCommandPickerView: View {
         let isSkill = (command.kind == "skill")
         let textColor = isSkill ? AGPalette.violetText(colorScheme) : AGPalette.accentText(colorScheme)
         let softBg = isSkill ? AGPalette.violetSoft(colorScheme) : AGPalette.accentSoft(colorScheme)
+        let isSelected = selectedNames.contains(command.name)
 
         return HStack(alignment: .top, spacing: 12) {
             ZStack {
@@ -245,7 +276,14 @@ struct SlashCommandPickerView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+
+            if isSelected {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 16))
+                    .foregroundColor(AGPalette.accentFill(colorScheme))
+                    .padding(.top, 2)
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)

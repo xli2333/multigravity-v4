@@ -1,5 +1,6 @@
 import SwiftUI
 import AVFoundation
+import ImageIO
 
 // MARK: - Video URL Detection
 
@@ -23,19 +24,41 @@ public func isVideoURL(_ raw: String) -> Bool {
     return false
 }
 
-// MARK: - Video Thumbnail Permanent Disk + Memory Cache
+// MARK: - Video Thumbnail Memory Cache
 
 public final class VideoThumbnailCache: @unchecked Sendable {
     public static let shared = VideoThumbnailCache()
     private let cache = NSCache<NSString, UIImage>()
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
     
     private init() {
         cache.countLimit = 80
-        cache.totalCostLimit = 40 * 1024 * 1024 // 40MB RAM
+        cache.totalCostLimit = 40 * 1024 * 1024 // 40MB
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
     }
-    
+
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
     private func cacheKey(for url: URL) -> NSString {
         DocumentCacheManager.canonicalMediaKey(for: url.absoluteString) as NSString
+    }
+
+    public func clearAll() {
+        cache.removeAllObjects()
+    }
+
+    public func clearMemory() {
+        cache.removeAllObjects()
     }
     
     public func image(for url: URL) -> UIImage? {
@@ -45,7 +68,7 @@ public final class VideoThumbnailCache: @unchecked Sendable {
         }
         if let diskData = DocumentCacheManager.shared.cachedMediaData(for: url, namespace: "video_poster"),
            let decoded = UIImage(data: diskData) {
-            let cost = Int(decoded.size.width * decoded.size.height * 4)
+            let cost = MarkdownImageCache.estimatedBitmapBytes(decoded)
             cache.setObject(decoded, forKey: key, cost: min(cost, 5 * 1024 * 1024))
             return decoded
         }
@@ -54,69 +77,178 @@ public final class VideoThumbnailCache: @unchecked Sendable {
     
     public func insert(_ image: UIImage, for url: URL) {
         let key = cacheKey(for: url)
-        let cost = Int(image.size.width * image.size.height * 4)
+        let cost = MarkdownImageCache.estimatedBitmapBytes(image)
         cache.setObject(image, forKey: key, cost: min(cost, 5 * 1024 * 1024))
         if let jpegData = image.jpegData(compressionQuality: 0.85) {
             DocumentCacheManager.shared.saveMediaData(jpegData, for: url, namespace: "video_poster")
         }
     }
-    
-    public func clearMemory() {
-        cache.removeAllObjects()
-    }
 }
 
-// MARK: - Markdown Image Permanent Disk + Memory Cache
+// MARK: - Markdown Image Memory Cache
 
 public final class MarkdownImageCache: @unchecked Sendable {
     public static let shared = MarkdownImageCache()
     private let cache = NSCache<NSString, UIImage>()
+    private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
     private init() {
-        cache.countLimit = 180
-        cache.totalCostLimit = 80 * 1024 * 1024 // 80MB RAM
-    }
-
-    private func cacheKey(for url: URL) -> NSString {
-        DocumentCacheManager.canonicalMediaKey(for: url.absoluteString) as NSString
-    }
-
-    public func image(for url: URL) -> UIImage? {
-        let key = cacheKey(for: url)
-        if let mem = cache.object(forKey: key) {
-            return mem
-        }
-        if let diskData = DocumentCacheManager.shared.cachedMediaData(for: url, namespace: "img"),
-           let decoded = UIImage(data: diskData) {
-            let cost = Int(decoded.size.width * decoded.size.height * 4)
-            cache.setObject(decoded, forKey: key, cost: min(cost, 10 * 1024 * 1024))
-            return decoded
-        }
-        return nil
-    }
-
-    public func insert(_ image: UIImage, for url: URL, rawData: Data? = nil) {
-        let key = cacheKey(for: url)
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache.setObject(image, forKey: key, cost: min(cost, 10 * 1024 * 1024))
-        if let bytes = rawData ?? image.pngData() ?? image.jpegData(compressionQuality: 0.92) {
-            DocumentCacheManager.shared.saveMediaData(bytes, for: url, namespace: "img")
+        cache.countLimit = 150
+        cache.totalCostLimit = 60 * 1024 * 1024 // 60MB
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
         }
     }
 
-    public func insertInMemoryOnly(_ image: UIImage, for url: URL) {
-        let key = cacheKey(for: url)
-        let cost = Int(image.size.width * image.size.height * 4)
-        cache.setObject(image, forKey: key, cost: min(cost, 10 * 1024 * 1024))
+    deinit {
+        if let observer = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
-    public func remove(for url: URL) {
-        let key = cacheKey(for: url)
-        cache.removeObject(forKey: key)
+    public func clearAll() {
+        cache.removeAllObjects()
     }
 
     public func clearMemory() {
         cache.removeAllObjects()
+    }
+
+    public func remove(for url: URL) {
+        cache.removeObject(forKey: Self.cacheKey(for: url, maxPixelSize: nil))
+    }
+
+    public func insertInMemoryOnly(_ image: UIImage, for url: URL, maxPixelSize: CGFloat? = nil) {
+        let cost = Self.estimatedBitmapBytes(image)
+        cache.setObject(image, forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize), cost: cost)
+    }
+
+    public static var defaultDisplayScale: CGFloat {
+        let scale = UITraitCollection.current.displayScale
+        return scale > 0 ? min(scale, 3.0) : 3.0
+    }
+
+    public nonisolated static func estimatedBitmapBytes(_ image: UIImage) -> Int {
+        if let cg = image.cgImage {
+            return max(1, cg.bytesPerRow * cg.height)
+        }
+        let scale = max(image.scale, 1.0)
+        return max(1, Int(image.size.width * scale * image.size.height * scale * 4))
+    }
+
+    private nonisolated static func cacheKey(for url: URL, maxPixelSize: CGFloat?) -> NSString {
+        let canonical = DocumentCacheManager.canonicalMediaKey(for: url.absoluteString)
+        let base = canonical.isEmpty ? url.absoluteString : canonical
+        if let maxPixelSize, maxPixelSize > 0 {
+            return "\(base)#px=\(Int(ceil(maxPixelSize)))" as NSString
+        }
+        return base as NSString
+    }
+
+    private nonisolated static func inlineCacheKey(for data: Data, maxPixelSize: CGFloat?) -> NSString {
+        let fp = IdentifiableImage.fingerprint(for: data)
+        if let maxPixelSize, maxPixelSize > 0 {
+            return "inline:\(fp)#px=\(Int(ceil(maxPixelSize)))" as NSString
+        }
+        return "inline:\(fp)" as NSString
+    }
+
+    public func image(for url: URL, maxPixelSize: CGFloat? = nil) -> UIImage? {
+        if let maxPixelSize, maxPixelSize > 0,
+           let sized = cache.object(forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize)) {
+            return sized
+        }
+        if let full = cache.object(forKey: Self.cacheKey(for: url, maxPixelSize: nil)) {
+            return full
+        }
+        if let diskData = DocumentCacheManager.shared.cachedMediaData(for: url, namespace: "img") {
+            let decoded: UIImage? = (maxPixelSize ?? 0) > 0
+                ? Self.downsampleSync(data: diskData, maxPixelSize: maxPixelSize!)
+                : UIImage(data: diskData)
+            if let decoded {
+                let cost = Self.estimatedBitmapBytes(decoded)
+                cache.setObject(decoded, forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize), cost: cost)
+                return decoded
+            }
+        }
+        return nil
+    }
+
+    public func insert(_ image: UIImage, for url: URL, maxPixelSize: CGFloat? = nil, rawData: Data? = nil) {
+        let cost = Self.estimatedBitmapBytes(image)
+        cache.setObject(image, forKey: Self.cacheKey(for: url, maxPixelSize: maxPixelSize), cost: cost)
+        if let bytes = rawData {
+            DocumentCacheManager.shared.saveMediaData(bytes, for: url, namespace: "img")
+        } else if maxPixelSize == nil, let bytes = image.pngData() ?? image.jpegData(compressionQuality: 0.92) {
+            DocumentCacheManager.shared.saveMediaData(bytes, for: url, namespace: "img")
+        }
+    }
+
+    public func cachedInlineImage(for data: Data, maxPixelSize: CGFloat? = nil) -> UIImage? {
+        if let maxPixelSize, maxPixelSize > 0,
+           let sized = cache.object(forKey: Self.inlineCacheKey(for: data, maxPixelSize: maxPixelSize)) {
+            return sized
+        }
+        return cache.object(forKey: Self.inlineCacheKey(for: data, maxPixelSize: nil))
+    }
+
+    public func insertInlineImage(_ image: UIImage, for data: Data, maxPixelSize: CGFloat? = nil) {
+        let cost = Self.estimatedBitmapBytes(image)
+        cache.setObject(image, forKey: Self.inlineCacheKey(for: data, maxPixelSize: maxPixelSize), cost: cost)
+    }
+
+    /// Downsample encoded image bytes to `maxPixelSize` using ImageIO so inline bubbles/thumbnails
+    /// never allocate 48–192MB full-resolution RGBA backing stores.
+    public nonisolated static func downsampleSync(data: Data, maxPixelSize: CGFloat) -> UIImage? {
+        guard !data.isEmpty else { return nil }
+        let clampedMaxPixels = max(64, Int(ceil(maxPixelSize)))
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: clampedMaxPixels
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        guard let img = UIImage(data: data) else { return nil }
+        return img.preparingForDisplay() ?? img
+    }
+
+    /// 在后台线程完成图片解码与显示预备（按需降采样或 `preparingForDisplay()`），避免滚动挂载瞬间阻塞主线程或 OOM。
+    public nonisolated static func decodeOffMainThread(data: Data, maxPixelSize: CGFloat? = nil) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            if let maxPixelSize, maxPixelSize > 0 {
+                return Self.downsampleSync(data: data, maxPixelSize: maxPixelSize)
+            }
+            guard let img = UIImage(data: data) else { return nil }
+            return img.preparingForDisplay() ?? img
+        }.value
+    }
+
+    /// 在后台线程查询 `URLCache` 并解码预热图片，严禁在主线程 `.onAppear` 同步读磁盘缓存和解码。
+    public nonisolated static func loadFromURLCacheOffMainThread(url: URL, maxPixelSize: CGFloat? = nil) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            var request = URLRequest(url: url)
+            request.cachePolicy = .returnCacheDataElseLoad
+            guard let data = URLCache.shared.cachedResponse(for: request)?.data else {
+                return nil
+            }
+            if let maxPixelSize, maxPixelSize > 0 {
+                return Self.downsampleSync(data: data, maxPixelSize: maxPixelSize)
+            }
+            guard let img = UIImage(data: data) else {
+                return nil
+            }
+            return img.preparingForDisplay() ?? img
+        }.value
     }
 }
 
@@ -125,6 +257,7 @@ public final class MarkdownImageCache: @unchecked Sendable {
 struct GatewayAsyncThumbnailView: View {
     let url: URL
     let fallbackImage: UIImage?
+    let fallbackImageData: Data?
     let size: CGFloat
     let iconFontSize: CGFloat
     var progressScale: CGFloat = 1.0
@@ -132,19 +265,39 @@ struct GatewayAsyncThumbnailView: View {
     @State private var loadedImage: UIImage?
     @State private var didFail = false
 
+    private var bubbleURL: URL {
+        APIClient.shared.previewMediaURL(url, mode: .thumb)
+    }
+
+    private var fullURL: URL {
+        APIClient.shared.previewMediaURL(url, mode: .full)
+    }
+
+    private var targetMaxPixelSize: CGFloat {
+        ceil(size * MarkdownImageCache.defaultDisplayScale)
+    }
+
     init(
         url: URL,
         fallbackImage: UIImage? = nil,
+        fallbackImageData: Data? = nil,
         size: CGFloat,
         iconFontSize: CGFloat,
         progressScale: CGFloat = 1.0
     ) {
         self.url = url
         self.fallbackImage = fallbackImage
+        self.fallbackImageData = fallbackImageData
         self.size = size
         self.iconFontSize = iconFontSize
         self.progressScale = progressScale
-        _loadedImage = State(initialValue: MarkdownImageCache.shared.image(for: url))
+        let maxPx = ceil(size * MarkdownImageCache.defaultDisplayScale)
+        let full = APIClient.shared.previewMediaURL(url, mode: .full)
+        let bubble = APIClient.shared.previewMediaURL(url, mode: .thumb)
+        let initial = MarkdownImageCache.shared.image(for: full)
+            ?? MarkdownImageCache.shared.image(for: bubble, maxPixelSize: maxPx)
+            ?? fallbackImageData.flatMap { MarkdownImageCache.shared.cachedInlineImage(for: $0, maxPixelSize: maxPx) }
+        _loadedImage = State(initialValue: initial)
     }
 
     var body: some View {
@@ -172,12 +325,25 @@ struct GatewayAsyncThumbnailView: View {
                     .frame(width: size, height: size)
             }
         }
-        .task(id: url) {
+        .task(id: bubbleURL) {
             guard loadedImage == nil else { return }
-            if let img = await ImageActions.loadImage(url: url) {
+            let maxPx = targetMaxPixelSize
+            if let cached = MarkdownImageCache.shared.image(for: fullURL)
+                ?? MarkdownImageCache.shared.image(for: bubbleURL, maxPixelSize: maxPx) {
+                loadedImage = cached
+                didFail = false
+                return
+            }
+            if let img = await ImageActions.loadImage(url: bubbleURL, maxPixelSize: maxPx) {
                 loadedImage = img
                 didFail = false
-            } else if !Task.isCancelled {
+            } else if let data = fallbackImageData,
+                      let decoded = await MarkdownImageCache.decodeOffMainThread(data: data, maxPixelSize: maxPx) {
+                guard !Task.isCancelled else { return }
+                MarkdownImageCache.shared.insertInlineImage(decoded, for: data, maxPixelSize: maxPx)
+                loadedImage = decoded
+                didFail = false
+            } else if !Task.isCancelled && fallbackImage == nil {
                 didFail = true
             }
         }
@@ -192,22 +358,44 @@ struct CachedMarkdownAsyncImageView: View {
     let onTap: (URL) -> Void
     let onFailure: (String) -> AnyView
 
+    @Environment(\.isShareExport) private var isShareExport
+    @Environment(\.chatGestureActive) private var chatGestureActive
+    @State private var holdPlaceholder = false
     @State private var uiImage: UIImage?
     @State private var isLoading = false
     @State private var hasFailed = false
+
+    private var bubbleURL: URL {
+        APIClient.shared.previewMediaURL(url, mode: .thumb)
+    }
+
+    private var fullURL: URL {
+        APIClient.shared.previewMediaURL(url, mode: .full)
+    }
+
+    private var targetURL: URL {
+        isShareExport ? fullURL : bubbleURL
+    }
+
+    private var targetMaxPixelSize: CGFloat? {
+        isShareExport ? nil : ceil(390.0 * MarkdownImageCache.defaultDisplayScale)
+    }
 
     init(url: URL, alt: String, onTap: @escaping (URL) -> Void, onFailure: @escaping (String) -> AnyView) {
         self.url = url
         self.alt = alt
         self.onTap = onTap
         self.onFailure = onFailure
-        // 同步命中缓存，保证离屏渲染（长图卡片）首帧就有图。
-        _uiImage = State(initialValue: MarkdownImageCache.shared.image(for: url))
+        // 同步命中缓存（优先清晰预览档，其次气泡预览档），保证离屏渲染（长图卡片）首帧就有图。
+        let full = APIClient.shared.previewMediaURL(url, mode: .full)
+        let bubble = APIClient.shared.previewMediaURL(url, mode: .thumb)
+        let inlineMaxPx = ceil(390.0 * MarkdownImageCache.defaultDisplayScale)
+        _uiImage = State(initialValue: MarkdownImageCache.shared.image(for: full) ?? MarkdownImageCache.shared.image(for: bubble, maxPixelSize: inlineMaxPx))
     }
 
     var body: some View {
         Group {
-            if let uiImage {
+            if let uiImage, !holdPlaceholder {
                 Button {
                     onTap(url)
                 } label: {
@@ -221,7 +409,6 @@ struct CachedMarkdownAsyncImageView: View {
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
                                 .stroke(Color.primary.opacity(0.12), lineWidth: 0.8)
                         )
-                        .shadow(color: Color.black.opacity(0.06), radius: 3, x: 0, y: 1.5)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
@@ -229,44 +416,40 @@ struct CachedMarkdownAsyncImageView: View {
                     onTap(url)
                 }
                 .accessibilityLabel(alt.isEmpty ? String(localized: "图片") : alt)
-            } else if hasFailed {
+            } else if hasFailed && !holdPlaceholder {
                 onFailure(alt)
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, minHeight: 120, maxHeight: 160, alignment: .leading)
-                    .task(id: url) {
+                    .task(id: targetURL) {
                         await loadImage()
                     }
             }
         }
+        // Let the request finish, but keep its original footprint until the
+        // gesture and deceleration finish. Never hide an already visible image.
+        .onChange(of: chatGestureActive, initial: true) { _, active in
+            holdPlaceholder = active && uiImage == nil && !hasFailed
+        }
         .onAppear {
-            if uiImage == nil && !hasFailed {
-                if let cached = MarkdownImageCache.shared.image(for: url) {
-                    uiImage = cached
-                } else {
-                    var request = URLRequest(url: url)
-                    request.cachePolicy = .returnCacheDataElseLoad
-                    if let cachedData = URLCache.shared.cachedResponse(for: request)?.data,
-                       let cached = UIImage(data: cachedData) {
-                        MarkdownImageCache.shared.insert(cached, for: url)
-                        uiImage = cached
-                    }
-                }
+            if uiImage == nil && !hasFailed,
+               let cached = MarkdownImageCache.shared.image(for: fullURL) ?? MarkdownImageCache.shared.image(for: targetURL, maxPixelSize: targetMaxPixelSize) {
+                uiImage = cached
             }
         }
     }
 
     private func loadImage() async {
-        if let cached = MarkdownImageCache.shared.image(for: url) {
+        let fetchURL = targetURL
+        let maxPx = targetMaxPixelSize
+        if let cached = MarkdownImageCache.shared.image(for: fullURL) ?? MarkdownImageCache.shared.image(for: fetchURL, maxPixelSize: maxPx) {
             uiImage = cached
             return
         }
-        var request = URLRequest(url: url)
-        request.cachePolicy = .returnCacheDataElseLoad
-        if let cachedData = URLCache.shared.cachedResponse(for: request)?.data,
-           let cached = UIImage(data: cachedData) {
-            MarkdownImageCache.shared.insert(cached, for: url)
-            uiImage = cached
+        if let diskDecoded = await MarkdownImageCache.loadFromURLCacheOffMainThread(url: fetchURL, maxPixelSize: maxPx) {
+            guard !Task.isCancelled else { return }
+            MarkdownImageCache.shared.insert(diskDecoded, for: fetchURL, maxPixelSize: maxPx)
+            uiImage = diskDecoded
             return
         }
         if isLoading { return }
@@ -274,7 +457,7 @@ struct CachedMarkdownAsyncImageView: View {
         defer { isLoading = false }
 
         do {
-            var request = URLRequest(url: url)
+            var request = URLRequest(url: fetchURL)
             request.cachePolicy = .returnCacheDataElseLoad
             request.timeoutInterval = 15
             let (data, response) = try await NetworkTransport.shared.fetchCachedData(for: request)
@@ -282,8 +465,9 @@ struct CachedMarkdownAsyncImageView: View {
                 hasFailed = true
                 return
             }
-            if let decoded = UIImage(data: data) {
-                MarkdownImageCache.shared.insert(decoded, for: url, rawData: data)
+            if let decoded = await MarkdownImageCache.decodeOffMainThread(data: data, maxPixelSize: maxPx) {
+                guard !Task.isCancelled else { return }
+                MarkdownImageCache.shared.insert(decoded, for: fetchURL, maxPixelSize: maxPx)
                 uiImage = decoded
             } else {
                 hasFailed = true
@@ -444,7 +628,19 @@ public struct MarkdownVideoPreviewCard: View {
             } label: {
                 Label("播放视频", systemImage: "play.circle")
             }
-            ShareLink(item: sanitizedShareURL, preview: SharePreview(displayTitle)) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                let shareURL = sanitizedShareURL
+                let shareTitle = displayTitle
+                let thumb = posterImage
+                DispatchQueue.main.async {
+                    NativeSharePresenter.shareURL(
+                        shareURL,
+                        title: shareTitle,
+                        icon: thumb
+                    )
+                }
+            } label: {
                 Label("分享视频", systemImage: "square.and.arrow.up")
             }
         }
@@ -514,7 +710,7 @@ extension MarkdownContentView {
     
     func resolvedImageURL(from raw: String) -> URL? {
         if let base = AppSettings.shared.gatewayURL {
-            let resolved = APIClient.shared.resolveMediaURL(raw, baseURL: base)
+            let resolved = APIClient.shared.resolveMediaURL(raw, baseURL: base, cascadeId: currentCascadeId)
             if let url = URL(string: resolved) {
                 return url
             }

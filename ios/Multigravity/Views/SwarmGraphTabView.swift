@@ -8,16 +8,30 @@ struct SwarmGraphTabView: View {
     enum GraphMode: String, CaseIterable {
         case hive = "Hive"
         case mentions = "Mentions"
+
+        var localizedTitle: String {
+            switch self {
+            case .hive: return String(localized: "Hive")
+            case .mentions: return String(localized: "Mentions")
+            }
+        }
     }
 
     enum ReplayPacing: String, CaseIterable {
         case even = "Even pacing"
         case realtime = "Real-time gaps"
 
+        var localizedTitle: String {
+            switch self {
+            case .even: return String(localized: "Even pacing")
+            case .realtime: return String(localized: "Real-time gaps")
+            }
+        }
+
         var shortLabel: String {
             switch self {
-            case .even: return "Even"
-            case .realtime: return "Real-time"
+            case .even: return String(localized: "Even")
+            case .realtime: return String(localized: "Real-time")
             }
         }
     }
@@ -75,7 +89,7 @@ struct SwarmGraphTabView: View {
     }
 
     private var memberByName: [String: SwarmMemberInfo] {
-        Dictionary(uniqueKeysWithValues: snapshot.members.map { ($0.name, $0) })
+        Dictionary(snapshot.members.map { ($0.name, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     private var taskMembers: [SwarmMemberInfo] {
@@ -208,7 +222,7 @@ struct SwarmGraphTabView: View {
                         isPlaying = false
                         replayIndex = total > 0 ? 1 : 0
                     }) {
-                        Image(systemName: "backward.end.fill")
+                        Image(systemName: "backward.end.fill").flipsForRightToLeftLayoutDirection(true)
                             .font(.system(size: 11.5))
                             .foregroundColor(total > 0 && !(!isLive && currentPos <= 1) ? SwarmTheme.ink : SwarmTheme.faint)
                             .frame(width: 26, height: 26)
@@ -220,7 +234,7 @@ struct SwarmGraphTabView: View {
                         let cur = replayIndex ?? total
                         replayIndex = max(1, cur - 1)
                     }) {
-                        Image(systemName: "chevron.left")
+                        Image(systemName: "chevron.left").flipsForRightToLeftLayoutDirection(true)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(currentPos > 1 ? SwarmTheme.ink : SwarmTheme.faint)
                             .frame(width: 24, height: 26)
@@ -255,7 +269,7 @@ struct SwarmGraphTabView: View {
                             replayIndex = cur + 1
                         }
                     }) {
-                        Image(systemName: "chevron.right")
+                        Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(!isLive ? SwarmTheme.ink : SwarmTheme.faint)
                             .frame(width: 24, height: 26)
@@ -303,29 +317,33 @@ struct SwarmGraphTabView: View {
             }
 
             // Row 2: Post span summary + Hive/Mentions segmented control + Pacing & Speed menus
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 if let cur = currentReplayMessage {
                     let clock = SwarmHelpers.formatClock(cur.time)
-                    Text("\(currentPos) of \(total) · #\(cur.seq) · \(clock)")
+                    Text("\(currentPos)/\(total) · #\(cur.seq) · \(clock)")
                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
                         .foregroundColor(SwarmTheme.muted)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 } else {
                     let span = SwarmHelpers.formatSpanDuration(from: allMessages.first?.time, to: allMessages.last?.time)
-                    HStack(spacing: 3) {
-                        Text("\(total) \(total == 1 ? "post" : "posts")")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(SwarmTheme.ink)
+                    let postsLabel = total == 1 ? String(localized: "1 post") : String(localized: "\(total) posts", locale: AppUILanguage.westernDigitLocale)
+                    Group {
                         if let span {
-                            Text("over \(span)")
-                                .font(.system(size: 12))
-                                .foregroundColor(SwarmTheme.muted)
+                            let overLabel = String(localized: "over \(span)")
+                            Text("\(Text(postsLabel).font(.system(size: 12, weight: .semibold)).foregroundColor(SwarmTheme.ink)) \(Text(overLabel).font(.system(size: 12)).foregroundColor(SwarmTheme.muted))")
+                        } else {
+                            Text(postsLabel)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(SwarmTheme.ink)
                         }
                     }
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .allowsTightening(true)
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 2)
 
                 // Hive | Mentions Segmented Pill
                 HStack(spacing: 2) {
@@ -337,10 +355,12 @@ struct SwarmGraphTabView: View {
                                 graphMode = mode
                             }
                         }) {
-                            Text(mode.rawValue)
+                            Text(mode.localizedTitle)
                                 .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundColor(selected ? SwarmTheme.ink : SwarmTheme.muted)
-                                .padding(.horizontal, 9)
+                                .padding(.horizontal, 6.5)
                                 .padding(.vertical, 4.5)
                                 .background(
                                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -360,7 +380,7 @@ struct SwarmGraphTabView: View {
                     ForEach(ReplayPacing.allCases, id: \.rawValue) { p in
                         Button(action: { replayPacing = p }) {
                             HStack {
-                                Text(p.rawValue)
+                                Text(p.localizedTitle)
                                 if replayPacing == p { Image(systemName: "checkmark") }
                             }
                         }
@@ -369,11 +389,13 @@ struct SwarmGraphTabView: View {
                     HStack(spacing: 3) {
                         Text(replayPacing.shortLabel)
                             .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(SwarmTheme.muted)
-                    .padding(.horizontal, 7)
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 5)
                     .background(SwarmTheme.fieldBg.opacity(0.75))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -393,11 +415,13 @@ struct SwarmGraphTabView: View {
                     HStack(spacing: 3) {
                         Text(formatSpeed(replaySpeed))
                             .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
                         Image(systemName: "chevron.down")
                             .font(.system(size: 8.5, weight: .semibold))
                     }
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundColor(SwarmTheme.muted)
-                    .padding(.horizontal, 6.5)
+                    .padding(.horizontal, 5.5)
                     .padding(.vertical, 5)
                     .background(SwarmTheme.fieldBg.opacity(0.75))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -641,7 +665,7 @@ struct SwarmGraphTabView: View {
                                     }
                                     Text(hiveModel.coordinatorNeedsYou
                                          ? String(localized: "Needs you")
-                                         : (r >= 52 ? "\(hiveModel.allDone) of \(hiveModel.allTotal) done" : "\(hiveModel.allDone)/\(hiveModel.allTotal)"))
+                                         : (r >= 52 ? String(localized: "\(hiveModel.allDone) of \(hiveModel.allTotal) done", locale: AppUILanguage.westernDigitLocale) : "\(hiveModel.allDone)/\(hiveModel.allTotal)"))
                                         .font(.system(size: r >= 80 ? 11 : 9.5, weight: hiveModel.coordinatorNeedsYou ? .semibold : .regular, design: .rounded))
                                         .foregroundColor(hiveModel.coordinatorNeedsYou ? SwarmTheme.warnAmber : SwarmTheme.muted)
                                 }
@@ -921,32 +945,52 @@ struct SwarmGraphTabView: View {
     }
 
     private var hiveLegendRow: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                Capsule()
-                    .fill(SwarmTheme.liveGreen)
-                    .frame(width: 16, height: 2)
-                Text("Tasks done")
+        let doneItem = HStack(spacing: 5) {
+            Capsule()
+                .fill(SwarmTheme.liveGreen)
+                .frame(width: 14, height: 2)
+            Text("Tasks done")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        let sentItem = HStack(spacing: 5) {
+            Capsule()
+                .fill(SwarmTheme.accent.opacity(0.75))
+                .frame(width: 14, height: 2)
+            Text("Message just sent")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        let waitingItem = HStack(spacing: 4) {
+            HStack(spacing: 2) {
+                Rectangle().fill(SwarmTheme.warnAmber).frame(width: 4, height: 2)
+                Rectangle().fill(SwarmTheme.warnAmber).frame(width: 4, height: 2)
+                Image(systemName: "arrowtriangle.right.fill")
+                    .flipsForRightToLeftLayoutDirection(true)
+                    .font(.system(size: 6.5))
+                    .foregroundColor(SwarmTheme.warnAmber)
             }
-            HStack(spacing: 6) {
-                Capsule()
-                    .fill(SwarmTheme.accent.opacity(0.75))
-                    .frame(width: 16, height: 2)
-                Text("Message just sent")
+            Text("Waiting on")
+                .fixedSize(horizontal: true, vertical: false)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                doneItem
+                sentItem
+                waitingItem
             }
-            HStack(spacing: 5) {
-                HStack(spacing: 2) {
-                    Rectangle().fill(SwarmTheme.warnAmber).frame(width: 4, height: 2)
-                    Rectangle().fill(SwarmTheme.warnAmber).frame(width: 4, height: 2)
-                    Image(systemName: "arrowtriangle.right.fill")
-                        .font(.system(size: 6.5))
-                        .foregroundColor(SwarmTheme.warnAmber)
+
+            VStack(spacing: 5) {
+                HStack(spacing: 12) {
+                    doneItem
+                    sentItem
                 }
-                Text("Waiting on")
+                waitingItem
             }
+            .frame(maxWidth: .infinity)
         }
         .font(.system(size: 11.5))
         .foregroundColor(SwarmTheme.muted)
+        .lineLimit(1)
     }
 
     private func selectedHiveCellCard(cell: SwarmHiveCell, hiveModel: SwarmHiveMapModel, synth: SwarmSynthesizedModel) -> some View {
@@ -963,7 +1007,9 @@ struct SwarmGraphTabView: View {
                     }
                 }
                 Spacer()
-                Text(cell.countOnly == nil && cell.total > 0 ? "\(cell.done) of \(cell.total) done" : "\(cell.bees.count) \(cell.bees.count == 1 ? "bee" : "bees")")
+                Text(cell.countOnly == nil && cell.total > 0
+                     ? String(localized: "\(cell.done) of \(cell.total) done", locale: AppUILanguage.westernDigitLocale)
+                     : (cell.bees.count == 1 ? String(localized: "1 bee") : String(localized: "\(cell.bees.count) bees", locale: AppUILanguage.westernDigitLocale)))
                     .font(.system(size: 11.5, design: .monospaced))
                     .foregroundColor(SwarmTheme.muted)
                     .padding(.top, 2)
@@ -992,15 +1038,15 @@ struct SwarmGraphTabView: View {
                         let st = hiveModel.beeStates[name] ?? .idle
                         let statusText: String = {
                             switch st {
-                            case .working: return "Working"
+                            case .working: return String(localized: "Working")
                             case .wait:
-                                if let w = hiveModel.beeWaitingOn[name] { return "Waiting on @\(w)" }
-                                return "Waiting"
-                            case .issue: return "Stuck"
-                            case .done: return "Done"
-                            case .retired: return "Retired"
-                            case .unborn: return "Not started"
-                            default: return "Resting"
+                                if let w = hiveModel.beeWaitingOn[name] { return String(localized: "Waiting on @\(w)") }
+                                return String(localized: "Waiting")
+                            case .issue: return String(localized: "Stuck")
+                            case .done: return String(localized: "Done")
+                            case .retired: return String(localized: "Retired")
+                            case .unborn: return String(localized: "Not started")
+                            default: return String(localized: "Resting")
                             }
                         }()
                         let statusColor: Color = {
@@ -1476,9 +1522,13 @@ struct SwarmGraphTabView: View {
                     .foregroundColor(SwarmTheme.faint)
             }
 
-            Text(SwarmHelpers.inlineAttributed(cleanBody, baseSize: 12.5))
-                .lineSpacing(3)
-                .fixedSize(horizontal: false, vertical: true)
+            SwarmMarkdownBodyView(
+                markdown: cleanBody,
+                collapsed: false,
+                fadeColor: SwarmTheme.cardBg,
+                scaleMultiplier: 0.85,
+                blockSpacing: 6
+            )
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)

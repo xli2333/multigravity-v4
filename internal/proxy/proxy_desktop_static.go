@@ -5,16 +5,21 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	stdpath "path"
+	"net/url"
+	"path"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"antigravity-mobile/internal/i18n"
 )
 
 // IsDesktopStaticPath checks if a path belongs to upstream desktop workbench static assets.
@@ -31,6 +36,582 @@ func IsDesktopStaticPath(path string) bool {
 		strings.HasPrefix(path, "/workers/") ||
 		strings.HasPrefix(path, "/symbols-icons/") ||
 		strings.HasPrefix(path, "/i18n/")
+}
+
+func isDesktopEnglishI18nPath(p string) bool {
+	if !strings.HasPrefix(p, "/i18n/") {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimPrefix(p, "/i18n/"))
+	return lower == "en.json" || lower == "en-us.json" || lower == "en_us.json"
+}
+
+// upstreamDesktopI18nLocale maps a normalized Multigravity language code to the
+// corresponding IETF BCP 47 locale tag used by Antigravity 2.41.1+ (/i18n/<locale>.json
+// and window.__APP_CONFIG__.locale).
+func upstreamDesktopI18nLocale(lang string) string {
+	switch i18n.NormalizeLang(lang) {
+	case i18n.LangZh:
+		return "zh-CN"
+	case i18n.LangZhHant:
+		return "zh-TW"
+	case i18n.LangJa:
+		return "ja"
+	case i18n.LangTr:
+		return "tr"
+	case i18n.LangVi:
+		return "vi"
+	case i18n.LangKo:
+		return "ko"
+	case i18n.LangPtBR:
+		return "pt-BR"
+	case i18n.LangRu:
+		return "ru"
+	case i18n.LangEs:
+		return "es"
+	case i18n.LangDe:
+		return "de"
+	case i18n.LangFr:
+		return "fr"
+	case i18n.LangId:
+		return "id"
+	case i18n.LangTh:
+		return "th"
+	case i18n.LangIt:
+		return "it"
+	case i18n.LangPl:
+		return "pl"
+	case i18n.LangAr:
+		return "ar"
+	case i18n.LangUk:
+		return "uk"
+	case i18n.LangHe:
+		return "he"
+	case i18n.LangMs:
+		return "ms"
+	default:
+		return "en"
+	}
+}
+
+func isJSONObjectCatalog(data []byte) bool {
+	trimmed := bytes.TrimSpace(data)
+	return len(trimmed) >= 2 && trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' && json.Valid(trimmed)
+}
+
+type desktopStaticCacheItem struct {
+	contentType string
+	etag        string
+	rawBody     []byte // nil for large gzip-backed assets (> desktopStaticGzipOnlyThreshold)
+	rawLen      int
+	gzipBody    []byte
+	cachedAt    time.Time
+}
+
+const (
+	maxDesktopStaticCacheEntries   = 256
+	maxDesktopMainJSVariants       = 2
+	maxDesktopI18nVariants         = 4
+	desktopStaticGzipOnlyThreshold = 256 * 1024
+)
+
+type desktopStaticFlight struct {
+	done   chan struct{}
+	item   *desktopStaticCacheItem
+	status int
+	body   []byte
+	err    error
+}
+
+var (
+	desktopStaticCacheMu   sync.RWMutex
+	desktopStaticCache     = make(map[string]*desktopStaticCacheItem)
+	desktopStaticCacheGen  atomic.Uint64
+	desktopStaticFlightsMu sync.Mutex
+	desktopStaticFlights   = make(map[string]*desktopStaticFlight)
+
+	desktopIndexCacheMu    sync.RWMutex
+	desktopIndexCacheHTML  = make(map[string][]byte)
+	desktopIndexCachePort  int
+	desktopIndexCacheToken string
+
+	desktopBundleOnce sync.Once
+	desktopBundleItem *desktopBundleCache
+
+	reDesktopCSRF           = regexp.MustCompile(`"csrfToken":"[^"]*"`)
+	reDesktopProduct        = regexp.MustCompile(`"productName":"[^"]*"`)
+	reDesktopTitle          = regexp.MustCompile(`(?i)<title>[^<]*</title>`)
+	reDesktopMainJSSrc      = regexp.MustCompile(`src="/main\.js(?:\?[^"]*)?"`)
+	reDesktopPrismJSSrc     = regexp.MustCompile(`src="/prism_bundle\.js(?:\?[^"]*)?"`)
+	reDesktopJetboxCSSHref  = regexp.MustCompile(`href="/jetbox\.css(?:\?[^"]*)?"`)
+	reDesktopTailwindCSSRef = regexp.MustCompile(`href="/compiled_tailwind\.css(?:\?[^"]*)?"`)
+	reDesktopPreconnect     = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://(?:fonts\.|[a-z0-9-]+\.)?gstatic\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
+	reDesktopFontPreconnect = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://fonts\.googleapis\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
+	reDesktopFontStylesheet = regexp.MustCompile(`(?is)<link\s+[^>]*href=["']https?://fonts\.(?:googleapis|gstatic)\.com[^"']*["'][^>]*>\s*`)
+	reDesktopFavicon        = regexp.MustCompile(`(?s)<link\s+(?:[^"'<>]|"[^"]*"|'[^']*')*rel=["'](?:shortcut\s+)?icon["'](?:[^"'<>]|"[^"]*"|'[^']*')*/?\s*>`)
+)
+
+type desktopBundleCache struct {
+	version  string
+	etag     string
+	rawBody  []byte
+	gzipBody []byte
+}
+
+func getDesktopBundle() *desktopBundleCache {
+	desktopBundleOnce.Do(func() {
+		raw := []byte(desktopAIAssistScriptRaw + "\n" + desktopPowerToolsScriptRaw + "\n" + desktopDraftsSyncScriptRaw + "\n")
+		sum := sha256.Sum256(raw)
+		ver := fmt.Sprintf("%x", sum[:4])
+		etag := fmt.Sprintf(`"%x"`, sum[:8])
+
+		var gzBuf bytes.Buffer
+		gw, err := gzip.NewWriterLevel(&gzBuf, gzip.BestCompression)
+		if err == nil {
+			_, _ = gw.Write(raw)
+			_ = gw.Close()
+		}
+		desktopBundleItem = &desktopBundleCache{
+			version:  ver,
+			etag:     etag,
+			rawBody:  raw,
+			gzipBody: gzBuf.Bytes(),
+		}
+	})
+	return desktopBundleItem
+}
+
+// HandleDesktopBundle serves the combined, language-independent Desktop Web injected scripts
+// (AI Assist + Power Tools + Roaming Drafts) with pre-compressed BestCompression gzip,
+// content-addressed immutable caching, and conditional 304 validation.
+func (p *Proxy) HandleDesktopBundle(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	bundle := getDesktopBundle()
+	const cacheControl = "public, max-age=31536000, immutable"
+
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
+		cleanINM := strings.TrimPrefix(inm, "W/")
+		if inm == "*" || inm == bundle.etag || cleanINM == bundle.etag {
+			w.Header().Set("ETag", bundle.etag)
+			w.Header().Set("Cache-Control", cacheControl)
+			w.Header().Set("Vary", "Accept-Encoding")
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("ETag", bundle.etag)
+	w.Header().Set("Cache-Control", cacheControl)
+	w.Header().Set("Vary", "Accept-Encoding")
+
+	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(bundle.gzipBody) > 0 {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", strconv.Itoa(len(bundle.gzipBody)))
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(bundle.gzipBody)
+		}
+		return
+	}
+
+	w.Header().Set("Content-Length", strconv.Itoa(len(bundle.rawBody)))
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(bundle.rawBody)
+	}
+}
+
+func newDesktopStaticCacheItem(contentType, etag string, rawBytes []byte, gzLevel int) *desktopStaticCacheItem {
+	var gzBuf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&gzBuf, gzLevel)
+	var gzBytes []byte
+	if err == nil {
+		if _, wErr := gw.Write(rawBytes); wErr == nil && gw.Close() == nil {
+			gzBytes = gzBuf.Bytes()
+		}
+	}
+	storedRaw := rawBytes
+	// For large static bundles (e.g. ~25 MiB main.js), retain only the compressed gzip payload
+	// (~5 MiB) in RAM and stream-decompress on demand for rare non-gzip clients.
+	if len(gzBytes) > 0 && len(rawBytes) > desktopStaticGzipOnlyThreshold {
+		storedRaw = nil
+	}
+	return &desktopStaticCacheItem{
+		contentType: contentType,
+		etag:        etag,
+		rawBody:     storedRaw,
+		rawLen:      len(rawBytes),
+		gzipBody:    gzBytes,
+		cachedAt:    time.Now(),
+	}
+}
+
+func putDesktopStaticCache(key string, item *desktopStaticCacheItem) {
+	putDesktopStaticCacheIfGen(key, item, desktopStaticCacheGen.Load())
+}
+
+func putDesktopStaticCacheIfGen(key string, item *desktopStaticCacheItem, expectGen uint64) {
+	desktopStaticCacheMu.Lock()
+	if desktopStaticCacheGen.Load() != expectGen {
+		desktopStaticCacheMu.Unlock()
+		return
+	}
+	if strings.HasPrefix(key, "/main.js:") {
+		// Cap distinct localized /main.js variants so language switching never pins multiple 5 MiB blobs.
+		for {
+			mainCount := 0
+			oldestKey := ""
+			var oldestAt time.Time
+			for k, v := range desktopStaticCache {
+				if k == key || !strings.HasPrefix(k, "/main.js:") {
+					continue
+				}
+				mainCount++
+				if oldestKey == "" || (v != nil && v.cachedAt.Before(oldestAt)) {
+					oldestKey = k
+					if v != nil {
+						oldestAt = v.cachedAt
+					}
+				}
+			}
+			if mainCount < maxDesktopMainJSVariants || oldestKey == "" {
+				break
+			}
+			delete(desktopStaticCache, oldestKey)
+		}
+	}
+	if strings.HasPrefix(key, "/i18n/") && strings.Contains(key, ":") {
+		// Cap distinct localized /i18n/ catalog variants so language switching stays bounded in RAM.
+		for {
+			i18nCount := 0
+			oldestKey := ""
+			var oldestAt time.Time
+			for k, v := range desktopStaticCache {
+				if k == key || !strings.HasPrefix(k, "/i18n/") || !strings.Contains(k, ":") {
+					continue
+				}
+				i18nCount++
+				if oldestKey == "" || (v != nil && v.cachedAt.Before(oldestAt)) {
+					oldestKey = k
+					if v != nil {
+						oldestAt = v.cachedAt
+					}
+				}
+			}
+			if i18nCount < maxDesktopI18nVariants || oldestKey == "" {
+				break
+			}
+			delete(desktopStaticCache, oldestKey)
+		}
+	}
+	if len(desktopStaticCache) >= maxDesktopStaticCacheEntries {
+		for k := range desktopStaticCache {
+			if !strings.HasPrefix(k, "/main.js") {
+				delete(desktopStaticCache, k)
+				break
+			}
+		}
+	}
+	desktopStaticCache[key] = item
+	desktopStaticCacheMu.Unlock()
+}
+
+// ClearDesktopStaticCache clears cached static assets when the upstream instance changes.
+func ClearDesktopStaticCache() {
+	desktopStaticCacheMu.Lock()
+	desktopStaticCacheGen.Add(1)
+	desktopStaticCache = make(map[string]*desktopStaticCacheItem)
+	desktopStaticCacheMu.Unlock()
+
+	desktopIndexCacheMu.Lock()
+	desktopIndexCacheHTML = make(map[string][]byte)
+	desktopIndexCachePort = 0
+	desktopIndexCacheToken = ""
+	desktopIndexCacheMu.Unlock()
+}
+
+// marshalSafeInlineJSString encodes s as a JSON string literal safe for embedding inside HTML <script> blocks
+// (encoding/json escapes <, >, &, U+2028, and U+2029 so </script> breakout is impossible).
+func marshalSafeInlineJSString(s string) string {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	return string(b)
+}
+
+func buildMainJSVariant(rawUpstream []byte, lang string) *desktopStaticCacheItem {
+	localized := localizeMainJSCheckedForLang(patchDesktopConversationOrder(patchDesktopFileLimits(rawUpstream), lang), lang)
+	h := sha256.Sum256(localized)
+	etag := fmt.Sprintf(`W/"%x-%s"`, h[:8], lang)
+	return newDesktopStaticCacheItem("application/javascript; charset=utf-8", etag, localized, gzip.BestSpeed)
+}
+
+func buildDesktopI18nVariant(rawUpstream []byte, lang string) *desktopStaticCacheItem {
+	localized := LocalizeDesktopI18nCatalogForLang(rawUpstream, lang)
+	h := sha256.Sum256(localized)
+	etag := fmt.Sprintf(`W/"%x-%s"`, h[:8], lang)
+	return newDesktopStaticCacheItem("application/json; charset=utf-8", etag, localized, gzip.BestSpeed)
+}
+
+func buildDesktopNativeI18nVariant(rawNative []byte, lang string) *desktopStaticCacheItem {
+	localized := SupplementNativeDesktopI18nCatalogForLang(rawNative, lang)
+	h := sha256.Sum256(localized)
+	etag := fmt.Sprintf(`W/"%x-native-%s"`, h[:8], lang)
+	return newDesktopStaticCacheItem("application/json; charset=utf-8", etag, localized, gzip.BestSpeed)
+}
+
+// WarmupDesktopStatic proactively caches upstream main.js in memory and pre-builds the
+// active gateway language variant so desktop page loads have near-zero latency.
+func (p *Proxy) WarmupDesktopStatic(port int, token string) {
+	if port == 0 || p.mediumClient == nil {
+		return
+	}
+	startGen := desktopStaticCacheGen.Load()
+	targetURL := p.upstreamURL(port, "/main.js")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return
+	}
+	if token != "" {
+		req.Header.Set("x-codeium-csrf-token", token)
+	}
+	resp, err := p.mediumClient.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return
+	}
+
+	rawBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxDesktopStaticBytes+1))
+	if err != nil || len(rawBytes) > maxDesktopStaticBytes {
+		return
+	}
+
+	defaultLang := i18n.GetLang()
+	item := buildMainJSVariant(rawBytes, defaultLang)
+	putDesktopStaticCacheIfGen("/main.js:"+defaultLang, item, startGen)
+	slog.Info(fmt.Sprintf("[Proxy] ⚡ Pre-warmed desktop main.js [%s] (%d KB gzip)", defaultLang, len(item.gzipBody)/1024))
+
+	// Proactively pre-warm GetAuthStatus and GetCascadeNuxes in background so initial desktop load has 0ms latency
+	safeGo("desktopStatic.prewarmAuthAndNux", func() {
+		isStillActive := func() bool {
+			curPort, curToken := p.ActiveUpstream()
+			return curPort == port && curToken == token
+		}
+		if !isStillActive() {
+			return
+		}
+
+		// 1. Pre-warm GetAuthStatus (upstream Google Auth latency is 3.5s - 6.5s)
+		p.authStatusCacheMu.RLock()
+		authGen := p.authStatusCacheGen
+		p.authStatusCacheMu.RUnlock()
+		authURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetAuthStatus")
+		authCtx, authCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		authReq, err := http.NewRequestWithContext(authCtx, http.MethodPost, authURL, strings.NewReader("{}"))
+		if err == nil {
+			authReq.Header.Set("Content-Type", "application/json")
+			authReq.Header.Set("Connect-Protocol-Version", "1")
+			if token != "" {
+				authReq.Header.Set("x-codeium-csrf-token", token)
+			}
+			resp, err := p.mediumClient.Do(authReq)
+			if err == nil {
+				if resp.StatusCode == http.StatusOK {
+					const maxPrewarmRPCBytes = 4 << 20
+					if data, err := io.ReadAll(io.LimitReader(resp.Body, maxPrewarmRPCBytes+1)); err == nil && len(data) > 0 && len(data) <= maxPrewarmRPCBytes && isStillActive() {
+						p.authStatusCacheMu.Lock()
+						if isStillActive() && p.authStatusCacheGen == authGen {
+							p.authStatusCacheBody = data
+							p.authStatusCacheHeaders = resp.Header.Clone()
+							p.authStatusCachedAt = time.Now()
+							slog.Info("[Proxy] ⚡ Pre-warmed GetAuthStatus cache (0ms first load)")
+						}
+						p.authStatusCacheMu.Unlock()
+					}
+				} else {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				}
+				_ = resp.Body.Close()
+			}
+		}
+		authCancel()
+
+		if !isStillActive() {
+			return
+		}
+
+		// 2. Pre-warm GetCascadeNuxes (upstream latency 300-900ms)
+		nuxClient := p.shortClient
+		if nuxClient == nil {
+			nuxClient = p.mediumClient
+		}
+		if nuxClient == nil {
+			return
+		}
+		p.nuxCacheMu.RLock()
+		nuxGen := p.nuxCacheGen
+		p.nuxCacheMu.RUnlock()
+		nuxURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetCascadeNuxes")
+		nuxCtx, nuxCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer nuxCancel()
+		nuxReq, err := http.NewRequestWithContext(nuxCtx, http.MethodPost, nuxURL, strings.NewReader("{}"))
+		if err == nil {
+			nuxReq.Header.Set("Content-Type", "application/json")
+			nuxReq.Header.Set("Connect-Protocol-Version", "1")
+			if token != "" {
+				nuxReq.Header.Set("x-codeium-csrf-token", token)
+			}
+			resp, err := nuxClient.Do(nuxReq)
+			if err == nil {
+				if resp.StatusCode == http.StatusOK {
+					const maxPrewarmNuxBytes = 4 << 20
+					if data, err := io.ReadAll(io.LimitReader(resp.Body, maxPrewarmNuxBytes+1)); err == nil && len(data) > 0 && len(data) <= maxPrewarmNuxBytes && isStillActive() {
+						p.nuxCacheMu.Lock()
+						if isStillActive() && p.nuxCacheGen == nuxGen {
+							p.nuxCacheBody = data
+							p.nuxCacheHeaders = resp.Header.Clone()
+							p.nuxCachedAt = time.Now()
+							slog.Info("[Proxy] ⚡ Pre-warmed GetCascadeNuxes cache (0ms first load)")
+						}
+						p.nuxCacheMu.Unlock()
+					}
+				} else {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				}
+				_ = resp.Body.Close()
+			}
+		}
+	})
+}
+
+// desktopStaticCacheControl lets browsers keep static assets for a day, except main.js and
+// localized upstream English /i18n/ catalogs whose content changes with selected language or dictionaries.
+func desktopStaticCacheControl(path string) string {
+	if path == "/main.js" || isDesktopEnglishI18nPath(path) {
+		return "no-cache"
+	}
+	return "public, max-age=86400, stale-while-revalidate=604800"
+}
+
+const (
+	maxSymbolsIconBytes   = 2 << 20  // 2 MiB
+	maxDesktopI18nBytes   = 4 << 20  // 4 MiB
+	maxDesktopStaticBytes = 32 << 20 // 32 MiB
+	maxStaticErrBodyBytes = 64 << 10 // 64 KiB
+)
+
+func isValidSymbolsIconPath(rawPath, decodedPath string) bool {
+	candidates := []string{decodedPath}
+	if rawPath != "" {
+		candidates = append(candidates, rawPath)
+	}
+	for _, p := range candidates {
+		if !strings.HasPrefix(p, "/symbols-icons/") || len(p) <= len("/symbols-icons/") || len(p) > 256 {
+			return false
+		}
+		if strings.HasSuffix(p, "/") {
+			return false
+		}
+		if strings.Contains(p, "..") || strings.ContainsAny(p, "%\\?#") {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if c < 0x20 || c == 0x7f {
+				return false
+			}
+		}
+		if path.Clean(p) != p {
+			return false
+		}
+	}
+	if rawPath != "" && rawPath != decodedPath {
+		return false
+	}
+	rel := strings.TrimPrefix(decodedPath, "/symbols-icons/")
+	segs := strings.Split(rel, "/")
+	if len(segs) > 6 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+				return false
+			}
+		}
+	}
+	switch strings.ToLower(path.Ext(rel)) {
+	case ".svg", ".png", ".webp", ".ico", ".gif", ".jpg", ".jpeg", ".woff2", ".woff", ".ttf", ".css", ".json":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidDesktopI18nPath(rawPath, decodedPath string) bool {
+	candidates := []string{decodedPath}
+	if rawPath != "" {
+		candidates = append(candidates, rawPath)
+	}
+	for _, p := range candidates {
+		if !strings.HasPrefix(p, "/i18n/") || len(p) <= len("/i18n/") || len(p) > 128 {
+			return false
+		}
+		if strings.HasSuffix(p, "/") {
+			return false
+		}
+		if strings.Contains(p, "..") || strings.ContainsAny(p, "%\\?#") {
+			return false
+		}
+		for i := 0; i < len(p); i++ {
+			c := p[i]
+			if c < 0x20 || c == 0x7f {
+				return false
+			}
+		}
+		if path.Clean(p) != p {
+			return false
+		}
+	}
+	if rawPath != "" && rawPath != decodedPath {
+		return false
+	}
+	rel := strings.TrimPrefix(decodedPath, "/i18n/")
+	segs := strings.Split(rel, "/")
+	if len(segs) > 2 {
+		return false
+	}
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, ".") {
+			return false
+		}
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if !isAlphaNum && c != '.' && c != '_' && c != '-' {
+				return false
+			}
+		}
+	}
+	return strings.ToLower(path.Ext(rel)) == ".json"
 }
 
 func isValidDesktopWorkerPath(rawPath, decodedPath string) bool {
@@ -54,7 +635,7 @@ func isValidDesktopWorkerPath(rawPath, decodedPath string) bool {
 				return false
 			}
 		}
-		if stdpath.Clean(p) != p {
+		if path.Clean(p) != p {
 			return false
 		}
 	}
@@ -78,7 +659,7 @@ func isValidDesktopWorkerPath(rawPath, decodedPath string) bool {
 			}
 		}
 	}
-	switch strings.ToLower(stdpath.Ext(rel)) {
+	switch strings.ToLower(path.Ext(rel)) {
 	case ".js", ".mjs", ".wasm":
 		return true
 	default:
@@ -86,34 +667,75 @@ func isValidDesktopWorkerPath(rawPath, decodedPath string) bool {
 	}
 }
 
-func isValidDesktopI18nPath(rawPath, decodedPath string) bool {
-	candidates := []string{decodedPath}
-	if rawPath != "" {
-		candidates = append(candidates, rawPath)
+func validateDesktopStaticRequestPath(u *url.URL) (cleanPath string, status int, ok bool) {
+	if u == nil {
+		return "", http.StatusBadRequest, false
 	}
-	for _, p := range candidates {
-		if !strings.HasPrefix(p, "/i18n/") || len(p) <= len("/i18n/") || len(p) > 128 {
-			return false
+	if strings.HasPrefix(u.Path, "/symbols-icons/") || strings.HasPrefix(u.RawPath, "/symbols-icons/") {
+		if !isValidSymbolsIconPath(u.RawPath, u.Path) {
+			return "", http.StatusBadRequest, false
 		}
-		if strings.HasSuffix(p, "/") || strings.Contains(p, "..") || strings.ContainsAny(p, "%\\?#") {
-			return false
+		return u.Path, http.StatusOK, true
+	}
+	if strings.HasPrefix(u.Path, "/i18n/") || strings.HasPrefix(u.RawPath, "/i18n/") {
+		if !isValidDesktopI18nPath(u.RawPath, u.Path) {
+			return "", http.StatusBadRequest, false
 		}
-		if stdpath.Clean(p) != p {
-			return false
+		return u.Path, http.StatusOK, true
+	}
+	if strings.HasPrefix(u.Path, "/workers/") || strings.HasPrefix(u.RawPath, "/workers/") {
+		if !isValidDesktopWorkerPath(u.RawPath, u.Path) {
+			return "", http.StatusBadRequest, false
 		}
+		return u.Path, http.StatusOK, true
 	}
-	if rawPath != "" && rawPath != decodedPath {
-		return false
+	if u.RawPath != "" && u.RawPath != u.Path {
+		return "", http.StatusBadRequest, false
 	}
-	rel := strings.TrimPrefix(decodedPath, "/i18n/")
-	if strings.Contains(rel, "/") || strings.HasPrefix(rel, ".") {
-		return false
+	if !IsDesktopStaticPath(u.Path) {
+		return "", http.StatusNotFound, false
 	}
-	return strings.ToLower(stdpath.Ext(rel)) == ".json"
+	return u.Path, http.StatusOK, true
 }
 
-func desktopStaticFallbackContentType(cleanPath string) string {
-	switch strings.ToLower(stdpath.Ext(cleanPath)) {
+func desktopStaticContentTypeForPath(cleanPath, upstreamCT string) string {
+	ext := strings.ToLower(path.Ext(cleanPath))
+	if strings.HasPrefix(cleanPath, "/i18n/") {
+		return "application/json; charset=utf-8"
+	}
+	if strings.HasPrefix(cleanPath, "/symbols-icons/") {
+		switch ext {
+		case ".svg":
+			return "image/svg+xml"
+		case ".png":
+			return "image/png"
+		case ".webp":
+			return "image/webp"
+		case ".ico":
+			return "image/x-icon"
+		case ".gif":
+			return "image/gif"
+		case ".jpg", ".jpeg":
+			return "image/jpeg"
+		case ".woff2":
+			return "font/woff2"
+		case ".woff":
+			return "font/woff"
+		case ".ttf":
+			return "font/ttf"
+		case ".css":
+			return "text/css; charset=utf-8"
+		case ".json":
+			return "application/json; charset=utf-8"
+		default:
+			return "application/octet-stream"
+		}
+	}
+	trimmed := strings.TrimSpace(upstreamCT)
+	if trimmed != "" && !isActiveOrDangerousMime(baseContentType(trimmed)) {
+		return trimmed
+	}
+	switch ext {
 	case ".js", ".mjs":
 		return "application/javascript; charset=utf-8"
 	case ".wasm":
@@ -124,215 +746,80 @@ func desktopStaticFallbackContentType(cleanPath string) string {
 		return "image/png"
 	case ".mp3":
 		return "audio/mpeg"
-	case ".json":
-		return "application/json; charset=utf-8"
 	default:
 		return "application/octet-stream"
 	}
 }
 
-type desktopStaticCacheItem struct {
-	contentType string
-	etag        string
-	rawBody     []byte
-	gzipBody    []byte
-}
-
-const maxDesktopStaticCacheEntries = 256
-
-type desktopStaticFlight struct {
-	done chan struct{}
-	item *desktopStaticCacheItem
-	status int
-	body []byte
-	err  error
-}
-
-var (
-	desktopStaticCacheMu     sync.RWMutex
-	desktopStaticCache       = make(map[string]*desktopStaticCacheItem)
-	desktopStaticFlightsMu   sync.Mutex
-	desktopStaticFlights     = make(map[string]*desktopStaticFlight)
-
-	desktopIndexCacheMu     sync.RWMutex
-	desktopIndexCacheHTML   []byte
-	desktopIndexCachePort   int
-	desktopIndexCacheScheme string
-	desktopIndexCacheToken  string
-
-	reDesktopCSRF           = regexp.MustCompile(`"csrfToken":"[^"]*"`)
-	reDesktopProduct        = regexp.MustCompile(`"productName":"[^"]*"`)
-	reDesktopTitle          = regexp.MustCompile(`(?i)<title>[^<]*</title>`)
-	reDesktopMainJSSrc      = regexp.MustCompile(`src="/main\.js(?:\?[^"]*)?"`)
-	reDesktopPrismJSSrc     = regexp.MustCompile(`src="/prism_bundle\.js(?:\?[^"]*)?"`)
-	reDesktopJetboxCSSHref  = regexp.MustCompile(`href="/jetbox\.css(?:\?[^"]*)?"`)
-	reDesktopTailwindCSSRef = regexp.MustCompile(`href="/compiled_tailwind\.css(?:\?[^"]*)?"`)
-	reDesktopPreconnect     = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://(?:fonts\.|[a-z0-9-]+\.)?gstatic\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
-	reDesktopFontPreconnect = regexp.MustCompile(`(?s)<link\s+rel="preconnect"\s+href="https?://fonts\.googleapis\.com[^"]*"\s*(?:crossorigin)?\s*/?>\s*`)
-	reDesktopFavicon        = regexp.MustCompile(`(?s)<link\s+(?:[^"'<>]|"[^"]*"|'[^']*')*rel=["'](?:shortcut\s+)?icon["'](?:[^"'<>]|"[^"]*"|'[^']*')*/?\s*>`)
-)
-
-func putDesktopStaticCache(path string, item *desktopStaticCacheItem) {
-	desktopStaticCacheMu.Lock()
-	if len(desktopStaticCache) >= maxDesktopStaticCacheEntries {
-		for k := range desktopStaticCache {
-			if k != "/main.js" {
-				delete(desktopStaticCache, k)
-				break
-			}
-		}
+func (p *Proxy) desktopStaticNoRedirectClient() *http.Client {
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	desktopStaticCache[path] = item
-	desktopStaticCacheMu.Unlock()
-}
-
-// ClearDesktopStaticCache clears cached static assets when the upstream instance changes.
-func ClearDesktopStaticCache() {
-	desktopStaticCacheMu.Lock()
-	desktopStaticCache = make(map[string]*desktopStaticCacheItem)
-	desktopStaticCacheMu.Unlock()
-
-	desktopIndexCacheMu.Lock()
-	desktopIndexCacheHTML = nil
-	desktopIndexCachePort = 0
-	desktopIndexCacheScheme = ""
-	desktopIndexCacheToken = ""
-	desktopIndexCacheMu.Unlock()
-}
-
-// WarmupDesktopStatic proactively caches and localizes main.js in memory
-// so the user experiences instantaneous zero-latency page loads on desktop.
-func (p *Proxy) WarmupDesktopStatic(port int, token string) {
-	if port == 0 || p.mediumClient == nil {
-		return
+	if p != nil && p.mediumClient != nil {
+		cp := *p.mediumClient
+		cp.CheckRedirect = noRedirect
+		return &cp
 	}
-	targetURL := p.upstreamURL(port, "/main.js")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	return &http.Client{
+		Timeout:       15 * time.Second,
+		CheckRedirect: noRedirect,
+	}
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return
+func (p *Proxy) fetchDesktopStaticAsset(ctx context.Context, port int, token, assetPath string, maxBodyBytes int64) (rawBytes []byte, headers http.Header, status int, errBody []byte, err error) {
+	targetURL := (&url.URL{
+		Scheme: p.upstreamSchemeForPort(port),
+		Host:   fmt.Sprintf("127.0.0.1:%d", port),
+		Path:   assetPath,
+	}).String()
+	req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if reqErr != nil {
+		return nil, nil, http.StatusInternalServerError, nil, reqErr
 	}
 	if token != "" {
 		req.Header.Set("x-codeium-csrf-token", token)
 	}
-	resp, err := p.mediumClient.Do(req)
-	if err != nil {
-		return
+	resp, doErr := p.desktopStaticNoRedirectClient().Do(req)
+	if doErr != nil {
+		return nil, nil, http.StatusBadGateway, nil, doErr
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxStaticErrBodyBytes))
+		return nil, resp.Header, http.StatusBadGateway, nil, fmt.Errorf("upstream static redirect rejected")
+	}
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStaticErrBodyBytes))
+		return nil, resp.Header, resp.StatusCode, body, nil
 	}
 
-	rawBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	if readErr != nil {
+		return nil, resp.Header, http.StatusInternalServerError, nil, readErr
 	}
-
-	rawBytes = localizeMainJSChecked(rawBytes)
-	h := sha256.Sum256(rawBytes)
-	etag := fmt.Sprintf(`W/"%x"`, h[:8])
-
-	var gzBuf bytes.Buffer
-	gw, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
-	_, _ = gw.Write(rawBytes)
-	_ = gw.Close()
-
-	item := &desktopStaticCacheItem{
-		contentType: "application/javascript; charset=utf-8",
-		etag:        etag,
-		rawBody:     rawBytes,
-		gzipBody:    gzBuf.Bytes(),
+	if int64(len(raw)) > maxBodyBytes {
+		return nil, resp.Header, http.StatusBadGateway, nil, fmt.Errorf("upstream static asset exceeds size limit")
 	}
-
-	putDesktopStaticCache("/main.js", item)
-	slog.Info(fmt.Sprintf("[Proxy] ⚡ Pre-warmed localized desktop main.js (%d KB gzip)", gzBuf.Len()/1024))
-
-	// Proactively pre-warm GetAuthStatus and GetCascadeNuxes in background so initial desktop load has 0ms latency
-	go func() {
-		// 1. Pre-warm GetAuthStatus (upstream Google Auth latency is 3.5s - 6.5s)
-		authURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetAuthStatus")
-		authReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, authURL, strings.NewReader("{}"))
-		if err == nil {
-			authReq.Header.Set("Content-Type", "application/json")
-			authReq.Header.Set("Connect-Protocol-Version", "1")
-			if token != "" {
-				authReq.Header.Set("x-codeium-csrf-token", token)
-			}
-			resp, err := p.mediumClient.Do(authReq)
-			if err == nil {
-				if resp.StatusCode == http.StatusOK {
-					if data, err := io.ReadAll(resp.Body); err == nil && len(data) > 0 {
-						p.authStatusCacheMu.Lock()
-						p.authStatusCacheBody = data
-						p.authStatusCacheHeaders = resp.Header.Clone()
-						p.authStatusCachedAt = time.Now()
-						p.authStatusCacheMu.Unlock()
-						slog.Info("[Proxy] ⚡ Pre-warmed GetAuthStatus cache (0ms first load)")
-					}
-				} else {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				}
-				_ = resp.Body.Close()
-			}
-		}
-
-		// 2. Pre-warm GetCascadeNuxes (upstream latency 300-900ms)
-		nuxClient := p.shortClient
-		if nuxClient == nil {
-			nuxClient = p.mediumClient
-		}
-		if nuxClient == nil {
-			return
-		}
-		nuxURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetCascadeNuxes")
-		nuxReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, nuxURL, strings.NewReader("{}"))
-		if err == nil {
-			nuxReq.Header.Set("Content-Type", "application/json")
-			nuxReq.Header.Set("Connect-Protocol-Version", "1")
-			if token != "" {
-				nuxReq.Header.Set("x-codeium-csrf-token", token)
-			}
-			resp, err := nuxClient.Do(nuxReq)
-			if err == nil {
-				if resp.StatusCode == http.StatusOK {
-					if data, err := io.ReadAll(resp.Body); err == nil && len(data) > 0 {
-						p.nuxCacheMu.Lock()
-						p.nuxCacheBody = data
-						p.nuxCacheHeaders = resp.Header.Clone()
-						p.nuxCachedAt = time.Now()
-						p.nuxCacheMu.Unlock()
-						slog.Info("[Proxy] ⚡ Pre-warmed GetCascadeNuxes cache (0ms first load)")
-					}
-				} else {
-					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-				}
-				_ = resp.Body.Close()
-			}
-		}
-	}()
-}
-
-// desktopStaticCacheControl lets browsers keep static assets for a day, except main.js: its
-// content changes whenever the localization dictionaries change, so it is revalidated on every
-// load (a conditional GET answered with 304 + ETag is cheap).
-func desktopStaticCacheControl(path string) string {
-	if path == "/main.js" {
-		return "no-cache"
-	}
-	return "public, max-age=86400, stale-while-revalidate=604800"
+	return raw, resp.Header, http.StatusOK, nil, nil
 }
 
 // HandleDesktopStatic serves desktop static assets with in-memory caching, pre-compressed gzip,
-// gateway-level zero-runtime-overhead Chinese translation for main.js, and conditional 304 validation.
+// per-language desktop bundle localization (zh / zh-Hant / en / ja / tr / vi / ko / pt-BR / ru / es / de / fr / id / th / it / pl / ar / uk / he / ms), and conditional 304 validation.
 func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	reqPath, badStatus, valid := validateDesktopStaticRequestPath(r.URL)
+	if !valid {
+		http.Error(w, http.StatusText(badStatus), badStatus)
+		return
+	}
+
 	p.mu.RLock()
 	port := p.activePort
-	scheme := p.activeScheme
 	token := p.activeToken
 	p.mu.RUnlock()
 
@@ -341,25 +828,21 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := r.URL.Path
-	if strings.HasPrefix(path, "/workers/") || strings.HasPrefix(r.URL.RawPath, "/workers/") {
-		if !isValidDesktopWorkerPath(r.URL.RawPath, path) {
-			http.Error(w, "invalid worker asset path", http.StatusBadRequest)
-			return
-		}
-	} else if strings.HasPrefix(path, "/i18n/") || strings.HasPrefix(r.URL.RawPath, "/i18n/") {
-		if !isValidDesktopI18nPath(r.URL.RawPath, path) {
-			http.Error(w, "invalid i18n asset path", http.StatusBadRequest)
-			return
-		}
+	lang := ""
+	cacheKey := reqPath
+	isEnglishI18n := isDesktopEnglishI18nPath(reqPath)
+	varyByLang := reqPath == "/main.js" || isEnglishI18n
+	if varyByLang {
+		lang = ResolveDesktopLang(r)
+		cacheKey = reqPath + ":" + lang
 	}
 
 	desktopStaticCacheMu.RLock()
-	item := desktopStaticCache[path]
+	item := desktopStaticCache[cacheKey]
 	desktopStaticCacheMu.RUnlock()
 
 	if item == nil {
-		flightKey := fmt.Sprintf("%s:%d:%s", scheme, port, path)
+		flightKey := fmt.Sprintf("%d:%s", port, cacheKey)
 		desktopStaticFlightsMu.Lock()
 		fl, inFlight := desktopStaticFlights[flightKey]
 		if !inFlight {
@@ -368,6 +851,7 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 			desktopStaticFlightsMu.Unlock()
 
 			func() {
+				startGen := desktopStaticCacheGen.Load()
 				defer func() {
 					desktopStaticFlightsMu.Lock()
 					delete(desktopStaticFlights, flightKey)
@@ -375,63 +859,69 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 					close(fl.done)
 				}()
 
-				targetURL := p.upstreamURL(port, path)
 				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-				if err != nil {
-					fl.err = err
-					fl.status = http.StatusInternalServerError
-					return
-				}
-				if token != "" {
-					req.Header.Set("x-codeium-csrf-token", token)
-				}
-				resp, err := p.mediumClient.Do(req)
-				if err != nil {
-					fl.err = err
-					fl.status = http.StatusBadGateway
-					return
-				}
-				defer resp.Body.Close()
 
-				rawBytes, readErr := io.ReadAll(resp.Body)
-				if resp.StatusCode != http.StatusOK {
-					fl.status = resp.StatusCode
-					fl.body = rawBytes
-					return
-				}
-				if readErr != nil {
-					fl.err = readErr
-					fl.status = http.StatusInternalServerError
-					return
+				// For Antigravity 2.41.1+, when the workbench fetches /i18n/en.json (because upstream
+				// enable-i18n is gated off), prefer the official native /i18n/<locale>.json embedded
+				// inside the user's local language_server (~90% coverage across 14 non-English languages)
+				// and fall back seamlessly to /i18n/en.json + dictionary translation on 404/invalid payload.
+				if isEnglishI18n && lang != i18n.LangEn && !l10nDisabled("bundle") {
+					if nativeLocale := upstreamDesktopI18nLocale(lang); nativeLocale != "" && nativeLocale != "en" {
+						nativePath := "/i18n/" + nativeLocale + ".json"
+						if nativeBytes, _, nativeStatus, _, nativeErr := p.fetchDesktopStaticAsset(ctx, port, token, nativePath, maxDesktopI18nBytes); nativeErr == nil && nativeStatus == http.StatusOK && isJSONObjectCatalog(nativeBytes) {
+							built := buildDesktopNativeI18nVariant(nativeBytes, lang)
+							putDesktopStaticCacheIfGen(cacheKey, built, startGen)
+							fl.item = built
+							fl.status = http.StatusOK
+							return
+						}
+					}
 				}
 
-				cType := resp.Header.Get("Content-Type")
-				if cType == "" {
-					cType = desktopStaticFallbackContentType(path)
+				maxBodyBytes := int64(maxDesktopStaticBytes)
+				if strings.HasPrefix(reqPath, "/symbols-icons/") {
+					maxBodyBytes = maxSymbolsIconBytes
+				} else if strings.HasPrefix(reqPath, "/i18n/") {
+					maxBodyBytes = maxDesktopI18nBytes
 				}
-				if path == "/main.js" {
-					rawBytes = localizeMainJSChecked(rawBytes)
+
+				rawBytes, respHeader, status, errBody, fetchErr := p.fetchDesktopStaticAsset(ctx, port, token, reqPath, maxBodyBytes)
+				if fetchErr != nil {
+					fl.err = fetchErr
+					fl.status = status
+					return
 				}
-				etag := resp.Header.Get("Etag")
-				if etag == "" || path == "/main.js" {
+				if status != http.StatusOK {
+					fl.status = status
+					fl.body = errBody
+					return
+				}
+
+				if reqPath == "/main.js" {
+					built := buildMainJSVariant(rawBytes, lang)
+					putDesktopStaticCacheIfGen(cacheKey, built, startGen)
+					fl.item = built
+					fl.status = http.StatusOK
+					return
+				}
+				if isEnglishI18n {
+					built := buildDesktopI18nVariant(rawBytes, lang)
+					putDesktopStaticCacheIfGen(cacheKey, built, startGen)
+					fl.item = built
+					fl.status = http.StatusOK
+					return
+				}
+
+				cType := desktopStaticContentTypeForPath(reqPath, respHeader.Get("Content-Type"))
+				etag := respHeader.Get("Etag")
+				if etag == "" {
 					h := sha256.Sum256(rawBytes)
 					etag = fmt.Sprintf(`W/"%x"`, h[:8])
 				}
 
-				var gzBuf bytes.Buffer
-				gw, _ := gzip.NewWriterLevel(&gzBuf, gzip.BestSpeed)
-				_, _ = gw.Write(rawBytes)
-				_ = gw.Close()
-
-				built := &desktopStaticCacheItem{
-					contentType: cType,
-					etag:        etag,
-					rawBody:     rawBytes,
-					gzipBody:    gzBuf.Bytes(),
-				}
-				putDesktopStaticCache(path, built)
+				built := newDesktopStaticCacheItem(cType, etag, rawBytes, gzip.BestSpeed)
+				putDesktopStaticCacheIfGen(cacheKey, built, startGen)
 				fl.item = built
 				fl.status = http.StatusOK
 			}()
@@ -453,289 +943,72 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 			if status == 0 {
 				status = http.StatusBadGateway
 			}
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", safeSandboxCSP)
 			w.WriteHeader(status)
-			_, _ = w.Write(fl.body)
+			if r.Method != http.MethodHead {
+				_, _ = w.Write(fl.body)
+			}
 			return
 		}
 		item = fl.item
 	}
 
+	isSymbolsIcon := strings.HasPrefix(reqPath, "/symbols-icons/")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if isSymbolsIcon && strings.ToLower(path.Ext(reqPath)) != ".css" {
+		w.Header().Set("Content-Security-Policy", safeSVGSandboxCSP)
+	}
+
 	// 304 Not Modified validation
 	if match := r.Header.Get("If-None-Match"); match != "" && (match == item.etag || match == "*") {
 		w.Header().Set("ETag", item.etag)
-		w.Header().Set("Cache-Control", desktopStaticCacheControl(path))
+		w.Header().Set("Cache-Control", desktopStaticCacheControl(reqPath))
+		if varyByLang {
+			w.Header().Set("Vary", "Accept-Encoding, Cookie, Accept-Language")
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", item.contentType)
 	w.Header().Set("ETag", item.etag)
-	w.Header().Set("Cache-Control", desktopStaticCacheControl(path))
-	w.Header().Set("Vary", "Accept-Encoding")
+	w.Header().Set("Cache-Control", desktopStaticCacheControl(reqPath))
+	if varyByLang {
+		w.Header().Set("Vary", "Accept-Encoding, Cookie, Accept-Language")
+	} else {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
 
 	if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") && len(item.gzipBody) > 0 {
 		w.Header().Set("Content-Encoding", "gzip")
 		w.Header().Set("Content-Length", strconv.Itoa(len(item.gzipBody)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(item.gzipBody)
-	} else {
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(item.gzipBody)
+		}
+	} else if len(item.rawBody) > 0 || len(item.gzipBody) == 0 {
 		w.Header().Set("Content-Length", strconv.Itoa(len(item.rawBody)))
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(item.rawBody)
-	}
-}
-
-// HandleDesktopIndex serves the official desktop web index.html with live CSRF injection,
-// fast memory caching, and seamless iPad/tablet detection redirect.
-func (p *Proxy) HandleDesktopIndex(w http.ResponseWriter, r *http.Request) {
-	p.mu.RLock()
-	port := p.activePort
-	scheme := p.activeScheme
-	token := p.activeToken
-	p.mu.RUnlock()
-
-	if port == 0 {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte(`<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8">
-  <title>Multigravity 启动中...</title>
-  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=4" />
-  <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=4" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v=4" />
-  <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=4" />
-  <style>
-    body { background: #131313; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, sans-serif; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; }
-    .spinner { width: 36px; height: 36px; border: 3px solid rgba(255,255,255,0.1); border-top-color: #38bdf8; border-radius: 50%; animation: spin 0.8s linear infinite; margin-bottom: 16px; }
-    @keyframes spin { to { transform: rotate(360deg); } }
-  </style>
-</head>
-<body>
-  <div class="spinner"></div>
-  <h2>正在连接 Multigravity 智能体服务...</h2>
-  <p style="color: #94a3b8; font-size: 14px;">language_server 启动后将自动载入工作台</p>
-  <script>setTimeout(() => location.reload(), 2000);</script>
-</body>
-</html>`))
-		return
-	}
-
-	effectiveToken := token
-	if effectiveToken == "" {
-		effectiveToken = "headless-csrf-token"
-	}
-
-	// Fast path: serve cached transformed HTML if upstream port, scheme, and token are unchanged
-	desktopIndexCacheMu.RLock()
-	if desktopIndexCachePort == port && desktopIndexCacheScheme == scheme && desktopIndexCacheToken == token && len(desktopIndexCacheHTML) > 0 {
-		cachedBytes := desktopIndexCacheHTML
-		desktopIndexCacheMu.RUnlock()
-
-		http.SetCookie(w, &http.Cookie{
-			Name:     "csrfToken",
-			Value:    effectiveToken,
-			Path:     "/",
-			SameSite: http.SameSiteLaxMode,
-			Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-		})
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-		w.Header().Set("Content-Length", strconv.Itoa(len(cachedBytes)))
-		w.WriteHeader(http.StatusOK)
-		w.Write(cachedBytes)
-		return
-	}
-	desktopIndexCacheMu.RUnlock()
-
-	targetURL := p.upstreamURL(port, "/")
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	if token != "" {
-		req.Header.Set("x-codeium-csrf-token", token)
-	}
-
-	resp, err := p.shortClient.Do(req)
-	if err != nil {
-		http.Error(w, "Upstream language_server error: "+err.Error(), http.StatusBadGateway)
-		return
-	}
-	defer resp.Body.Close()
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		http.Error(w, "Failed to read upstream response: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	htmlStr := string(bodyBytes)
-
-	// 1. Ensure fresh CSRF token is injected into window.__APP_CONFIG__
-	htmlStr = reDesktopCSRF.ReplaceAllString(htmlStr, fmt.Sprintf(`"csrfToken":%q`, effectiveToken))
-
-	// Set cookie so ConnectRPC client and WebSocket can read it
-	http.SetCookie(w, &http.Cookie{
-		Name:     "csrfToken",
-		Value:    effectiveToken,
-		Path:     "/",
-		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"),
-	})
-
-	// 2. Align productName to Multigravity in window.__APP_CONFIG__
-	htmlStr = reDesktopProduct.ReplaceAllString(htmlStr, `"productName":"multigravity"`)
-
-	// 3. Align page title
-	htmlStr = reDesktopTitle.ReplaceAllString(htmlStr, "<title>Multigravity</title>")
-
-	// 4. Update html lang="en" to lang="zh-CN"
-	htmlStr = strings.Replace(htmlStr, `<html lang="en">`, `<html lang="zh-CN">`, 1)
-
-	// 5. Remove blocking external preconnect links to Google font & gstatic CDNs
-	htmlStr = reDesktopPreconnect.ReplaceAllString(htmlStr, "")
-	htmlStr = reDesktopFontPreconnect.ReplaceAllString(htmlStr, "")
-
-	// 6. Cache-busting version parameter on script and stylesheet links to defeat stale browser disk cache
-	//    (matches both bare paths in <=2.41 and hashed ?v=<hash> paths introduced in 2.42.0)
-	htmlStr = reDesktopMainJSSrc.ReplaceAllLiteralString(htmlStr, fmt.Sprintf(`src="/main.js?v=%s"`, desktopAssetVersion))
-	htmlStr = reDesktopPrismJSSrc.ReplaceAllLiteralString(htmlStr, fmt.Sprintf(`src="/prism_bundle.js?v=%s"`, desktopAssetVersion))
-	htmlStr = reDesktopJetboxCSSHref.ReplaceAllLiteralString(htmlStr, fmt.Sprintf(`href="/jetbox.css?v=%s"`, desktopAssetVersion))
-	htmlStr = reDesktopTailwindCSSRef.ReplaceAllLiteralString(htmlStr, fmt.Sprintf(`href="/compiled_tailwind.css?v=%s"`, desktopAssetVersion))
-
-	// 7. Icons, metadata, tablet detection, telemetry stub, and O(1) text node interceptor
-	multigravityIconsMeta := `    <link rel="icon" type="image/x-icon" href="/favicon.ico?v=4" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=4" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v=4" />
-    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=4" />
-    <link rel="manifest" href="/manifest.json" />
-    <meta name="apple-mobile-web-app-title" content="Multigravity" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="theme-color" content="#0f172a" />
-    <script>
-      // Seamless iPadOS tablet detection: if masquerading as Mac desktop UA with touch points, redirect to PWA
-      if (navigator.maxTouchPoints > 1 && !/Windows|Linux/.test(navigator.userAgent) && !location.search.includes("view=")) {
-        location.replace("/?view=pwa");
-      }
-      // Proactively prevent trapping on /onboarding?login=true
-      if (location.pathname === "/onboarding") {
-        const q = new URLSearchParams(location.search);
-        const target = q.get("redirect") || "/";
-        location.replace(target.startsWith("/onboarding") ? "/" : target);
-      }
-      (() => {
-        const origPush = history.pushState.bind(history);
-        const origReplace = history.replaceState.bind(history);
-        history.pushState = function(state, unused, url) {
-          if (typeof url === "string" && url.includes("/onboarding")) {
-            try {
-              const u = new URL(url, location.origin);
-              const target = u.searchParams.get("redirect") || "/";
-              return origPush(state, unused, target.startsWith("/onboarding") ? "/" : target);
-            } catch (_) {
-              return origPush(state, unused, "/");
-            }
-          }
-          return origPush(state, unused, url);
-        };
-        history.replaceState = function(state, unused, url) {
-          if (typeof url === "string" && url.includes("/onboarding")) {
-            try {
-              const u = new URL(url, location.origin);
-              const target = u.searchParams.get("redirect") || "/";
-              return origReplace(state, unused, target.startsWith("/onboarding") ? "/" : target);
-            } catch (_) {
-              return origReplace(state, unused, "/");
-            }
-          }
-          return origReplace(state, unused, url);
-        };
-      })();
-      // Telemetry & external font network fast-stub (eliminates 15-30s browser network queue hangs in restricted environments)
-      (() => {
-        const blocked = ['play.google.com', 'fonts.googleapis.com', 'fonts.gstatic.com'];
-        const origFetch = window.fetch;
-        window.fetch = function(input, init) {
-          const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-          if (blocked.some(b => url.includes(b))) {
-            return Promise.resolve(new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } }));
-          }
-          return origFetch.apply(this, arguments);
-        };
-        if (navigator.sendBeacon) {
-          const origBeacon = navigator.sendBeacon.bind(navigator);
-          navigator.sendBeacon = function(url, data) {
-            if (typeof url === 'string' && blocked.some(b => url.includes(b))) return true;
-            return origBeacon(url, data);
-          };
-        }
-      })();
-      // High-performance O(1) text node and attribute interceptor for dynamic strings
-      (() => {
-        const dict = {
-          "Ask anything, @ to mention, / for actions": "输入任意内容，@ 提及，/ 触发指令",
-          "Ask anything, @ to mention": "输入任意内容，@ 提及",
-          ", / for actions": "，/ 触发指令",
-          "No Model Selected": "未选择模型",
-          "No Models Available": "无可用模型",
-          "No models are available for your current project or organization.": "当前项目或组织暂无可用模型。",
-          "No Project": "无项目",
-          "Main Agent": "主智能体",
-          "Conversations": "所有会话",
-          "Workspaces": "工作区",
-          "New Conversation": "新建会话",
-          "New Workspace": "新建工作区",
-          "Thinking...": "思考中...",
-          "No conversations yet": "暂无会话",
-          "Pin": "置顶",
-          "Unpin": "取消置顶",
-          "Delete": "删除",
-          "Rename": "重命名"
-        };
-        const origCreateText = document.createTextNode.bind(document);
-        document.createTextNode = function(text) {
-          if (typeof text === 'string') {
-            const tr = text.trim();
-            if (dict[tr]) {
-              text = text.replace(tr, dict[tr]);
-            }
-          }
-          return origCreateText(text);
-        };
-        const origSetAttr = Element.prototype.setAttribute;
-        Element.prototype.setAttribute = function(name, val) {
-          if (typeof val === 'string' && (name === 'placeholder' || name === 'title' || name === 'aria-label')) {
-            const tr = val.trim();
-            if (dict[tr]) {
-              val = val.replace(tr, dict[tr]);
-            }
-          }
-          return origSetAttr.call(this, name, val);
-        };
-      })();
-    </script>
-    <script>` + desktopThemePresetFixJS + desktopRPCMuxJS + `</script>`
-	if reDesktopFavicon.MatchString(htmlStr) {
-		htmlStr = reDesktopFavicon.ReplaceAllString(htmlStr, multigravityIconsMeta)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(item.rawBody)
+		}
 	} else {
-		htmlStr = strings.Replace(htmlStr, "<head>", "<head>\n"+multigravityIconsMeta, 1)
+		if item.rawLen > 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(item.rawLen))
+		}
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		gr, err := GetGzipReader(bytes.NewReader(item.gzipBody))
+		if err != nil {
+			http.Error(w, "Failed to decompress static asset", http.StatusInternalServerError)
+			return
+		}
+		defer PutGzipReader(gr)
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, gr)
 	}
-
-	htmlBytes := []byte(htmlStr)
-	desktopIndexCacheMu.Lock()
-	desktopIndexCachePort = port
-	desktopIndexCacheScheme = scheme
-	desktopIndexCacheToken = token
-	desktopIndexCacheHTML = htmlBytes
-	desktopIndexCacheMu.Unlock()
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	w.Header().Set("Content-Length", strconv.Itoa(len(htmlBytes)))
-	w.WriteHeader(http.StatusOK)
-	w.Write(htmlBytes)
 }

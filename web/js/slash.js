@@ -6,8 +6,13 @@ const slashState = {
   commands: [],
   loading: false,
   loaded: false,
-  selected: null, // { name, title, kind, icon }
-  cascadeId: "", // 选中该命令时所在的会话
+  scopeKey: "",
+  inFlightScope: "",
+  cacheByScope: new Map(),
+  selected: [], // [{ name, title, kind, icon, definitionPath }]
+  cascadeId: "", // 选中该命令列表时所在的会话标识
+  dismissedSlashIdx: -1,
+  isComposing: false,
 };
 
 // 桌面端（Antigravity Desktop）斜杠命令与技能 SVG 路径（统一归一化到 viewBox="0 0 960 960"）
@@ -49,15 +54,24 @@ const DEFAULT_SYSTEM_SLASH_ICONS = {
   automation: "schedule",
   browser: "language",
   teamwork: "graph_2",
+  swarm: "swarm_bee",
   learn: "lightbulb_2",
   boost: "bolt",
   btw: "chat_add_on",
 };
 
 function resolveSlashCommandIcon(name, icon, kind) {
+  const cleanName = String(name || "").trim();
   const trimmed = String(icon || "").trim();
+  if (
+    cleanName.toLowerCase() === "swarm" ||
+    trimmed.toLowerCase() === "swarm_bee" ||
+    trimmed.toLowerCase() === "hub"
+  ) {
+    return "swarm_bee";
+  }
   if (trimmed && SLASH_ICON_PATHS[trimmed]) return trimmed;
-  const sys = DEFAULT_SYSTEM_SLASH_ICONS[String(name || "").trim()];
+  const sys = DEFAULT_SYSTEM_SLASH_ICONS[cleanName] || DEFAULT_SYSTEM_SLASH_ICONS[cleanName.toLowerCase()];
   if (sys) return sys;
   if (kind === "skill") return "code_blocks";
   return "code";
@@ -65,14 +79,27 @@ function resolveSlashCommandIcon(name, icon, kind) {
 
 function renderSlashCommandIconSvg(name, icon, kind, size = 16, className = "") {
   const iconKey = resolveSlashCommandIcon(name, icon, kind);
+  if (iconKey === "swarm_bee") {
+    const w = Math.max(12, Math.round(size * 1.22));
+    const beeUrl =
+      typeof SwarmUI !== "undefined" && typeof SwarmUI.getQueenBeeSpriteURL === "function"
+        ? SwarmUI.getQueenBeeSpriteURL(false)
+        : "";
+    const cls = ["slash-swarm-bee-icon", className].filter(Boolean).join(" ");
+    if (beeUrl) {
+      return `<span class="${cls}" data-slash-icon="swarm_bee" style="width:${w}px;height:${size}px;background-image:url('${beeUrl}');background-size:100% 100%;" aria-hidden="true"></span>`;
+    }
+    return `<svg class="${cls}" data-slash-icon="swarm_bee" width="${w}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 12 3 L 16.2 5.4 L 16.2 10.2 L 12 12.6 L 7.8 10.2 L 7.8 5.4 Z M 7.8 10.2 L 12 12.6 L 12 17.4 L 7.8 19.8 L 3.6 17.4 L 3.6 12.6 Z M 16.2 10.2 L 20.4 12.6 L 20.4 17.4 L 16.2 19.8 L 12 17.4 L 12 12.6 Z"></path></svg>`;
+  }
   const path = SLASH_ICON_PATHS[iconKey] || SLASH_ICON_PATHS.code_blocks;
   const cls = className ? ` class="${className}"` : "";
-  return `<svg${cls} width="${size}" height="${size}" viewBox="0 0 960 960" fill="currentColor" aria-hidden="true"><path d="${path}"></path></svg>`;
+  return `<svg${cls} data-slash-icon="${iconKey}" width="${size}" height="${size}" viewBox="0 0 960 960" fill="currentColor" aria-hidden="true"><path d="${path}"></path></svg>`;
 }
 
 // 从 trajectory 的 userInput 对象提取展示文字与斜杠命令条目
 function extractUserInputTextAndSlashCommands(userInput) {
   const slashCommands = [];
+  const quotes = [];
   const itemParts = [];
   const items = Array.isArray(userInput?.items) ? userInput.items : [];
   for (const it of items) {
@@ -89,6 +116,12 @@ function extractUserInputTextAndSlashCommands(userInput) {
       const definitionPath = String(scInfo.definitionPath || "").trim();
       slashCommands.push(definitionPath ? { name, icon, kind, definitionPath } : { name, icon, kind });
       itemParts.push("/" + name);
+    } else if (it?.item?.textBlock && typeof it.item.textBlock.content === "string" && it.item.textBlock.content.trim()) {
+      const tb = it.item.textBlock;
+      const content = tb.content.trim();
+      const label = typeof tb.label === "string" && tb.label.trim() ? tb.label.trim() : "Quote";
+      const displayLabel = typeof tb.displayLabel === "string" && tb.displayLabel.trim() ? tb.displayLabel.trim() : "";
+      quotes.push(displayLabel ? { content, label, displayLabel } : { content, label });
     } else if (typeof it?.text === "string" && it.text) {
       itemParts.push(it.text);
     } else if (typeof it?.item?.chunk?.text === "string" && it.item.chunk.text) {
@@ -96,10 +129,123 @@ function extractUserInputTextAndSlashCommands(userInput) {
     }
   }
   const text = String(userInput?.userResponse || itemParts.join("") || "").trim();
-  return { text, slashCommands };
+  return { text, slashCommands, quotes };
+}
+
+function buildUserQuotesHtml(quotes) {
+  if (!Array.isArray(quotes) || quotes.length === 0) return "";
+  const tr = (s) => (typeof t === "function" ? t(s) : s);
+  const quoteSvg = '<svg class="user-bubble-quote-icon" width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 17h3l2-4V7H5v6h3zm8 0h3l2-4V7h-6v6h3z"></path></svg>';
+  const cards = quotes
+    .filter((q) => q && typeof q.content === "string" && q.content.trim())
+    .map((q) => {
+      const content = q.content.trim();
+      const label = (typeof q.displayLabel === "string" && q.displayLabel.trim())
+        ? q.displayLabel.trim()
+        : tr("引用");
+      const isLong = content.length > 120 || content.includes("\n");
+      return `
+        <div class="user-bubble-quote-card${isLong ? " is-expandable" : ""}"${isLong ? ' data-quote-expandable="1" role="button" tabindex="0"' : ""}>
+          <span class="user-bubble-quote-bar" aria-hidden="true"></span>
+          <div class="user-bubble-quote-body">
+            <div class="user-bubble-quote-head">${quoteSvg}<span>${escapeHtml(label)}</span></div>
+            <div class="user-bubble-quote-text" data-i18n-skip="1">${escapeHtml(content)}</div>
+          </div>
+        </div>`;
+    })
+    .join("");
+  return cards ? `<div class="user-bubble-quotes">${cards}</div>` : "";
+}
+if (typeof window !== "undefined") {
+  window.buildUserQuotesHtml = buildUserQuotesHtml;
 }
 
 // 将用户消息中的 /<command> 渲染为桌面端同款 [图标] command 内联样式（不误伤 /Users/... 等路径）
+function linkifyUserPlainText(str) {
+  if (!str || !/https?:\/\//i.test(str)) {
+    return escapeHtml(str);
+  }
+  const stopChars = new Set([
+    "<", ">", "\"", "'", "`",
+    "（", "）", "【", "】", "「", "」", "『", "』", "《", "》",
+    "，", "。", "；", "：", "、", "！", "？", "“", "”", "‘", "’"
+  ]);
+  const trailingPunct = new Set([
+    ".", ",", ";", ":", "!", "?", "'", "\"", "*", "~",
+    "。", "，", "；", "：", "、", "！", "？", "”", "’",
+    "）", "】", "」", "』", "》"
+  ]);
+  let out = "";
+  let plainStart = 0;
+  let i = 0;
+  while (i < str.length) {
+    let schemeLen = 0;
+    if (!(i > 0 && /[A-Za-z0-9_]/.test(str[i - 1]))) {
+      const prefix = str.slice(i, i + 8).toLowerCase();
+      if (prefix.startsWith("https://")) schemeLen = 8;
+      else if (prefix.startsWith("http://")) schemeLen = 7;
+    }
+    if (schemeLen > 0) {
+      let j = i + schemeLen;
+      let parenDepth = 0;
+      let bracketDepth = 0;
+      while (j < str.length) {
+        const c = str[j];
+        if (/\s/.test(c) || stopChars.has(c)) break;
+        if (c === "(") parenDepth++;
+        else if (c === ")") {
+          if (parenDepth === 0) break;
+          parenDepth--;
+        } else if (c === "[") bracketDepth++;
+        else if (c === "]") {
+          if (bracketDepth === 0) break;
+          bracketDepth--;
+        }
+        j++;
+      }
+      if (j > i + schemeLen) {
+        let end = j;
+        while (end > i + schemeLen) {
+          const ch = str[end - 1];
+          if (trailingPunct.has(ch) || stopChars.has(ch)) {
+            end--;
+            continue;
+          }
+          if (ch === ")") {
+            const sub = str.slice(i, end);
+            if ((sub.match(/\)/g) || []).length > (sub.match(/\(/g) || []).length) {
+              end--;
+              continue;
+            }
+          }
+          if (ch === "]") {
+            const sub = str.slice(i, end);
+            if ((sub.match(/\]/g) || []).length > (sub.match(/\[/g) || []).length) {
+              end--;
+              continue;
+            }
+          }
+          break;
+        }
+        const urlPart = str.slice(i, end);
+        if (urlPart.length > schemeLen) {
+          if (i > plainStart) out += escapeHtml(str.slice(plainStart, i));
+          const hrefPart = (schemeLen === 8 ? "https://" : "http://") + urlPart.slice(schemeLen);
+          const escHref = escapeHtml(hrefPart);
+          const escDisplay = escapeHtml(urlPart);
+          out += `<a href="${escHref}" class="user-inline-link" target="_blank" rel="noopener noreferrer">${escDisplay}</a>`;
+          plainStart = end;
+          i = end;
+          continue;
+        }
+      }
+    }
+    i++;
+  }
+  if (plainStart < str.length) out += escapeHtml(str.slice(plainStart));
+  return out;
+}
+
 function renderUserTextWithSlashPills(text, slashCommands) {
   const raw = String(text || "");
   if (!raw) return "";
@@ -153,7 +299,7 @@ function renderUserTextWithSlashPills(text, slashCommands) {
       tokenEnd += trailingSpaceBeforeNewline[0].length;
     }
 
-    out += escapeHtml(raw.slice(lastIdx, slashStart));
+    out += linkifyUserPlainText(raw.slice(lastIdx, slashStart));
     const svg = renderSlashCommandIconSvg(info.name, info.icon, info.kind, 16, "user-slash-pill-icon");
     const defAttr = info.definitionPath
       ? ` data-skill-def="${escapeHtml(info.definitionPath)}" data-skill-name="${escapeHtml(info.name)}" role="button" tabindex="0"`
@@ -161,7 +307,7 @@ function renderUserTextWithSlashPills(text, slashCommands) {
     out += `<span class="user-slash-pill"${defAttr}>${svg}<span class="user-slash-pill-name">${escapeHtml(info.name)}</span></span>`;
     lastIdx = tokenEnd;
   }
-  out += escapeHtml(raw.slice(lastIdx));
+  out += linkifyUserPlainText(raw.slice(lastIdx));
   return out;
 }
 
@@ -188,29 +334,68 @@ if (typeof document !== "undefined" && !window.__mgySkillPillBound) {
   });
 }
 
-// 检测输入框末尾是否正在输入 "/xxx" 斜杠命令；若命中则返回要筛选的关键字（不含 "/"），否则返回 null。
-function trailingSlashIndex(input) {
-  if (typeof input !== "string") return -1;
-  const slashIdx = input.lastIndexOf("/");
-  if (slashIdx < 0) return -1;
-  const rest = input.slice(slashIdx + 1);
-  if (/\s/.test(rest)) return -1;
-  if (slashIdx > 0) {
-    const prev = input[slashIdx - 1];
-    if (/[A-Za-z0-9/:.~_-]/.test(prev)) return -1;
+// 检测光标处（默认末尾）是否正在输入 "/xxx" 斜杠命令；若命中则返回 { slashIndex, endIndex, query }，否则返回 null。
+// 支持空框、句尾，以及已有正文时把光标移到句首或中间补打 "/"（如 "/帮我..."、"/go帮我..."、"hello /pl world"）。
+function looksLikeUnixPathContinuation(input, cursorOffset) {
+  if (typeof input !== "string" || cursorOffset >= input.length) return false;
+  for (let i = cursorOffset; i < input.length; i++) {
+    const ch = input[i];
+    if (/\s/.test(ch)) return false;
+    if (ch === "/") return true;
   }
-  return slashIdx;
+  return false;
 }
 
-function slashQueryOf(input) {
-  const slashIdx = trailingSlashIndex(input);
-  return slashIdx < 0 ? null : input.slice(slashIdx + 1);
+function matchSlashAtCursor(input, cursorOffset) {
+  if (typeof input !== "string") return null;
+  const cursor = typeof cursorOffset === "number"
+    ? Math.max(0, Math.min(cursorOffset, input.length))
+    : input.length;
+  const prefix = input.slice(0, cursor);
+  const slashIdx = prefix.lastIndexOf("/");
+  if (slashIdx < 0) return null;
+  const query = prefix.slice(slashIdx + 1);
+  if (/\s/.test(query)) return null;
+  if (slashIdx > 0) {
+    const prev = prefix[slashIdx - 1];
+    if (/[A-Za-z0-9/:.~_-]/.test(prev)) return null;
+  }
+  if (looksLikeUnixPathContinuation(input, cursor)) return null;
+  return { slashIndex: slashIdx, endIndex: cursor, query };
 }
 
-function stripTrailingSlashQuery(input) {
-  const slashIdx = trailingSlashIndex(input);
-  if (slashIdx < 0) return input;
-  return input.slice(0, slashIdx).replace(/[ \t]+$/, "");
+function slashQueryOf(input, cursorOffset) {
+  const m = matchSlashAtCursor(input, cursorOffset);
+  return m ? m.query : null;
+}
+
+function stripSlashAtCursor(input, cursorOffset) {
+  if (typeof input !== "string") return { text: "", cursor: 0 };
+  const cursor = typeof cursorOffset === "number"
+    ? Math.max(0, Math.min(cursorOffset, input.length))
+    : input.length;
+  const m = matchSlashAtCursor(input, cursor);
+  if (!m) return { text: input, cursor };
+  const before = input.slice(0, m.slashIndex);
+  const after = input.slice(m.endIndex);
+
+  if (!after || after.startsWith("\n")) {
+    const trimmedBefore = before.replace(/[ \t]+$/, "");
+    return { text: trimmedBefore + after, cursor: trimmedBefore.length };
+  }
+  if (!before || before.endsWith("\n")) {
+    const trimmedAfter = after.replace(/^[ \t]+/, "");
+    return { text: before + trimmedAfter, cursor: before.length };
+  }
+  if (/[ \t]$/.test(before) && /^[ \t]/.test(after)) {
+    const trimmedAfter = after.replace(/^[ \t]+/, "");
+    return { text: before + trimmedAfter, cursor: before.length };
+  }
+  return { text: before + after, cursor: before.length };
+}
+
+function stripTrailingSlashQuery(input, cursorOffset) {
+  return stripSlashAtCursor(input, cursorOffset).text;
 }
 
 // 名称前缀命中优先，其次名称 / 标题 / 描述包含；保持原有顺序。
@@ -226,20 +411,39 @@ function filterSlashCommands(all, query) {
   return prefix.concat(rest);
 }
 
-function getSelectedSlashCommand() {
-  // 标签只属于选中它的那个会话：切换会话后自动失效
-  if (slashState.selected && slashState.cascadeId !== activeCascadeId) {
-    slashState.selected = null;
+function currentSlashSessionKey() {
+  if (typeof activeCascadeId !== "undefined" && activeCascadeId) return activeCascadeId;
+  if (typeof activeDraftSession !== "undefined" && activeDraftSession) return "__draft__";
+  return "";
+}
+
+function getSelectedSlashCommands() {
+  const sessionKey = currentSlashSessionKey();
+  // 标签只属于选中它们的那个会话：切换会话后自动失效
+  if (slashState.selected.length > 0 && slashState.cascadeId !== sessionKey) {
+    slashState.selected = [];
     renderSlashChip();
   }
   return slashState.selected;
 }
 
-// 发出去的 items：命令条目在前，用户文字（前面补一个空格）在后
-function buildSendItems(text) {
+function getSelectedSlashCommand() {
+  const list = getSelectedSlashCommands();
+  return list.length > 0 ? list[0] : null;
+}
+
+// 发出去的 items：有序命令条目在前（相邻命令之间补空格项防止粘连成 /cmd1/cmd2），用户文字（前面补一个空格）在后
+function buildSendItems(text, commandsOverride) {
   const items = [];
-  if (slashState.selected) {
-    items.push({ item: { slashCommand: { info: { name: slashState.selected.name } } } });
+  const cmds = Array.isArray(commandsOverride) ? commandsOverride : getSelectedSlashCommands();
+  const cleanNames = cmds
+    .map((c) => (typeof c === "string" ? c : c?.name || "").trim())
+    .filter(Boolean);
+  if (cleanNames.length > 0) {
+    cleanNames.forEach((name, idx) => {
+      if (idx > 0) items.push({ text: " " });
+      items.push({ item: { slashCommand: { info: { name } } } });
+    });
     if (text) items.push({ text: " " + text });
     return items;
   }
@@ -248,28 +452,167 @@ function buildSendItems(text) {
 }
 
 // 乐观气泡 / 队列里显示的文字
-function slashDisplayText(text) {
-  if (!slashState.selected) return text;
-  return "/" + slashState.selected.name + (text ? " " + text : "");
+function slashDisplayText(text, commandsOverride) {
+  const cmds = Array.isArray(commandsOverride) ? commandsOverride : getSelectedSlashCommands();
+  const prefix = cmds
+    .map((c) => (typeof c === "string" ? c : c?.name || "").trim())
+    .filter(Boolean)
+    .map((name) => "/" + name)
+    .join(" ");
+  if (!prefix) return text;
+  return text ? `${prefix} ${text}` : prefix;
 }
 
-function clearSelectedSlash() {
-  slashState.selected = null;
+// 把 "/teamwork /goal 请按计划执行" 循环拆成 { commands: [...], rest }（供队列编辑/立即发送还原）
+function splitLeadingSlashCommands(rawText) {
+  const text = String(rawText || "");
+  let remaining = text;
+  const matched = [];
+  const seen = new Set();
+
+  const findCommand = (token) => {
+    const fromMenu = (slashState.commands || []).find((c) => c.name === token);
+    if (fromMenu) {
+      return {
+        name: fromMenu.name,
+        title: fromMenu.title || fromMenu.name,
+        kind: fromMenu.kind || "system",
+        icon: resolveSlashCommandIcon(fromMenu.name, fromMenu.icon, fromMenu.kind),
+        definitionPath: fromMenu.definitionPath || "",
+      };
+    }
+    if (DEFAULT_SYSTEM_SLASH_ICONS[token]) {
+      return {
+        name: token,
+        title: token,
+        kind: "system",
+        icon: DEFAULT_SYSTEM_SLASH_ICONS[token],
+        definitionPath: "",
+      };
+    }
+    return null;
+  };
+
+  while (remaining.startsWith("/")) {
+    const m = remaining.match(/^\/([A-Za-z0-9_-]+)(?:$|\s+)/);
+    if (!m) break;
+    const token = m[1];
+    const cmd = findCommand(token);
+    if (!cmd) break;
+    if (!seen.has(cmd.name)) {
+      seen.add(cmd.name);
+      matched.push(cmd);
+    }
+    remaining = remaining.slice(m[0].length);
+  }
+  return { commands: matched, rest: matched.length > 0 ? remaining : text };
+}
+
+function removeSelectedSlash(name) {
+  const target = String(name || "").trim();
+  if (!target) return;
+  slashState.selected = slashState.selected.filter((c) => c.name !== target);
+  renderSlashPicker();
   renderSlashChip();
 }
 
-// 首次键入 "/" 时懒加载；已加载或正在加载时什么都不做，失败后下次键入 "/" 会重试。
-async function ensureSlashCommands() {
-  if (slashState.loaded || slashState.loading) return;
+function clearSelectedSlash() {
+  slashState.selected = [];
+  renderSlashPicker();
+  renderSlashChip();
+}
+
+function restoreSelectedSlashes(commands) {
+  const sessionKey = currentSlashSessionKey();
+  slashState.selected = Array.isArray(commands) ? commands.map((c) => ({ ...c })) : [];
+  slashState.cascadeId = sessionKey;
+  renderSlashPicker();
+  renderSlashChip();
+}
+
+function mountSlashCommandsFromWorkflow(commands) {
+  if (!Array.isArray(commands) || commands.length === 0) return;
+  const sessionKey = currentSlashSessionKey();
+  if (slashState.cascadeId !== sessionKey) {
+    slashState.selected = [];
+  }
+  for (const raw of commands) {
+    const cleanName = String(raw?.name || "").trim();
+    if (!cleanName) continue;
+    const lower = cleanName.toLowerCase();
+    const entry = {
+      name: cleanName,
+      title: raw?.title || cleanName,
+      kind: raw?.kind || "system",
+      icon: resolveSlashCommandIcon(cleanName, raw?.icon, raw?.kind || "system"),
+      definitionPath: raw?.definitionPath || "",
+    };
+    if (lower === "btw") {
+      slashState.selected = [entry];
+      break;
+    }
+    slashState.selected = slashState.selected.filter((c) => String(c.name || "").toLowerCase() !== "btw");
+    if (!slashState.selected.some((c) => String(c.name || "").toLowerCase() === lower)) {
+      slashState.selected.push(entry);
+      window.recordLocalSlashUsage?.(cleanName);
+    }
+  }
+  slashState.cascadeId = sessionKey;
+  renderSlashPicker();
+  renderSlashChip();
+}
+
+function currentSlashFetchScope() {
+  if (typeof activeCascadeId !== "undefined" && activeCascadeId) {
+    return {
+      key: "c:" + activeCascadeId,
+      query: "cascadeId=" + encodeURIComponent(activeCascadeId),
+    };
+  }
+  if (typeof activeDraftSession !== "undefined" && activeDraftSession && !activeDraftSession.isPure) {
+    const params = [];
+    if (activeDraftSession.rawId) params.push("projectId=" + encodeURIComponent(activeDraftSession.rawId));
+    if (activeDraftSession.uri) params.push("workspaceUri=" + encodeURIComponent(activeDraftSession.uri));
+    if (params.length > 0) {
+      return {
+        key: "d:" + (activeDraftSession.rawId || activeDraftSession.uri),
+        query: params.join("&"),
+      };
+    }
+  }
+  return { key: "global", query: "" };
+}
+
+// 首次键入 "/" 或切换不同节点会话时懒加载；按会话/工作区作用域缓存，避免多机 Hub 菜单错位。
+async function ensureSlashCommands(force = false) {
+  const scope = currentSlashFetchScope();
+  if (!force && slashState.cacheByScope.has(scope.key)) {
+    const cached = slashState.cacheByScope.get(scope.key);
+    if (slashState.scopeKey !== scope.key || !slashState.loaded) {
+      slashState.commands = cached;
+      slashState.scopeKey = scope.key;
+      slashState.loaded = true;
+      renderSlashPicker();
+    }
+    return;
+  }
+  if (slashState.scopeKey !== scope.key) {
+    slashState.commands = [];
+    slashState.scopeKey = scope.key;
+    slashState.loaded = false;
+  }
+  if (slashState.loading && slashState.inFlightScope === scope.key) return;
   slashState.loading = true;
+  slashState.inFlightScope = scope.key;
   renderSlashPicker();
   try {
-    const resp = await fetch("/gateway/slash-commands");
+    const url = scope.query ? `/gateway/slash-commands?${scope.query}` : "/gateway/slash-commands";
+    const resp = await fetch(url);
     if (resp.ok) {
       const data = await resp.json();
-      slashState.commands = Array.isArray(data.commands) ? data.commands : [];
-      if (!slashState.commands.some((c) => String(c.name || "").toLowerCase() === "btw")) {
-        slashState.commands.unshift({
+      const commands = Array.isArray(data.commands) ? data.commands : [];
+      if (!commands.some((c) => String(c.name || "").toLowerCase() === "btw")) {
+        commands.unshift({
           name: "btw",
           title: "旁问 (/btw)",
           kind: "system",
@@ -277,21 +620,59 @@ async function ensureSlashCommands() {
           description: "不打断主线任务地独立旁问",
         });
       }
-      slashState.loaded = true;
+      slashState.cacheByScope.set(scope.key, commands);
+      if (slashState.cacheByScope.size > 32) {
+        const oldestKey = slashState.cacheByScope.keys().next().value;
+        if (oldestKey !== undefined) slashState.cacheByScope.delete(oldestKey);
+      }
+      if (currentSlashFetchScope().key === scope.key) {
+        slashState.commands = commands;
+        slashState.scopeKey = scope.key;
+        slashState.loaded = true;
+        window.refreshNewChatLaunchpad?.();
+      }
     }
   } catch (_) {
     // 保持未加载，下次键入 "/" 重试
   } finally {
-    slashState.loading = false;
+    if (slashState.inFlightScope === scope.key) {
+      slashState.loading = false;
+      slashState.inFlightScope = "";
+    }
     renderSlashPicker();
   }
 }
 
-function slashPickerQuery() {
-  if (!activeCascadeId) return null; // 新建会话（草稿）不支持斜杠命令
+function getSlashActiveInput() {
+  if (window.Phase3?.isComposerExpanded) {
+    const exp = document.getElementById("composer-expand-textarea");
+    if (exp) return exp;
+  }
+  return document.getElementById("chat-input");
+}
+
+function slashPickerMatch() {
+  if (!currentSlashSessionKey()) return null;
   if (!isFeatureAvailable(GATEWAY_FEATURE.SLASH)) return null;
-  const input = document.getElementById("chat-input");
-  return slashQueryOf(input ? input.value : "");
+  if (slashState.isComposing) return null;
+  const input = getSlashActiveInput();
+  if (!input) return null;
+  const val = input.value || "";
+  const start = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+  const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
+  if (start !== end) return null;
+  const m = matchSlashAtCursor(val, start);
+  if (!m) {
+    slashState.dismissedSlashIdx = -1;
+    return null;
+  }
+  if (slashState.dismissedSlashIdx === m.slashIndex) return null;
+  return m;
+}
+
+function slashPickerQuery() {
+  const m = slashPickerMatch();
+  return m ? m.query : null;
 }
 
 function renderSlashPicker() {
@@ -304,6 +685,7 @@ function renderSlashPicker() {
     return;
   }
   const list = filterSlashCommands(slashState.commands, query);
+  const selectedNames = new Set(getSelectedSlashCommands().map((c) => c.name));
   box.classList.remove("hidden");
   if (list.length === 0) {
     box.innerHTML = `<div class="slash-empty">${
@@ -311,82 +693,165 @@ function renderSlashPicker() {
     }</div>`;
     return;
   }
+  const checkSvg = `<svg class="slash-item-check" width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-2 15-5-5 1.41-1.41L10 14.17l7.59-7.59L19 8l-9 9z"/></svg>`;
   box.innerHTML = list
     .map((c) => {
       const kind = c.kind === "skill" ? "技能" : "系统";
       const iconSvg = renderSlashCommandIconSvg(c.name, c.icon, c.kind, 16, "slash-item-icon");
       const desc = c.description ? `<span class="slash-item-desc">${escapeHtml(c.description)}</span>` : "";
+      const checked = selectedNames.has(c.name) ? checkSvg : "";
       return `<button type="button" class="slash-item" data-name="${escapeHtml(c.name)}">
-        <span class="slash-item-main">${iconSvg}<span class="slash-item-name">/${escapeHtml(c.name)}</span><span class="slash-item-kind">${kind}</span></span>${desc}
+        <span class="slash-item-main">${iconSvg}<span class="slash-item-name">/${escapeHtml(c.name)}</span><span class="slash-item-kind">${kind}</span>${checked}</span>${desc}
       </button>`;
     })
     .join("");
 }
 
 function renderSlashChip() {
-  const chip = document.getElementById("slash-chip");
-  if (!chip) return;
-  if (!slashState.selected) {
-    chip.classList.add("hidden");
-    chip.innerHTML = "";
+  const container = document.getElementById("slash-chip");
+  if (!container) return;
+  if (!slashState.selected || slashState.selected.length === 0) {
+    container.classList.add("hidden");
+    container.innerHTML = "";
   } else {
-    chip.classList.remove("hidden");
-    const iconSvg = renderSlashCommandIconSvg(
-      slashState.selected.name,
-      slashState.selected.icon,
-      slashState.selected.kind,
-      15,
-      "slash-chip-icon",
-    );
-    chip.innerHTML = `${iconSvg}<span class="slash-chip-name">${escapeHtml(slashState.selected.name)}</span><button type="button" class="slash-chip-clear" aria-label="移除命令">×</button>`;
+    container.classList.remove("hidden");
+    container.innerHTML = slashState.selected
+      .map((cmd) => {
+        const iconSvg = renderSlashCommandIconSvg(cmd.name, cmd.icon, cmd.kind, 15, "slash-chip-icon");
+        return `<div class="slash-chip" data-name="${escapeHtml(cmd.name)}" role="button" tabindex="0" aria-label="移除命令 ${escapeHtml(cmd.name)}">${iconSvg}<span class="slash-chip-name">${escapeHtml(cmd.name)}</span><button type="button" class="slash-chip-clear" aria-label="移除命令">×</button></div>`;
+      })
+      .join("");
   }
   const isRunning = typeof currentTrajectories !== "undefined" && currentTrajectories[activeCascadeId]?.status === "CASCADE_RUN_STATUS_RUNNING";
   if (typeof updateChatControls === "function") updateChatControls(isRunning, null, false);
+  window.Phase3?.renderSuggestedResponses?.();
 }
 
-function selectSlashCommand(name) {
-  const cmd = slashState.commands.find((c) => c.name === name);
+function selectSlashCommand(name, fallbackCmd) {
+  const cmd = slashState.commands.find((c) => c.name === name) || fallbackCmd;
   if (!cmd) return;
   if (typeof triggerHaptic === "function") triggerHaptic("light");
-  const input = document.getElementById("chat-input");
+  const input = getSlashActiveInput();
   if (input) {
-    input.value = stripTrailingSlashQuery(input.value);
-    input.style.height = "auto";
-    if (input.value) {
-      input.style.height = Math.min(input.scrollHeight, 120) + "px";
+    const val = input.value || "";
+    const cursor = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+    const stripped = stripSlashAtCursor(val, cursor);
+    input.value = stripped.text;
+    slashState.dismissedSlashIdx = -1;
+    const mainInput = document.getElementById("chat-input");
+    if (mainInput && mainInput !== input) {
+      mainInput.value = stripped.text;
+      mainInput.style.height = "auto";
+      if (mainInput.value) {
+        mainInput.style.height = Math.min(mainInput.scrollHeight, 120) + "px";
+      }
+    } else if (mainInput) {
+      mainInput.style.height = "auto";
+      if (mainInput.value) {
+        mainInput.style.height = Math.min(mainInput.scrollHeight, 120) + "px";
+      }
     }
     input.focus();
+    if (typeof input.setSelectionRange === "function") {
+      try {
+        input.setSelectionRange(stripped.cursor, stripped.cursor);
+      } catch (_) {}
+    }
+    window.Phase3?.syncExpandInputButton?.();
   }
-  if (String(cmd.name || "").toLowerCase() === "btw") {
-    slashState.selected = null;
+  const lowerName = String(cmd.name || "").toLowerCase();
+  if (lowerName === "btw") {
     renderSlashPicker();
     renderSlashChip();
     const sel = window.getSelection?.()?.toString()?.trim() || "";
     window.V233?.openBtwModal?.({ parentCascadeId: activeCascadeId, quote: sel });
     return;
   }
-  slashState.selected = {
-    name: cmd.name,
-    title: cmd.title || cmd.name,
-    kind: cmd.kind,
-    icon: resolveSlashCommandIcon(cmd.name, cmd.icon, cmd.kind),
-  };
-  slashState.cascadeId = activeCascadeId;
+  if (lowerName === "workflow" && !cmd.definitionPath) {
+    renderSlashPicker();
+    renderSlashChip();
+    if (typeof openWorkflowSheet === "function") {
+      openWorkflowSheet(false);
+    } else if (typeof window.ensureLazyFeature === "function") {
+      window.ensureLazyFeature("workflows").then((ok) => {
+        if (ok && typeof openWorkflowSheet === "function") openWorkflowSheet(false);
+      });
+    }
+    return;
+  }
+  const sessionKey = currentSlashSessionKey();
+  if (slashState.cascadeId !== sessionKey) {
+    slashState.selected = [];
+  }
+  slashState.selected = slashState.selected.filter((c) => String(c.name || "").toLowerCase() !== "btw");
+  const existingIdx = slashState.selected.findIndex((c) => c.name === cmd.name);
+  if (existingIdx >= 0) {
+    slashState.selected.splice(existingIdx, 1);
+  } else {
+    slashState.selected.push({
+      name: cmd.name,
+      title: cmd.title || cmd.name,
+      kind: cmd.kind || "system",
+      icon: resolveSlashCommandIcon(cmd.name, cmd.icon, cmd.kind),
+      definitionPath: cmd.definitionPath || "",
+    });
+    window.recordLocalSlashUsage?.(cmd.name);
+  }
+  slashState.cascadeId = sessionKey;
   renderSlashPicker();
   renderSlashChip();
 }
 
 function initSlashCommands() {
-  const input = document.getElementById("chat-input");
-  input?.addEventListener("input", () => {
+  const inputs = [
+    document.getElementById("chat-input"),
+    document.getElementById("composer-expand-textarea"),
+  ].filter(Boolean);
+  const refreshFromInput = () => {
     if (slashPickerQuery() !== null) ensureSlashCommands();
     renderSlashPicker();
+  };
+  inputs.forEach((input) => {
+    input.addEventListener("compositionstart", () => {
+      slashState.isComposing = true;
+      renderSlashPicker();
+    });
+    input.addEventListener("compositionend", () => {
+      slashState.isComposing = false;
+      refreshFromInput();
+    });
+    input.addEventListener("input", () => {
+      const val = input.value || "";
+      const cursor = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
+      if (cursor > 0 && val[cursor - 1] === "/") {
+        slashState.dismissedSlashIdx = -1;
+      }
+      refreshFromInput();
+    });
+    input.addEventListener("click", refreshFromInput);
+    input.addEventListener("keyup", (e) => {
+      if (e.key === "Escape") {
+        const m = slashPickerMatch();
+        if (m) {
+          slashState.dismissedSlashIdx = m.slashIndex;
+          renderSlashPicker();
+        }
+        return;
+      }
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Home" || e.key === "End") {
+        refreshFromInput();
+      }
+    });
   });
   document.getElementById("slash-picker")?.addEventListener("click", (e) => {
     const item = e.target.closest(".slash-item");
     if (item) selectSlashCommand(item.getAttribute("data-name"));
   });
-  document.getElementById("slash-chip")?.addEventListener("click", () => {
-    clearSelectedSlash();
+  document.getElementById("slash-chip")?.addEventListener("click", (e) => {
+    const chip = e.target.closest(".slash-chip");
+    if (chip) {
+      if (typeof triggerHaptic === "function") triggerHaptic("light");
+      removeSelectedSlash(chip.getAttribute("data-name"));
+    }
   });
 }

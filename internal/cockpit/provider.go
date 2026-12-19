@@ -1,6 +1,7 @@
 package cockpit
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,41 +10,78 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/inspector"
+	"antigravity-mobile/internal/securefile"
 )
 
 
 // QuotaMetric represents an individual quota dimension (percentage + reset time).
 type QuotaMetric struct {
-	RemainingFraction float64 `json:"remaining_fraction"`
-	RemainingPercent  float64 `json:"remaining_percent"`
-	ResetTime         string  `json:"reset_time"`
-	ResetFriendly     string  `json:"reset_friendly"`
+	RemainingFraction  float64 `json:"remaining_fraction"`
+	RemainingPercent   float64 `json:"remaining_percent"`
+	ResetTime          string  `json:"reset_time"`
+	ResetFriendly      string  `json:"reset_friendly"`
+	EstCycleUsedTokens int64   `json:"est_cycle_used_tokens,omitempty"`
+	EstRemainingTokens int64   `json:"est_remaining_tokens,omitempty"`
+	EstTotalTokens     int64   `json:"est_total_tokens,omitempty"`
+	EstReliable        bool    `json:"est_reliable,omitempty"`
+	// IsPlaceholder marks synthetic UI fallback defaults ("100% 就绪") created when a cache
+	// snapshot omits a bucket; alert evaluation and calibration must ignore it.
+	IsPlaceholder bool `json:"-"`
+	// IsCachedFallback marks a metric retained from Cockpit's stale disk cache when the
+	// live language-server overlay only succeeded partially (e.g. RetrieveUserQuotaSummary
+	// failed so weekly buckets were not returned live). Alert evaluation, calibration, and
+	// auto-switch must ignore it so stale disk values never impersonate live readings.
+	IsCachedFallback bool `json:"-"`
+	// IsStale is the client-visible JSON counterpart of IsCachedFallback so Web/iOS UI can
+	// distinguish live language-server quota readings from stale disk-cache fallbacks.
+	IsStale bool `json:"is_stale,omitempty"`
+}
+
+// BankedQuotaReset represents a banked quota reset entry reported by upstream
+// RetrieveUserQuotaSummary. Claiming is only executed upon explicit user confirmation
+// for the currently active account via POST /api/v1/cockpit/claim-banked-reset;
+// backup accounts remain read-only.
+type BankedQuotaReset struct {
+	ResetID          string   `json:"reset_id"`
+	DisplayLabel     string   `json:"display_label,omitempty"`
+	ExpireTime       string   `json:"expire_time,omitempty"`
+	Claimable        bool     `json:"claimable"`
+	IneligibleReason string   `json:"ineligible_reason,omitempty"`
+	RemainingCount   int32    `json:"remaining_count"`
+	BucketIDs        []string `json:"bucket_ids,omitempty"`
 }
 
 // AccountQuota represents an Antigravity account and its quota dimensions.
 type AccountQuota struct {
-	ID               string       `json:"id"`
-	Email            string       `json:"email"`
-	Name             string       `json:"name"`
-	SubscriptionTier string       `json:"subscription_tier,omitempty"`
-	IsCurrent        bool         `json:"is_current"`
-	Claude5h         *QuotaMetric `json:"claude_5h"`
-	ClaudeWeekly     *QuotaMetric `json:"claude_weekly"`
-	Gemini5h         *QuotaMetric `json:"gemini_5h"`
-	GeminiWeekly     *QuotaMetric `json:"gemini_weekly"`
-	Gemini4Argon     *QuotaMetric `json:"gemini_4_argon,omitempty"`
-	UpdatedAt        int64        `json:"updated_at"`
+	ID                  string             `json:"id"`
+	Email               string             `json:"email"`
+	Name                string             `json:"name"`
+	SubscriptionTier    string             `json:"subscription_tier,omitempty"`
+	OrganizationName    string             `json:"organization_name,omitempty"`
+	LicenseType         string             `json:"license_type,omitempty"`
+	IsCurrent           bool               `json:"is_current"`
+	Claude5h            *QuotaMetric       `json:"claude_5h"`
+	ClaudeWeekly        *QuotaMetric       `json:"claude_weekly"`
+	Gemini5h            *QuotaMetric       `json:"gemini_5h"`
+	GeminiWeekly        *QuotaMetric       `json:"gemini_weekly"`
+	Gemini4Argon        *QuotaMetric       `json:"gemini_4_argon,omitempty"`
+	BankedResets        []BankedQuotaReset `json:"banked_resets,omitempty"`
+	UpdatedAt           int64              `json:"updated_at"`
+	hasLiveBankedResets bool               `json:"-"`
 }
 
 // CockpitQuotaResponse is the payload returned to mobile clients.
@@ -56,6 +94,46 @@ type CockpitQuotaResponse struct {
 	Source           string `json:"source,omitempty"`
 	CockpitInstalled bool   `json:"cockpit_installed"`
 	CockpitHint      string `json:"cockpit_hint,omitempty"`
+	// ProfileIsolated marks a strict-profile live-only snapshot whose JSON encoding omits
+	// cockpit_installed so Web/iOS/Android clients neither show machine-wide Cockpit backup
+	// accounts nor display the misleading "Install Cockpit Tools" guidance banner.
+	ProfileIsolated bool `json:"-"`
+
+	// RefreshStatus reports the outcome of POST /api/v1/cockpit/refresh:
+	// "refreshed" | "in_flight" | "cooldown" | "cockpit_offline" | "no_backups".
+	RefreshStatus        string `json:"refresh_status,omitempty"`
+	CooldownRemainingSec int    `json:"cooldown_remaining_sec,omitempty"`
+	// AccountEpoch is a monotonic generation counter incremented on every account switch
+	// so clients can discard out-of-order pre-switch quota snapshots.
+	AccountEpoch uint64 `json:"account_epoch,omitempty"`
+}
+
+// MarshalJSON omits cockpit_installed in strict profile-isolated mode while keeping
+// CockpitInstalled=false in Go memory (so internal fail-closed checks stay truthful).
+func (r CockpitQuotaResponse) MarshalJSON() ([]byte, error) {
+	type alias CockpitQuotaResponse
+	if !r.ProfileIsolated {
+		return json.Marshal(alias(r))
+	}
+	return json.Marshal(struct {
+		CurrentAccount       *AccountQuota  `json:"current_account"`
+		Accounts             []AccountQuota `json:"accounts"`
+		UpdatedAt            int64          `json:"updated_at"`
+		Source               string         `json:"source,omitempty"`
+		CockpitHint          string         `json:"cockpit_hint,omitempty"`
+		RefreshStatus        string         `json:"refresh_status,omitempty"`
+		CooldownRemainingSec int            `json:"cooldown_remaining_sec,omitempty"`
+		AccountEpoch         uint64         `json:"account_epoch,omitempty"`
+	}{
+		CurrentAccount:       r.CurrentAccount,
+		Accounts:             r.Accounts,
+		UpdatedAt:            r.UpdatedAt,
+		Source:               r.Source,
+		CockpitHint:          r.CockpitHint,
+		RefreshStatus:        r.RefreshStatus,
+		CooldownRemainingSec: r.CooldownRemainingSec,
+		AccountEpoch:         r.AccountEpoch,
+	})
 }
 
 type accountsIndex struct {
@@ -73,27 +151,37 @@ type cockpitConfig struct {
 	ReportEnabled      bool   `json:"report_enabled"`
 	ReportPort         int    `json:"report_port"`
 	ReportToken        string `json:"report_token"`
-	AutoRefreshMinutes int    `json:"auto_refresh_minutes"`
+	AutoRefreshMinutes *int   `json:"auto_refresh_minutes"`
 	GlobalProxyEnabled bool   `json:"global_proxy_enabled"`
 	GlobalProxyURL     string `json:"global_proxy_url"`
 	GlobalProxyNoProxy string `json:"global_proxy_no_proxy"`
 }
 
-func getCockpitConfig() (*cockpitConfig, error) {
-	dataDir, err := GetCockpitDataDir()
-	if err != nil {
-		return nil, err
-	}
-	configFile := filepath.Join(dataDir, "config.json")
-	cfgBytes, err := os.ReadFile(configFile)
-	if err != nil {
-		return nil, err
-	}
-	var cfg cockpitConfig
-	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
-		return nil, err
-	}
+type cockpitConfigCacheEntry struct {
+	path    string
+	modTime int64
+	size    int64
+	cfg     cockpitConfig
+	valid   bool
+}
 
+var (
+	cockpitConfigCacheMu sync.RWMutex
+	cockpitConfigCache   cockpitConfigCacheEntry
+)
+
+func invalidateCockpitConfigCache() {
+	cockpitConfigCacheMu.Lock()
+	cockpitConfigCache = cockpitConfigCacheEntry{}
+	cockpitConfigCacheMu.Unlock()
+}
+
+func cloneCockpitConfigWithEnv(base cockpitConfig) *cockpitConfig {
+	cfg := base
+	if base.AutoRefreshMinutes != nil {
+		v := *base.AutoRefreshMinutes
+		cfg.AutoRefreshMinutes = &v
+	}
 	// Environment variable overrides take precedence
 	if envToken := strings.TrimSpace(os.Getenv("COCKPIT_REPORT_TOKEN")); envToken != "" {
 		cfg.ReportToken = envToken
@@ -103,7 +191,53 @@ func getCockpitConfig() (*cockpitConfig, error) {
 			cfg.ReportPort = p
 		}
 	}
-	return &cfg, nil
+	return &cfg
+}
+
+func getCockpitConfig() (*cockpitConfig, error) {
+	dataDir, err := GetCockpitDataDir()
+	if err != nil {
+		return nil, err
+	}
+	configFile := filepath.Join(dataDir, "config.json")
+	info, err := os.Stat(configFile)
+	if err != nil {
+		return nil, err
+	}
+	modTime := info.ModTime().UnixNano()
+	size := info.Size()
+
+	cockpitConfigCacheMu.RLock()
+	if cockpitConfigCache.valid &&
+		cockpitConfigCache.path == configFile &&
+		cockpitConfigCache.modTime == modTime &&
+		cockpitConfigCache.size == size {
+		cached := cockpitConfigCache.cfg
+		cockpitConfigCacheMu.RUnlock()
+		return cloneCockpitConfigWithEnv(cached), nil
+	}
+	cockpitConfigCacheMu.RUnlock()
+
+	cfgBytes, err := os.ReadFile(configFile)
+	if err != nil {
+		return nil, err
+	}
+	var cfg cockpitConfig
+	if err := json.Unmarshal(cfgBytes, &cfg); err != nil {
+		return nil, err
+	}
+	if int64(len(cfgBytes)) == size {
+		cockpitConfigCacheMu.Lock()
+		cockpitConfigCache = cockpitConfigCacheEntry{
+			path:    configFile,
+			modTime: modTime,
+			size:    size,
+			cfg:     cfg,
+			valid:   true,
+		}
+		cockpitConfigCacheMu.Unlock()
+	}
+	return cloneCockpitConfigWithEnv(cfg), nil
 }
 
 // SaveCockpitReportSettings updates report_enabled, report_port, and report_token in ~/.antigravity_cockpit/config.json
@@ -119,7 +253,7 @@ func SaveCockpitReportSettings(enabled bool, port int, token string) error {
 
 	if cfgBytes, err := os.ReadFile(configFile); err == nil {
 		existingBytes = cfgBytes
-		if err := json.Unmarshal(cfgBytes, &rawMap); err != nil {
+		if err := json.Unmarshal(cfgBytes, &rawMap); err != nil || rawMap == nil {
 			rawMap = make(map[string]any)
 		}
 	} else {
@@ -139,16 +273,54 @@ func SaveCockpitReportSettings(enabled bool, port int, token string) error {
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
-	// Backup previous config (not updatedBytes) with restricted 0600 permissions
+	// Backup previous config (not updatedBytes) with restricted owner-only permissions
 	if len(existingBytes) > 0 {
-		_ = writeFileAtomic0600(configFile+".bak", existingBytes)
+		_ = securefile.WriteFileAtomic(configFile+".bak", existingBytes)
 	}
 
-	if err := writeFileAtomic0600(configFile, updatedBytes); err != nil {
+	if err := securefile.WriteFileAtomic(configFile, updatedBytes); err != nil {
 		return fmt.Errorf("failed to write config: %w", err)
 	}
 
+	invalidateCockpitConfigCache()
 	InvalidatePortCache()
+	return nil
+}
+
+// SaveCockpitAutoRefreshMinutes updates auto_refresh_minutes in ~/.antigravity_cockpit/config.json
+// while preserving all existing fields. Setting -1 disables Cockpit Tools' background auto-refresh.
+func SaveCockpitAutoRefreshMinutes(minutes int) error {
+	dataDir, err := GetCockpitDataDir()
+	if err != nil {
+		return fmt.Errorf("failed to get cockpit data dir: %w", err)
+	}
+	configFile := filepath.Join(dataDir, "config.json")
+	var rawMap map[string]any
+	var existingBytes []byte
+
+	if cfgBytes, err := os.ReadFile(configFile); err == nil {
+		existingBytes = cfgBytes
+		if err := json.Unmarshal(cfgBytes, &rawMap); err != nil || rawMap == nil {
+			rawMap = make(map[string]any)
+		}
+	} else {
+		rawMap = make(map[string]any)
+	}
+
+	rawMap["auto_refresh_minutes"] = minutes
+
+	updatedBytes, err := json.MarshalIndent(rawMap, "", "  ")
+	if err != nil {
+		return fmt.Errorf("failed to marshal config: %w", err)
+	}
+
+	if len(existingBytes) > 0 {
+		_ = securefile.WriteFileAtomic(configFile+".bak", existingBytes)
+	}
+	if err := securefile.WriteFileAtomic(configFile, append(updatedBytes, '\n')); err != nil {
+		return fmt.Errorf("failed to write config: %w", err)
+	}
+	invalidateCockpitConfigCache()
 	return nil
 }
 
@@ -217,13 +389,38 @@ func CheckCockpitConfigStatus() CockpitConfigStatus {
 
 
 // GetAutoRefreshInterval reads the configured auto_refresh_minutes from ~/.antigravity_cockpit/config.json.
-// If not configured or invalid, returns defaultInterval.
+// When auto_refresh_minutes is explicitly configured to <= 0 (e.g. -1 to disable in Cockpit Tools),
+// returns 0 to indicate disabled instead of falling back to defaultInterval.
+// When the config file or field is missing, returns defaultInterval.
 func GetAutoRefreshInterval(defaultInterval time.Duration) time.Duration {
 	cfg, err := getCockpitConfig()
-	if err == nil && cfg.AutoRefreshMinutes > 0 {
-		return time.Duration(cfg.AutoRefreshMinutes) * time.Minute
+	if err == nil && cfg != nil && cfg.AutoRefreshMinutes != nil {
+		if *cfg.AutoRefreshMinutes <= 0 {
+			return 0
+		}
+		return time.Duration(*cfg.AutoRefreshMinutes) * time.Minute
 	}
 	return defaultInterval
+}
+
+// GetCockpitAutoRefreshMinutes returns the configured auto_refresh_minutes value and whether it was present.
+func GetCockpitAutoRefreshMinutes() (int, bool) {
+	cfg, err := getCockpitConfig()
+	if err != nil || cfg == nil || cfg.AutoRefreshMinutes == nil {
+		return 0, false
+	}
+	return *cfg.AutoRefreshMinutes, true
+}
+
+type quotaSummaryGroup struct {
+	DisplayName string `json:"displayName,omitempty"`
+	Description string `json:"description,omitempty"`
+	Buckets     []struct {
+		BucketID          string   `json:"bucketId"`
+		DisplayName       string   `json:"displayName"`
+		RemainingFraction *float64 `json:"remainingFraction"`
+		ResetTime         string   `json:"resetTime"`
+	} `json:"buckets"`
 }
 
 type cachePayload struct {
@@ -238,26 +435,607 @@ type cachePayload struct {
 			} `json:"quotaInfo"`
 		} `json:"models"`
 		QuotaSummary struct {
-			Groups []struct {
-				Buckets []struct {
-					BucketID          string   `json:"bucketId"`
-					DisplayName       string   `json:"displayName"`
-					RemainingFraction *float64 `json:"remainingFraction"`
-					ResetTime         string   `json:"resetTime"`
-				} `json:"buckets"`
-			} `json:"groups"`
+			Groups            []quotaSummaryGroup       `json:"groups"`
+			BankedResets      []quotaSummaryBankedReset `json:"bankedResets,omitempty"`
+			BankedResetsSnake []quotaSummaryBankedReset `json:"banked_resets,omitempty"`
 		} `json:"quota_summary"`
 	} `json:"payload"`
 }
 
+type quotaSummaryBankedReset struct {
+	ResetID          string   `json:"resetId"`
+	ResetIDSnake     string   `json:"reset_id,omitempty"`
+	DisplayLabel     string   `json:"displayLabel"`
+	DisplayLabelSnk  string   `json:"display_label,omitempty"`
+	ExpireTime       string   `json:"expireTime"`
+	ExpireTimeSnake  string   `json:"expire_time,omitempty"`
+	Claimable        bool     `json:"claimable"`
+	IneligibleReason string   `json:"ineligibleReason"`
+	IneligibleSnake  string   `json:"ineligible_reason,omitempty"`
+	RemainingCount   int32    `json:"remainingCount"`
+	RemainingSnake   int32    `json:"remaining_count,omitempty"`
+	BucketIDs        []string `json:"bucketIds"`
+	BucketIDsSnake   []string `json:"bucket_ids,omitempty"`
+}
+
+func normalizeBankedResetIneligibleReason(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "QUOTA_SUMMARY_BANKED_RESET_INELIGIBLE_REASON_")
+	s = strings.TrimPrefix(s, "BANKED_QUOTA_RESET_INELIGIBLE_REASON_")
+	if s == "" || s == "UNSPECIFIED" {
+		return ""
+	}
+	return s
+}
+
+// normalizeLicenseType maps upstream HasAuthTokenResponse.licenseType enum strings
+// (e.g. "LICENSE_TYPE_WORKSPACE", "LICENSE_TYPE_GE_SAAS", "LICENSE_TYPE_CLASSIC")
+// to compact uppercase identifiers ("WORKSPACE", "GE_SAAS", "CLASSIC", or "").
+func normalizeLicenseType(raw string) string {
+	s := strings.ToUpper(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "LICENSE_TYPE_")
+	if s == "" || s == "UNSPECIFIED" {
+		return ""
+	}
+	return s
+}
+
+func normalizeBankedResets(raw []quotaSummaryBankedReset) []BankedQuotaReset {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]BankedQuotaReset, 0, len(raw))
+	for _, r := range raw {
+		count := r.RemainingCount
+		if count <= 0 && r.RemainingSnake > 0 {
+			count = r.RemainingSnake
+		}
+		if count <= 0 {
+			continue
+		}
+		resetID := strings.TrimSpace(r.ResetID)
+		if resetID == "" {
+			resetID = strings.TrimSpace(r.ResetIDSnake)
+		}
+		label := strings.TrimSpace(r.DisplayLabel)
+		if label == "" {
+			label = strings.TrimSpace(r.DisplayLabelSnk)
+		}
+		expire := strings.TrimSpace(r.ExpireTime)
+		if expire == "" {
+			expire = strings.TrimSpace(r.ExpireTimeSnake)
+		}
+		reasonRaw := strings.TrimSpace(r.IneligibleReason)
+		if reasonRaw == "" {
+			reasonRaw = strings.TrimSpace(r.IneligibleSnake)
+		}
+		reason := ""
+		if !r.Claimable {
+			reason = normalizeBankedResetIneligibleReason(reasonRaw)
+		}
+		rawBuckets := r.BucketIDs
+		if len(rawBuckets) == 0 {
+			rawBuckets = r.BucketIDsSnake
+		}
+		var buckets []string
+		seen := make(map[string]struct{}, len(rawBuckets))
+		for _, bid := range rawBuckets {
+			bid = strings.TrimSpace(bid)
+			if bid == "" {
+				continue
+			}
+			if _, ok := seen[bid]; ok {
+				continue
+			}
+			seen[bid] = struct{}{}
+			buckets = append(buckets, bid)
+		}
+		if resetID == "" {
+			resetID = fmt.Sprintf("reset-%d", len(out)+1)
+		}
+		out = append(out, BankedQuotaReset{
+			ResetID:          resetID,
+			DisplayLabel:     label,
+			ExpireTime:       expire,
+			Claimable:        r.Claimable,
+			IneligibleReason: reason,
+			RemainingCount:   count,
+			BucketIDs:        buckets,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+type storedQuotaSummaryWindow struct {
+	ID               string   `json:"id"`
+	Period           string   `json:"period"`
+	Percentage       *float64 `json:"percentage"`
+	ResetTime        string   `json:"reset_time"`
+	SummaryExhausted *bool    `json:"summary_exhausted,omitempty"`
+}
+
+type storedQuotaSummaryGroup struct {
+	ID      string                     `json:"id"`
+	Name    string                     `json:"name"`
+	Models  []string                   `json:"models,omitempty"`
+	Windows []storedQuotaSummaryWindow `json:"windows"`
+}
+
+type storedAccountModelQuota struct {
+	Name             string   `json:"name"`
+	DisplayName      string   `json:"display_name"`
+	Percentage       *float64 `json:"percentage"`
+	ResetTime        string   `json:"reset_time"`
+	SummaryExhausted *bool    `json:"summary_exhausted,omitempty"`
+}
+
 type storedAccountQuota struct {
-	SubscriptionTier string `json:"subscription_tier"`
-	Models           []struct {
-		Name        string `json:"name"`
-		DisplayName string `json:"display_name"`
-		Percentage  *int   `json:"percentage"`
-		ResetTime   string `json:"reset_time"`
-	} `json:"models"`
+	SubscriptionTier      string                    `json:"subscription_tier"`
+	TierID                string                    `json:"tier_id"`
+	IsForbidden           bool                      `json:"is_forbidden"`
+	LastUpdated           int64                     `json:"last_updated"`
+	QuotaSummaryUpdatedAt int64                     `json:"quota_summary_updated_at"`
+	QuotaSummaryStale     bool                      `json:"quota_summary_stale"`
+	QuotaDataStale        bool                      `json:"quota_data_stale"`
+	QueriedWithAgy        *bool                     `json:"queried_with_agy,omitempty"`
+	QuotaSummaryGroups    []storedQuotaSummaryGroup `json:"quota_summary_groups,omitempty"`
+	Models                []storedAccountModelQuota `json:"models"`
+}
+
+type quotaBucketKind uint8
+
+const (
+	bucketUnknown quotaBucketKind = iota
+	bucketGemini5h
+	bucketGeminiWeekly
+	bucketClaude5h
+	bucketClaudeWeekly
+)
+
+func classifyQuotaBucket(rawID, groupID, period string) quotaBucketKind {
+	switch strings.ToLower(strings.TrimSpace(rawID)) {
+	case "gemini-5h", "gemini_5h", "gemini:5h":
+		return bucketGemini5h
+	case "gemini-weekly", "gemini_weekly", "gemini:weekly":
+		return bucketGeminiWeekly
+	case "3p-5h", "3p_5h", "3p:5h", "claude-5h", "claude_5h", "claude:5h":
+		return bucketClaude5h
+	case "3p-weekly", "3p_weekly", "3p:weekly", "claude-weekly", "claude_weekly", "claude:weekly":
+		return bucketClaudeWeekly
+	}
+	g := strings.ToLower(strings.TrimSpace(groupID))
+	p := strings.ToLower(strings.TrimSpace(period))
+	switch {
+	case g == "gemini" && p == "5h":
+		return bucketGemini5h
+	case g == "gemini" && p == "weekly":
+		return bucketGeminiWeekly
+	case (g == "claude" || g == "3p") && p == "5h":
+		return bucketClaude5h
+	case (g == "claude" || g == "3p") && p == "weekly":
+		return bucketClaudeWeekly
+	}
+	return bucketUnknown
+}
+
+func isDisabledModelKey(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return lower == "" || strings.HasSuffix(lower, "-disabled") || strings.HasSuffix(lower, "_disabled")
+}
+
+func storedPercentFraction(pct *float64, summaryExhausted *bool) *float64 {
+	if pct != nil {
+		f := *pct / 100.0
+		return &f
+	}
+	if summaryExhausted != nil && *summaryExhausted {
+		zero := 0.0
+		return &zero
+	}
+	return nil
+}
+
+func storedQuotaUpdatedAt(sq *storedAccountQuota) time.Time {
+	if sq == nil {
+		return time.Time{}
+	}
+	tLast := parseCacheUpdatedAt(sq.LastUpdated)
+	tSummary := parseCacheUpdatedAt(sq.QuotaSummaryUpdatedAt)
+	if tSummary.After(tLast) {
+		return tSummary
+	}
+	return tLast
+}
+
+func storedQuotaSubscriptionTier(sq *storedAccountQuota) string {
+	if sq == nil {
+		return ""
+	}
+	if tier := normalizeSubscriptionTier(sq.SubscriptionTier); tier != "" {
+		return tier
+	}
+	return normalizeSubscriptionTier(sq.TierID)
+}
+
+func hasStoredQuotaData(sq *storedAccountQuota) bool {
+	if sq == nil {
+		return false
+	}
+	for _, g := range sq.QuotaSummaryGroups {
+		for _, w := range g.Windows {
+			if storedPercentFraction(w.Percentage, w.SummaryExhausted) != nil {
+				return true
+			}
+		}
+	}
+	for _, m := range sq.Models {
+		if storedPercentFraction(m.Percentage, m.SummaryExhausted) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+type parsedQuotaSnapshot struct {
+	updatedAt                time.Time
+	updatedAtMs              int64
+	gemini5h                 *QuotaMetric
+	geminiWeekly             *QuotaMetric
+	claude5h                 *QuotaMetric
+	claudeWeekly             *QuotaMetric
+	gemini4Argon             *QuotaMetric
+	bankedResets             []BankedQuotaReset
+	hasDedicatedArgonBucket  bool
+	argonMergedInGeminiGroup bool
+	hasModels                bool
+	hasAnyQuotaData          bool
+}
+
+var (
+	preferredClaudeModelKeys = []string{
+		"claude-opus-5-5-high", "claude-sonnet-5-5-high",
+		"claude-opus-5.5-(high)", "claude-sonnet-5.5-(high)",
+		"claude-opus-4-6-thinking", "claude-sonnet-4-6",
+	}
+	preferredGeminiWeeklyModelKeys = []string{
+		"gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-(high)",
+		"gemini-4-carbon-high", "gemini-4-carbon-(high)",
+		"gemini-3.8-flash-high", "gemini-3.8-flash-medium",
+		"gemini-3-flash", "gemini-2.5-pro",
+	}
+	preferredGemini5hModelKeys = []string{
+		"gemini-4-neon-high", "gemini-4-neon-(high)",
+		"gemini-4-carbon-high", "gemini-4-carbon-(high)",
+		"gemini-4-hydrogen-high", "gemini-4-hydrogen-(high)",
+		"gemini-3.8-flash-high", "gemini-2.5-pro",
+	}
+	preferredArgonModelKeys = []string{
+		"gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low", "gemini-4-argon",
+		"gemini-4-argon-(high)", "gemini-4-argon-(medium)",
+	}
+)
+
+func finalizeParsedQuotaSnapshot(snap *parsedQuotaSnapshot) {
+	if snap == nil {
+		return
+	}
+	tmp := AccountQuota{
+		Gemini5h:     snap.gemini5h,
+		GeminiWeekly: snap.geminiWeekly,
+		Gemini4Argon: snap.gemini4Argon,
+	}
+	if isArgonMergedIntoGemini(&tmp, snap.hasDedicatedArgonBucket, snap.argonMergedInGeminiGroup) {
+		snap.gemini4Argon = nil
+	}
+}
+
+func parseCachePayloadSnapshot(cp cachePayload, isFree bool) parsedQuotaSnapshot {
+	var snap parsedQuotaSnapshot
+	if ts := parseCacheUpdatedAt(cp.UpdatedAt); !ts.IsZero() {
+		snap.updatedAt = ts
+		snap.updatedAtMs = ts.UnixMilli()
+	}
+	snap.hasModels = len(cp.Payload.Models) > 0
+
+	// 1. Structured QuotaSummary buckets first.
+	for _, g := range cp.Payload.QuotaSummary.Groups {
+		groupHasGemini := false
+		for _, b := range g.Buckets {
+			switch classifyQuotaBucket(b.BucketID, "", "") {
+			case bucketGemini5h:
+				groupHasGemini = true
+				if !isFree && b.RemainingFraction != nil {
+					snap.gemini5h = makeMetric(b.RemainingFraction, b.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketGeminiWeekly:
+				groupHasGemini = true
+				if b.RemainingFraction != nil {
+					snap.geminiWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketClaude5h:
+				if !isFree && b.RemainingFraction != nil {
+					snap.claude5h = makeMetric(b.RemainingFraction, b.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketClaudeWeekly:
+				if b.RemainingFraction != nil {
+					snap.claudeWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			default:
+				if snap.gemini4Argon == nil && isArgonModelOrBucket(b.BucketID) && b.RemainingFraction != nil {
+					snap.gemini4Argon = makeMetric(b.RemainingFraction, b.ResetTime)
+					snap.hasDedicatedArgonBucket = true
+					snap.hasAnyQuotaData = true
+				}
+			}
+		}
+		if groupHasGemini && groupMentionsArgon(g.DisplayName, g.Description) {
+			snap.argonMergedInGeminiGroup = true
+		}
+	}
+	if len(cp.Payload.QuotaSummary.BankedResets) > 0 {
+		snap.bankedResets = normalizeBankedResets(cp.Payload.QuotaSummary.BankedResets)
+	} else if len(cp.Payload.QuotaSummary.BankedResetsSnake) > 0 {
+		snap.bankedResets = normalizeBankedResets(cp.Payload.QuotaSummary.BankedResetsSnake)
+	}
+
+	// 2. Fallback to model-level quotaInfo if base buckets were not populated.
+	pickModelByKeys := func(keys []string) *QuotaMetric {
+		for _, k := range keys {
+			if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
+				return makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
+			}
+		}
+		return nil
+	}
+	pickModelMatching := func(match func(lowerKey string) bool) *QuotaMetric {
+		for k, m := range cp.Payload.Models {
+			if m.QuotaInfo.RemainingFraction == nil || isDisabledModelKey(k) || classifyQuotaBucket(k, "", "") != bucketUnknown {
+				continue
+			}
+			if match(strings.ToLower(k)) {
+				return makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
+			}
+		}
+		return nil
+	}
+
+	if isFree {
+		// Free accounts strictly only have Weekly quotas, no 5h rolling window.
+		snap.claude5h = nil
+		snap.gemini5h = nil
+		if snap.claudeWeekly == nil {
+			if m := pickModelByKeys(preferredClaudeModelKeys); m != nil {
+				snap.claudeWeekly = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "claude") || strings.Contains(lk, "gpt") }); m != nil {
+				snap.claudeWeekly = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+		if snap.geminiWeekly == nil {
+			if m := pickModelByKeys(preferredGeminiWeeklyModelKeys); m != nil {
+				snap.geminiWeekly = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "gemini") && !isArgonModelOrBucket(lk) }); m != nil {
+				snap.geminiWeekly = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+	} else {
+		if snap.claude5h == nil {
+			if m := pickModelByKeys(preferredClaudeModelKeys); m != nil {
+				snap.claude5h = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "claude") || strings.Contains(lk, "gpt") }); m != nil {
+				snap.claude5h = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+		if snap.gemini5h == nil {
+			if m := pickModelByKeys(preferredGemini5hModelKeys); m != nil {
+				snap.gemini5h = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "gemini") && !isArgonModelOrBucket(lk) }); m != nil {
+				snap.gemini5h = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+	}
+
+	if !snap.argonMergedInGeminiGroup && snap.gemini4Argon == nil && len(cp.Payload.Models) > 0 {
+		if m := pickModelByKeys(preferredArgonModelKeys); m != nil {
+			snap.gemini4Argon = m
+			snap.hasAnyQuotaData = true
+		} else if m := pickModelMatching(isArgonModelOrBucket); m != nil {
+			snap.gemini4Argon = m
+			snap.hasAnyQuotaData = true
+		}
+	}
+
+	finalizeParsedQuotaSnapshot(&snap)
+	return snap
+}
+
+func parseStoredQuotaSnapshot(sq *storedAccountQuota, isFree bool) parsedQuotaSnapshot {
+	var snap parsedQuotaSnapshot
+	if sq == nil {
+		return snap
+	}
+	if ts := storedQuotaUpdatedAt(sq); !ts.IsZero() {
+		snap.updatedAt = ts
+		snap.updatedAtMs = ts.UnixMilli()
+	}
+
+	// 1. Cockpit Tools v1.5+ authoritative quota_summary_groups (covers both agy CLI and fallback API).
+	for _, g := range sq.QuotaSummaryGroups {
+		groupHasGemini := false
+		for _, w := range g.Windows {
+			frac := storedPercentFraction(w.Percentage, w.SummaryExhausted)
+			if frac == nil {
+				continue
+			}
+			switch classifyQuotaBucket(w.ID, g.ID, w.Period) {
+			case bucketGemini5h:
+				groupHasGemini = true
+				if !isFree {
+					snap.gemini5h = makeMetric(frac, w.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketGeminiWeekly:
+				groupHasGemini = true
+				snap.geminiWeekly = makeMetric(frac, w.ResetTime)
+				snap.hasAnyQuotaData = true
+			case bucketClaude5h:
+				if !isFree {
+					snap.claude5h = makeMetric(frac, w.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketClaudeWeekly:
+				snap.claudeWeekly = makeMetric(frac, w.ResetTime)
+				snap.hasAnyQuotaData = true
+			default:
+				if snap.gemini4Argon == nil && isArgonModelOrBucket(w.ID) {
+					snap.gemini4Argon = makeMetric(frac, w.ResetTime)
+					snap.hasDedicatedArgonBucket = true
+					snap.hasAnyQuotaData = true
+				}
+			}
+		}
+		if groupHasGemini && groupMentionsArgon(g.Name, strings.Join(g.Models, ", ")) {
+			snap.argonMergedInGeminiGroup = true
+		}
+	}
+
+	// 2. Synthetic bucket entries in models[] (e.g. gemini-5h, gemini-weekly, 3p-5h, 3p-weekly)
+	// plus index non-bucket models for fallback.
+	modelByLower := make(map[string]storedAccountModelQuota, len(sq.Models))
+	nonBucketModels := make([]storedAccountModelQuota, 0, len(sq.Models))
+	for _, m := range sq.Models {
+		frac := storedPercentFraction(m.Percentage, m.SummaryExhausted)
+		if frac == nil {
+			continue
+		}
+		if kind := classifyQuotaBucket(m.Name, "", ""); kind != bucketUnknown {
+			switch kind {
+			case bucketGemini5h:
+				if !isFree && snap.gemini5h == nil {
+					snap.gemini5h = makeMetric(frac, m.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketGeminiWeekly:
+				if snap.geminiWeekly == nil {
+					snap.geminiWeekly = makeMetric(frac, m.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketClaude5h:
+				if !isFree && snap.claude5h == nil {
+					snap.claude5h = makeMetric(frac, m.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			case bucketClaudeWeekly:
+				if snap.claudeWeekly == nil {
+					snap.claudeWeekly = makeMetric(frac, m.ResetTime)
+					snap.hasAnyQuotaData = true
+				}
+			}
+			continue
+		}
+		if isDisabledModelKey(m.Name) {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(m.Name))
+		if _, exists := modelByLower[lk]; !exists {
+			modelByLower[lk] = m
+		}
+		nonBucketModels = append(nonBucketModels, m)
+		snap.hasModels = true
+	}
+
+	// 3. Model-level fallback (essential for FREE accounts where quota_summary_groups is absent).
+	pickModelByKeys := func(keys []string) *QuotaMetric {
+		for _, k := range keys {
+			if m, ok := modelByLower[k]; ok {
+				if frac := storedPercentFraction(m.Percentage, m.SummaryExhausted); frac != nil {
+					return makeMetric(frac, m.ResetTime)
+				}
+			}
+		}
+		return nil
+	}
+	pickModelMatching := func(match func(lowerName string) bool) *QuotaMetric {
+		for _, m := range nonBucketModels {
+			lk := strings.ToLower(strings.TrimSpace(m.Name))
+			if !match(lk) {
+				continue
+			}
+			if frac := storedPercentFraction(m.Percentage, m.SummaryExhausted); frac != nil {
+				return makeMetric(frac, m.ResetTime)
+			}
+		}
+		return nil
+	}
+
+	if isFree {
+		snap.claude5h = nil
+		snap.gemini5h = nil
+		if snap.claudeWeekly == nil {
+			if m := pickModelByKeys(preferredClaudeModelKeys); m != nil {
+				snap.claudeWeekly = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "claude") || strings.Contains(lk, "gpt") }); m != nil {
+				snap.claudeWeekly = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+		if snap.geminiWeekly == nil {
+			if m := pickModelByKeys(preferredGeminiWeeklyModelKeys); m != nil {
+				snap.geminiWeekly = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "gemini") && !isArgonModelOrBucket(lk) }); m != nil {
+				snap.geminiWeekly = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+	} else {
+		if snap.claude5h == nil {
+			if m := pickModelByKeys(preferredClaudeModelKeys); m != nil {
+				snap.claude5h = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "claude") || strings.Contains(lk, "gpt") }); m != nil {
+				snap.claude5h = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+		if snap.gemini5h == nil {
+			if m := pickModelByKeys(preferredGemini5hModelKeys); m != nil {
+				snap.gemini5h = m
+				snap.hasAnyQuotaData = true
+			} else if m := pickModelMatching(func(lk string) bool { return strings.Contains(lk, "gemini") && !isArgonModelOrBucket(lk) }); m != nil {
+				snap.gemini5h = m
+				snap.hasAnyQuotaData = true
+			}
+		}
+	}
+
+	if !snap.argonMergedInGeminiGroup && snap.gemini4Argon == nil && len(nonBucketModels) > 0 {
+		if m := pickModelByKeys(preferredArgonModelKeys); m != nil {
+			snap.gemini4Argon = m
+			snap.hasAnyQuotaData = true
+		} else if m := pickModelMatching(isArgonModelOrBucket); m != nil {
+			snap.gemini4Argon = m
+			snap.hasAnyQuotaData = true
+		}
+	}
+
+	finalizeParsedQuotaSnapshot(&snap)
+	return snap
 }
 
 func extractStoredAccountQuota(raw any) *storedAccountQuota {
@@ -275,8 +1053,16 @@ func extractStoredAccountQuota(raw any) *storedAccountQuota {
 	return &sq
 }
 
+// NormalizeSubscriptionTier maps raw Antigravity / Cockpit tier strings
+// (e.g. "g1-ultra-tier", "g1-pro-tier", "enterprise-tier", "free-tier") to
+// "ULTRA", "ENTERPRISE", "TEAMS", "PRO", "FREE", or "".
+func NormalizeSubscriptionTier(raw string) string {
+	return normalizeSubscriptionTier(raw)
+}
+
 // normalizeSubscriptionTier maps Cockpit Tools' raw subscription_tier string
-// (e.g. "g1-ultra-tier", "g1-pro-tier", "free-tier") to "ULTRA", "PRO", "FREE", or "".
+// (e.g. "g1-ultra-tier", "g1-pro-tier", "enterprise-tier", "free-tier") to
+// "ULTRA", "ENTERPRISE", "TEAMS", "PRO", "FREE", or "".
 func normalizeSubscriptionTier(raw string) string {
 	t := strings.ToLower(strings.TrimSpace(raw))
 	if t == "" || t == "unknown" {
@@ -285,21 +1071,30 @@ func normalizeSubscriptionTier(raw string) string {
 	if strings.Contains(t, "ultra") {
 		return "ULTRA"
 	}
+	if strings.Contains(t, "enterprise") {
+		return "ENTERPRISE"
+	}
+	if strings.Contains(t, "team") || strings.Contains(t, "workspace") || strings.Contains(t, "business") {
+		return "TEAMS"
+	}
 	if strings.Contains(t, "pro") {
 		return "PRO"
 	}
-	return "FREE"
+	if strings.Contains(t, "free") || strings.Contains(t, "standard") || strings.Contains(t, "hobby") {
+		return "FREE"
+	}
+	return ""
 }
 
 // accountTierSortRank orders backup accounts by subscription tier:
-// ULTRA first (0), PRO/other paid or unknown tiers in the middle (1), FREE last (2).
+// ULTRA first (0), ENTERPRISE/TEAMS/PRO/other paid or unknown tiers in the middle (1), FREE last (2).
 // Stable sorting preserves the original Cockpit index order within each tier group.
 func accountTierSortRank(a AccountQuota) int {
 	tier := strings.ToUpper(strings.TrimSpace(a.SubscriptionTier))
 	switch {
 	case strings.Contains(tier, "ULTRA"):
 		return 0
-	case strings.Contains(tier, "PRO"):
+	case strings.Contains(tier, "ENTERPRISE"), strings.Contains(tier, "TEAM"), strings.Contains(tier, "PRO"):
 		return 1
 	case strings.Contains(tier, "FREE"):
 		return 2
@@ -318,12 +1113,113 @@ func isArgonModelOrBucket(id string) bool {
 	return strings.Contains(lower, "argon")
 }
 
-var (
-	refreshMutex       sync.Mutex
-	isRefreshing       bool
-	refreshDone        chan struct{}
-	lastRefreshAttempt time.Time
+func groupMentionsArgon(displayName, description string) bool {
+	return strings.Contains(strings.ToLower(displayName), "argon") ||
+		strings.Contains(strings.ToLower(description), "argon")
+}
+
+// isQuotaMetricMirrored reports whether candidate (e.g. model-level Gemini 4 Argon) is
+// simply mirroring another bucket (e.g. Gemini 5h / Gemini Weekly) after upstream folded
+// the standalone Argon pool into the main Gemini pool. Allows ±0.5% fraction rounding and
+// ±60s resetTime jitter between group-level and model-level fields.
+func isQuotaMetricMirrored(candidate, ref *QuotaMetric) bool {
+	if candidate == nil || ref == nil {
+		return false
+	}
+	if math.Abs(candidate.RemainingFraction-ref.RemainingFraction) > 0.005 {
+		return false
+	}
+	tA, errA := time.Parse(time.RFC3339, strings.TrimSpace(candidate.ResetTime))
+	tB, errB := time.Parse(time.RFC3339, strings.TrimSpace(ref.ResetTime))
+	if errA != nil || errB != nil {
+		return false
+	}
+	diff := tA.Sub(tB)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 60*time.Second
+}
+
+func isArgonMergedIntoGemini(acc *AccountQuota, hasDedicatedArgonBucket, argonMergedInGeminiGroup bool) bool {
+	if acc == nil || acc.Gemini4Argon == nil || hasDedicatedArgonBucket {
+		return false
+	}
+	if argonMergedInGeminiGroup {
+		return true
+	}
+	return isQuotaMetricMirrored(acc.Gemini4Argon, acc.Gemini5h) ||
+		isQuotaMetricMirrored(acc.Gemini4Argon, acc.GeminiWeekly)
+}
+
+// RefreshMode controls whether a backup quota refresh is triggered manually by user action
+// or lazily when opening the quota sheet (subject to cooldown).
+type RefreshMode string
+
+const (
+	RefreshModeManual RefreshMode = "manual"
+	RefreshModeLazy   RefreshMode = "lazy"
+
+	RefreshStatusRefreshed      = "refreshed"
+	RefreshStatusInFlight       = "in_flight"
+	RefreshStatusCooldown       = "cooldown"
+	RefreshStatusCockpitOffline = "cockpit_offline"
+	RefreshStatusNoBackups      = "no_backups"
+
+	DefaultLazyRefreshCooldown = 10 * time.Minute
 )
+
+// RefreshOutcome summarizes the result of a backup quota refresh request.
+type RefreshOutcome struct {
+	Status               string
+	CooldownRemainingSec int
+	Err                  error
+}
+
+// ParseRefreshMode normalizes a query parameter into RefreshModeLazy or RefreshModeManual.
+func ParseRefreshMode(raw string) RefreshMode {
+	if strings.EqualFold(strings.TrimSpace(raw), string(RefreshModeLazy)) {
+		return RefreshModeLazy
+	}
+	return RefreshModeManual
+}
+
+// GetLazyRefreshCooldown returns the cooldown interval for lazy quota sheet opens.
+// Defaults to 10 minutes; override via COCKPIT_LAZY_REFRESH_COOLDOWN_SEC (0 disables cooldown).
+func GetLazyRefreshCooldown() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("COCKPIT_LAZY_REFRESH_COOLDOWN_SEC"))
+	if raw == "" {
+		return DefaultLazyRefreshCooldown
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil || sec < 0 {
+		return DefaultLazyRefreshCooldown
+	}
+	return time.Duration(sec) * time.Second
+}
+
+var (
+	refreshMutex          sync.Mutex
+	isRefreshing          bool
+	refreshDone           chan struct{}
+	lastRefreshStatus     string
+	lastRefreshAttempt    time.Time
+	lastBackupRefreshAt   time.Time
+	refreshWaitTimeout    = 10 * time.Second
+	manualRefreshDebounce = 5 * time.Second
+	cockpitNowFunc        = time.Now
+)
+
+// ResetRefreshStateForTest clears in-memory refresh/cooldown tracking for isolated unit tests.
+func ResetRefreshStateForTest() {
+	refreshMutex.Lock()
+	isRefreshing = false
+	refreshDone = nil
+	lastRefreshStatus = ""
+	lastRefreshAttempt = time.Time{}
+	lastBackupRefreshAt = time.Time{}
+	refreshMutex.Unlock()
+}
 
 // GetCockpitDataDir returns the path to Cockpit Tools data directory.
 // Resolution order aligns with official Cockpit Tools:
@@ -417,22 +1313,43 @@ func makeMetric(fraction *float64, resetTime string) *QuotaMetric {
 	if val > 1 {
 		val = 1
 	}
+	resetTime = strings.TrimSpace(resetTime)
+	friendly := formatResetFriendly(resetTime)
+	// Upstream retrieveUserQuotaSummary omits resetTime for full (100%) rolling
+	// windows when no active countdown has started (e.g. ULTRA 3p-5h replenished
+	// to 100% while 3p-weekly is partially used). Treat full + empty resetTime
+	// as ready rather than unknown.
+	if resetTime == "" && val >= 1.0 {
+		friendly = "已就绪"
+	}
 	return &QuotaMetric{
 		RemainingFraction: val,
 		RemainingPercent:  float64(int(val*1000+0.5)) / 10.0,
 		ResetTime:         resetTime,
-		ResetFriendly:     formatResetFriendly(resetTime),
+		ResetFriendly:     friendly,
+	}
+}
+
+func placeholderReadyMetric() *QuotaMetric {
+	return &QuotaMetric{
+		RemainingFraction: 1.0,
+		RemainingPercent:  100,
+		ResetFriendly:     "就绪",
+		IsPlaceholder:     true,
 	}
 }
 
 type quotaCacheEntry struct {
 	data      *CockpitQuotaResponse
+	epoch     uint64
 	expiresAt time.Time
 }
 
 type decryptedQuotaCacheEntry struct {
-	modTime int64
-	quota   *storedAccountQuota
+	modTime  int64
+	size     int64
+	quota    *storedAccountQuota
+	disabled bool
 }
 
 type rawQuotaFileCacheEntry struct {
@@ -442,6 +1359,8 @@ type rawQuotaFileCacheEntry struct {
 }
 
 var (
+	accountEpoch        atomic.Uint64
+	quotaCacheGen       atomic.Uint64
 	quotaCacheMu        sync.RWMutex
 	quotaCacheByEmail   = make(map[string]*quotaCacheEntry)
 	decryptedQuotaCache = make(map[string]decryptedQuotaCacheEntry)
@@ -449,14 +1368,69 @@ var (
 	quotaCacheTTL       = 3 * time.Second
 )
 
+func init() {
+	accountEpoch.Store(1)
+	quotaCacheGen.Store(1)
+}
+
+// CurrentAccountEpoch returns the current monotonic account generation counter.
+func CurrentAccountEpoch() uint64 {
+	if v := accountEpoch.Load(); v > 0 {
+		return v
+	}
+	return 1
+}
+
+// QuotaCacheGeneration returns a monotonic generation counter incremented whenever
+// InvalidateQuotaCache or BumpAccountEpoch is called so external callers (such as
+// gateway live-quota TTL caches) stay strictly coherent with cache invalidation.
+func QuotaCacheGeneration() uint64 {
+	if v := quotaCacheGen.Load(); v > 0 {
+		return v
+	}
+	return 1
+}
+
+// BumpAccountEpoch increments the monotonic account generation counter so any in-flight
+// quota reads from the previous account cannot write stale snapshots into quotaCacheByEmail.
+func BumpAccountEpoch() uint64 {
+	quotaCacheGen.Add(1)
+	return accountEpoch.Add(1)
+}
+
+// writeQuotaCacheIfEpoch stores resp into quotaCacheByEmail ONLY if the active AccountEpoch
+// still matches startEpoch, preventing concurrent pre-switch reads from poisoning the new epoch.
+func writeQuotaCacheIfEpoch(emailKey string, startEpoch uint64, resp *CockpitQuotaResponse, ttl time.Duration) bool {
+	if resp == nil {
+		return false
+	}
+	quotaCacheMu.Lock()
+	defer quotaCacheMu.Unlock()
+	if CurrentAccountEpoch() != startEpoch {
+		return false
+	}
+	if len(quotaCacheByEmail) > 16 {
+		quotaCacheByEmail = make(map[string]*quotaCacheEntry)
+	}
+	quotaCacheByEmail[emailKey] = &quotaCacheEntry{
+		data:      resp,
+		epoch:     startEpoch,
+		expiresAt: time.Now().Add(ttl),
+	}
+	return true
+}
+
 // InvalidateQuotaCache clears the memory cache of quota information.
 func InvalidateQuotaCache() {
+	quotaCacheGen.Add(1)
 	quotaCacheMu.Lock()
 	quotaCacheByEmail = make(map[string]*quotaCacheEntry)
 	decryptedQuotaCache = make(map[string]decryptedQuotaCacheEntry)
 	rawQuotaFileCache = make(map[string]rawQuotaFileCacheEntry)
 	quotaCacheMu.Unlock()
+	invalidateCockpitConfigCache()
 	invalidateModernAccountIndexCache()
+	invalidatePowerToolsStoreCache()
 }
 
 func loadCachedQuotaPayloadFile(cachePath string) (cachePayload, bool) {
@@ -498,23 +1472,32 @@ func loadCachedQuotaPayloadFile(cachePath string) (cachePayload, bool) {
 }
 
 func getCachedStoredAccountQuota(dataDir, accountID string) *storedAccountQuota {
+	sq, _, _ := getCachedStoredAccountQuotaAndDisabled(dataDir, accountID)
+	return sq
+}
+
+func getCachedStoredAccountQuotaAndDisabled(dataDir, accountID string) (*storedAccountQuota, bool, bool) {
+	if !isSafeAccountFileID(accountID) {
+		return nil, false, false
+	}
 	accountFilePath := filepath.Join(dataDir, "accounts", accountID+".json")
 	fi, err := os.Stat(accountFilePath)
 	if err != nil || fi.IsDir() {
-		return nil
+		return nil, false, false
 	}
 	mtime := fi.ModTime().UnixNano()
+	sz := fi.Size()
 
 	quotaCacheMu.RLock()
-	if cached, ok := decryptedQuotaCache[accountID]; ok && cached.modTime == mtime {
+	if cached, ok := decryptedQuotaCache[accountFilePath]; ok && cached.modTime == mtime && cached.size == sz {
 		quotaCacheMu.RUnlock()
-		return cached.quota
+		return cached.quota, cached.disabled, true
 	}
 	quotaCacheMu.RUnlock()
 
 	detail, dErr := DecryptAccountByExactID(accountID)
 	if dErr != nil || detail == nil {
-		return nil
+		return nil, false, false
 	}
 	sq := extractStoredAccountQuota(detail.Quota)
 
@@ -522,25 +1505,36 @@ func getCachedStoredAccountQuota(dataDir, accountID string) *storedAccountQuota 
 	if len(decryptedQuotaCache) > 64 {
 		decryptedQuotaCache = make(map[string]decryptedQuotaCacheEntry)
 	}
-	decryptedQuotaCache[accountID] = decryptedQuotaCacheEntry{
-		modTime: mtime,
-		quota:   sq,
+	decryptedQuotaCache[accountFilePath] = decryptedQuotaCacheEntry{
+		modTime:  mtime,
+		size:     sz,
+		quota:    sq,
+		disabled: detail.Disabled,
 	}
 	quotaCacheMu.Unlock()
-	return sq
+	return sq, detail.Disabled, true
 }
 
-// GetQuotas reads Cockpit Tools' local storage and cache to construct the full quota snapshot.
-// Uses a short TTL in-memory cache to prevent disk I/O storms from high-frequency UI polling.
-// An optional activeEmail (e.g. from live Language Server) can be passed to prioritize the true runtime account.
+// GetQuotas reads the active multi-account backend's local storage and cache to construct
+// the full quota snapshot. Uses a short TTL in-memory cache to prevent disk I/O storms from
+// high-frequency UI polling. An optional activeEmail (e.g. from live Language Server) can be
+// passed to prioritize the true runtime account.
 func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
+	if ConfiguredAccountBackendMode() == AccountBackendModePowerTools || ActiveAccountBackendKind() == BackendPowerTools {
+		return getPowerToolsQuotas(activeEmails...)
+	}
+	return getCockpitQuotas(activeEmails...)
+}
+
+func getCockpitQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 	emailKey := ""
 	if len(activeEmails) > 0 {
 		emailKey = strings.ToLower(strings.TrimSpace(activeEmails[0]))
 	}
 
+	startEpoch := CurrentAccountEpoch()
 	quotaCacheMu.RLock()
-	if entry := quotaCacheByEmail[emailKey]; entry != nil && time.Now().Before(entry.expiresAt) {
+	if entry := quotaCacheByEmail[emailKey]; entry != nil && entry.epoch == startEpoch && time.Now().Before(entry.expiresAt) {
 		cached := entry.data
 		quotaCacheMu.RUnlock()
 		return cached, nil
@@ -561,18 +1555,11 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 	}
 	if len(idx.Accounts) == 0 {
 		emptyResp := &CockpitQuotaResponse{
-			Accounts:  []AccountQuota{},
-			UpdatedAt: time.Now().Unix(),
+			Accounts:     []AccountQuota{},
+			UpdatedAt:    time.Now().UnixMilli(),
+			AccountEpoch: startEpoch,
 		}
-		quotaCacheMu.Lock()
-		if len(quotaCacheByEmail) > 16 {
-			quotaCacheByEmail = make(map[string]*quotaCacheEntry)
-		}
-		quotaCacheByEmail[emailKey] = &quotaCacheEntry{
-			data:      emptyResp,
-			expiresAt: time.Now().Add(30 * time.Second),
-		}
-		quotaCacheMu.Unlock()
+		writeQuotaCacheIfEpoch(emailKey, startEpoch, emptyResp, 30*time.Second)
 		return emptyResp, nil
 	}
 
@@ -640,132 +1627,85 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 			IsCurrent: acc.ID == resolvedCurrentID,
 		}
 
-		// 1. Read account detail from ~/.cockpit_tools/accounts/<id>.json first
-		// to determine subscription_tier and have model percentage fallback ready (cached by mtime).
+		// 1. Read both Cockpit Tools' encrypted account storage (~/.cockpit_tools/accounts/<id>.json,
+		// authoritative on Cockpit Tools v1.5+ / agy CLI) and legacy desktop cache
+		// (~/.cockpit_tools/cache/quota_api_v1_desktop/authorized/<sha256(email)>.json).
 		sq := getCachedStoredAccountQuota(dataDir, acc.ID)
-		if sq != nil && sq.SubscriptionTier != "" {
-			item.SubscriptionTier = normalizeSubscriptionTier(sq.SubscriptionTier)
+		if tier := storedQuotaSubscriptionTier(sq); tier != "" {
+			item.SubscriptionTier = tier
+		}
+		cp, hasCache := loadCachedQuotaPayloadFile(cachePath)
+		if hasCache && item.SubscriptionTier == "" && cp.Payload.SubscriptionTier != "" {
+			item.SubscriptionTier = normalizeSubscriptionTier(cp.Payload.SubscriptionTier)
 		}
 
-		if cp, ok := loadCachedQuotaPayloadFile(cachePath); ok {
-			{
-				item.UpdatedAt = cp.UpdatedAt
-				if cp.UpdatedAt > maxUpdatedAt {
-					maxUpdatedAt = cp.UpdatedAt
-				}
-				if item.SubscriptionTier == "" && cp.Payload.SubscriptionTier != "" {
-					item.SubscriptionTier = normalizeSubscriptionTier(cp.Payload.SubscriptionTier)
-				}
+		isFree := item.SubscriptionTier == "FREE"
+		storedSnap := parseStoredQuotaSnapshot(sq, isFree)
+		var cacheSnap parsedQuotaSnapshot
+		if hasCache {
+			cacheSnap = parseCachePayloadSnapshot(cp, isFree)
+		}
 
-				isFree := item.SubscriptionTier == "FREE"
+		// Pick the fresher source as primary:
+		// - Cockpit Tools v1.5+ (including agy CLI) writes fresh quota exclusively to accounts/<id>.json
+		//   and leaves cache/quota_api_v1_desktop/authorized/ empty or frozen.
+		// - Older Cockpit Tools / extension / direct fetcher may update the desktop cache with higher
+		//   floating-point precision and banked_resets; prefer it whenever cache is >= accounts/<id>.json.
+		useStoredPrimary := false
+		switch {
+		case !hasCache || !cacheSnap.hasAnyQuotaData:
+			useStoredPrimary = storedSnap.hasAnyQuotaData
+		case !storedSnap.hasAnyQuotaData:
+			useStoredPrimary = false
+		case !storedSnap.updatedAt.IsZero() && (cacheSnap.updatedAt.IsZero() || storedSnap.updatedAt.After(cacheSnap.updatedAt)):
+			useStoredPrimary = true
+		}
 
-				// 2. Check QuotaSummary buckets first
-				for _, g := range cp.Payload.QuotaSummary.Groups {
-					for _, b := range g.Buckets {
-						switch b.BucketID {
-						case "gemini-5h", "gemini_5h":
-							if !isFree {
-								item.Gemini5h = makeMetric(b.RemainingFraction, b.ResetTime)
-							}
-						case "gemini-weekly", "gemini_weekly":
-							item.GeminiWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
-						case "3p-5h", "claude-5h", "claude_5h":
-							if !isFree {
-								item.Claude5h = makeMetric(b.RemainingFraction, b.ResetTime)
-							}
-						case "3p-weekly", "claude-weekly", "claude_weekly":
-							item.ClaudeWeekly = makeMetric(b.RemainingFraction, b.ResetTime)
-						default:
-							if item.Gemini4Argon == nil && isArgonModelOrBucket(b.BucketID) && b.RemainingFraction != nil {
-								item.Gemini4Argon = makeMetric(b.RemainingFraction, b.ResetTime)
-							}
-						}
-					}
-				}
+		if useStoredPrimary {
+			item.UpdatedAt = storedSnap.updatedAtMs
+			item.Gemini5h = storedSnap.gemini5h
+			item.GeminiWeekly = storedSnap.geminiWeekly
+			item.Claude5h = storedSnap.claude5h
+			item.ClaudeWeekly = storedSnap.claudeWeekly
+			item.Gemini4Argon = storedSnap.gemini4Argon
+		} else if hasCache {
+			item.UpdatedAt = cacheSnap.updatedAtMs
+			item.Gemini5h = cacheSnap.gemini5h
+			item.GeminiWeekly = cacheSnap.geminiWeekly
+			item.Claude5h = cacheSnap.claude5h
+			item.ClaudeWeekly = cacheSnap.claudeWeekly
+			item.Gemini4Argon = cacheSnap.gemini4Argon
+			item.BankedResets = cacheSnap.bankedResets
 
-				// 3. Fallbacks to model-level quotaInfo if bucket was not populated
-				if isFree {
-					// Free accounts strictly only have Weekly quotas, no 5h rolling window
-					item.Claude5h = nil
-					item.Gemini5h = nil
-					if item.ClaudeWeekly == nil {
-						for _, k := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high", "claude-opus-4-6-thinking", "claude-sonnet-4-6"} {
-							if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
-								item.ClaudeWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-								break
-							}
-						}
-						if item.ClaudeWeekly == nil {
-							for k, m := range cp.Payload.Models {
-								lk := strings.ToLower(k)
-								if (strings.Contains(lk, "claude") || strings.Contains(lk, "gpt")) && m.QuotaInfo.RemainingFraction != nil {
-									item.ClaudeWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-									break
-								}
-							}
-						}
-					}
-					if item.GeminiWeekly == nil {
-						for _, k := range []string{"gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3-flash", "gemini-2.5-pro"} {
-							if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
-								item.GeminiWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-								break
-							}
-						}
-						if item.GeminiWeekly == nil {
-							for k, m := range cp.Payload.Models {
-								lk := strings.ToLower(k)
-								if strings.Contains(lk, "gemini") && !isArgonModelOrBucket(lk) && m.QuotaInfo.RemainingFraction != nil {
-									item.GeminiWeekly = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-									break
-								}
-							}
-						}
-					}
-				} else {
-					if item.Claude5h == nil {
-						for _, k := range []string{"claude-opus-5-5-high", "claude-sonnet-5-5-high", "claude-opus-4-6-thinking", "claude-sonnet-4-6"} {
-							if m, ok := cp.Payload.Models[k]; ok && m.QuotaInfo.RemainingFraction != nil {
-								item.Claude5h = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-								break
-							}
-						}
-					}
+			// Fill missing base buckets from accounts/<id>.json when stored quota is not older than cache.
+			if storedSnap.hasAnyQuotaData && (storedSnap.updatedAt.IsZero() || !storedSnap.updatedAt.Before(cacheSnap.updatedAt)) {
+				if !isFree {
 					if item.Gemini5h == nil {
-						if m, ok := cp.Payload.Models["gemini-2.5-pro"]; ok && m.QuotaInfo.RemainingFraction != nil {
-							item.Gemini5h = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-						}
+						item.Gemini5h = storedSnap.gemini5h
+					}
+					if item.Claude5h == nil {
+						item.Claude5h = storedSnap.claude5h
 					}
 				}
-
-				if item.Gemini4Argon == nil && len(cp.Payload.Models) > 0 {
-					for _, key := range []string{"gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low", "gemini-4-argon"} {
-						if m, ok := cp.Payload.Models[key]; ok && m.QuotaInfo.RemainingFraction != nil {
-							item.Gemini4Argon = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-							break
-						}
-					}
-					if item.Gemini4Argon == nil {
-						for k, m := range cp.Payload.Models {
-							if isArgonModelOrBucket(k) && m.QuotaInfo.RemainingFraction != nil {
-								item.Gemini4Argon = makeMetric(m.QuotaInfo.RemainingFraction, m.QuotaInfo.ResetTime)
-								break
-							}
-						}
-					}
+				if item.GeminiWeekly == nil {
+					item.GeminiWeekly = storedSnap.geminiWeekly
+				}
+				if item.ClaudeWeekly == nil {
+					item.ClaudeWeekly = storedSnap.claudeWeekly
 				}
 			}
+			// Fallback Argon from sq only when desktop cache didn't already supply model quotas or confirm merge.
+			if !cacheSnap.argonMergedInGeminiGroup && !cacheSnap.hasModels && item.Gemini4Argon == nil && storedSnap.gemini4Argon != nil {
+				if !isQuotaMetricMirrored(storedSnap.gemini4Argon, item.Gemini5h) && !isQuotaMetricMirrored(storedSnap.gemini4Argon, item.GeminiWeekly) {
+					item.Gemini4Argon = storedSnap.gemini4Argon
+				}
+			}
+		} else if storedSnap.updatedAtMs > 0 {
+			item.UpdatedAt = storedSnap.updatedAtMs
 		}
 
-		// Fallback argon from sq if needed
-		if sq != nil && item.Gemini4Argon == nil {
-			for _, m := range sq.Models {
-				if isArgonModelOrBucket(m.Name) && m.Percentage != nil {
-					frac := float64(*m.Percentage) / 100.0
-					item.Gemini4Argon = makeMetric(&frac, m.ResetTime)
-					break
-				}
-			}
+		if item.UpdatedAt > maxUpdatedAt {
+			maxUpdatedAt = item.UpdatedAt
 		}
 
 		// Ensure fallback defaults for base buckets so UI doesn't crash if an account is brand new or unprobed.
@@ -775,17 +1715,17 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 			item.Gemini5h = nil
 		} else {
 			if item.Gemini5h == nil {
-				item.Gemini5h = &QuotaMetric{RemainingPercent: 100, ResetFriendly: "就绪"}
+				item.Gemini5h = placeholderReadyMetric()
 			}
 			if item.Claude5h == nil {
-				item.Claude5h = &QuotaMetric{RemainingPercent: 100, ResetFriendly: "就绪"}
+				item.Claude5h = placeholderReadyMetric()
 			}
 		}
 		if item.GeminiWeekly == nil {
-			item.GeminiWeekly = &QuotaMetric{RemainingPercent: 100, ResetFriendly: "就绪"}
+			item.GeminiWeekly = placeholderReadyMetric()
 		}
 		if item.ClaudeWeekly == nil {
-			item.ClaudeWeekly = &QuotaMetric{RemainingPercent: 100, ResetFriendly: "就绪"}
+			item.ClaudeWeekly = placeholderReadyMetric()
 		}
 
 		if item.IsCurrent {
@@ -821,106 +1761,265 @@ func GetQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 		CurrentAccount: currentAcc,
 		Accounts:       ordered,
 		UpdatedAt:      maxUpdatedAt,
+		AccountEpoch:   startEpoch,
 	}
 
-	quotaCacheMu.Lock()
-	if len(quotaCacheByEmail) > 16 {
-		quotaCacheByEmail = make(map[string]*quotaCacheEntry)
-	}
-	quotaCacheByEmail[emailKey] = &quotaCacheEntry{
-		data:      resp,
-		expiresAt: time.Now().Add(quotaCacheTTL),
-	}
-	quotaCacheMu.Unlock()
+	writeQuotaCacheIfEpoch(emailKey, startEpoch, resp, quotaCacheTTL)
 
 	return resp, nil
 }
 
-func triggerRefreshWithWaitChannel(isForce bool) (<-chan struct{}, error) {
+func resolveCurrentAccountIDForRefresh(dataDir string, idx *cockpitAccountIndex, activeEmail string) string {
+	if idx == nil {
+		return ""
+	}
+	if targetEmail := strings.ToLower(strings.TrimSpace(activeEmail)); targetEmail != "" {
+		for _, acc := range idx.Accounts {
+			if strings.ToLower(strings.TrimSpace(acc.Email)) == targetEmail {
+				return acc.ID
+			}
+		}
+	}
+	if curID := strings.TrimSpace(idx.CurrentAccountID); curID != "" {
+		for _, acc := range idx.Accounts {
+			if acc.ID == curID {
+				return acc.ID
+			}
+		}
+	}
+	legacyInstFile := filepath.Join(dataDir, "antigravity_legacy_instances.json")
+	if lBytes, err := os.ReadFile(legacyInstFile); err == nil {
+		var leg struct {
+			DefaultSettings struct {
+				BindAccountId string `json:"bindAccountId"`
+			} `json:"defaultSettings"`
+		}
+		if err := json.Unmarshal(lBytes, &leg); err == nil && leg.DefaultSettings.BindAccountId != "" {
+			for _, acc := range idx.Accounts {
+				if acc.ID == leg.DefaultSettings.BindAccountId {
+					return acc.ID
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func parseCacheUpdatedAt(ts int64) time.Time {
+	if ts <= 0 {
+		return time.Time{}
+	}
+	// Tolerate both unix milliseconds (current) and legacy unix seconds.
+	if ts < 1_000_000_000_000 {
+		return time.Unix(ts, 0)
+	}
+	return time.UnixMilli(ts)
+}
+
+// selectBackupAccountsForRefresh returns eligible backup account IDs (excluding the active
+// account read via local LS, disabled accounts, and forbidden accounts) along with the newest
+// cache timestamp among those backup accounts.
+func selectBackupAccountsForRefresh(activeEmail string) ([]string, time.Time, error) {
+	dataDir, err := GetCockpitDataDir()
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	idx, err := LoadAccountIndex(dataDir)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if len(idx.Accounts) == 0 {
+		return nil, time.Time{}, nil
+	}
+
+	resolvedCurrentID := resolveCurrentAccountIDForRefresh(dataDir, idx, activeEmail)
+	activeEmailNorm := strings.ToLower(strings.TrimSpace(activeEmail))
+	cacheDir := filepath.Join(dataDir, "cache", "quota_api_v1_desktop", "authorized")
+
+	var backupIDs []string
+	var newestCacheAt time.Time
+
+	for _, acc := range idx.Accounts {
+		emailNorm := strings.ToLower(strings.TrimSpace(acc.Email))
+		if (resolvedCurrentID != "" && acc.ID == resolvedCurrentID) ||
+			(activeEmailNorm != "" && emailNorm == activeEmailNorm) {
+			continue
+		}
+
+		// Skip explicitly disabled or forbidden accounts when detail file is readable,
+		// and track the freshest stored quota timestamp for Cockpit Tools v1.5+ (which no
+		// longer writes cache/quota_api_v1_desktop/authorized/).
+		var storedUpdatedAt time.Time
+		if sq, disabled, ok := getCachedStoredAccountQuotaAndDisabled(dataDir, acc.ID); ok {
+			if disabled {
+				continue
+			}
+			if sq != nil {
+				if sq.IsForbidden {
+					continue
+				}
+				if hasStoredQuotaData(sq) && !sq.QuotaDataStale {
+					storedUpdatedAt = storedQuotaUpdatedAt(sq)
+				}
+			}
+		}
+
+		backupIDs = append(backupIDs, acc.ID)
+
+		if storedUpdatedAt.After(newestCacheAt) {
+			newestCacheAt = storedUpdatedAt
+		}
+
+		if emailNorm != "" {
+			h := sha256.Sum256([]byte(emailNorm))
+			cachePath := filepath.Join(cacheDir, hex.EncodeToString(h[:])+".json")
+			if cp, ok := loadCachedQuotaPayloadFile(cachePath); ok {
+				if ts := parseCacheUpdatedAt(cp.UpdatedAt); ts.After(newestCacheAt) {
+					newestCacheAt = ts
+				}
+			}
+		}
+	}
+
+	return backupIDs, newestCacheAt, nil
+}
+
+func runCockpitBackupRefresh(backupIDs []string) (string, error) {
+	// 1. Preferred path: Cockpit Tools >= v1.5 local WebSocket automation protocol.
+	// Refreshes only eligible backup accounts serially, works even when Cockpit's
+	// auto_refresh_minutes is set to -1 (disabled), and never triggers other platforms.
+	refreshed, supported, wsErr := refreshBackupAccountsViaWS(backupIDs)
+	if supported {
+		if refreshed > 0 || wsErr == nil {
+			InvalidateQuotaCache()
+			slog.Info("[Cockpit] Backup accounts refreshed via Cockpit Tools WS automation", "count", refreshed, "total_backups", len(backupIDs))
+			return RefreshStatusRefreshed, nil
+		}
+		slog.Warn("[Cockpit] WS automation backup refresh failed", "err", wsErr)
+		return RefreshStatusCockpitOffline, wsErr
+	}
+
+	// 2. Legacy fallback: Cockpit Tools < v1.5 without automation_version uses local HTTP /report
+	// only when Cockpit Tools is already running and verified by tokenless ResolveActiveReportPort.
+	cfg, cfgErr := getCockpitConfig()
+	if cfgErr == nil && cfg != nil && cfg.ReportEnabled {
+		token := strings.TrimSpace(cfg.ReportToken)
+		if token != "" && token != "change-this-token" {
+			if reportPort, rErr := ResolveActiveReportPort(token, cfg.ReportPort); rErr == nil && reportPort > 0 {
+				if qErr := QueryReport(reportPort, token); qErr == nil {
+					InvalidateQuotaCache()
+					slog.Info("[Cockpit] Backup accounts refreshed via legacy Cockpit Tools HTTP /report", "port", reportPort)
+					return RefreshStatusRefreshed, nil
+				} else {
+					slog.Warn("[Cockpit] Legacy Cockpit Tools HTTP /report failed", "port", reportPort, "err", qErr)
+					return RefreshStatusCockpitOffline, qErr
+				}
+			}
+		}
+	}
+
+	// 3. Cockpit Tools is not running/reachable: never fall back to direct Google API calls
+	// from mgy (avoids stale UA / high-concurrency risk) and never force-launch Cockpit GUI.
+	if wsErr != nil {
+		slog.Info("[Cockpit] Cockpit Tools offline; skipping backup refresh and serving cached backup quotas", "err", wsErr)
+	} else {
+		slog.Info("[Cockpit] Cockpit Tools offline or legacy report disabled; skipping backup refresh")
+	}
+	return RefreshStatusCockpitOffline, nil
+}
+
+func triggerBackupRefresh(mode RefreshMode, activeEmail string) (<-chan struct{}, RefreshOutcome) {
+	// Fast-path short-circuit when a refresh is already in flight to avoid redundant account index
+	// and encrypted detail reads on concurrent quota-sheet opens.
 	refreshMutex.Lock()
 	if isRefreshing {
 		ch := refreshDone
 		refreshMutex.Unlock()
-		return ch, nil
+		return ch, RefreshOutcome{Status: RefreshStatusInFlight}
 	}
-	if !isForce && time.Since(lastRefreshAttempt) < 10*time.Second {
+	refreshMutex.Unlock()
+
+	backupIDs, newestCacheAt, err := selectBackupAccountsForRefresh(activeEmail)
+	if err != nil {
+		return nil, RefreshOutcome{Status: RefreshStatusCockpitOffline, Err: err}
+	}
+	if len(backupIDs) == 0 {
+		return nil, RefreshOutcome{Status: RefreshStatusNoBackups}
+	}
+
+	now := cockpitNowFunc()
+	refreshMutex.Lock()
+	if isRefreshing {
+		ch := refreshDone
 		refreshMutex.Unlock()
-		return nil, nil
+		return ch, RefreshOutcome{Status: RefreshStatusInFlight}
 	}
-	lastRefreshAttempt = time.Now()
+
+	if mode == RefreshModeLazy {
+		cooldown := GetLazyRefreshCooldown()
+		if cooldown > 0 {
+			lastTime := lastBackupRefreshAt
+			if newestCacheAt.After(lastTime) {
+				lastTime = newestCacheAt
+			}
+			if !lastTime.IsZero() {
+				elapsed := now.Sub(lastTime)
+				if elapsed >= 0 && elapsed < cooldown {
+					remSec := int(math.Ceil((cooldown - elapsed).Seconds()))
+					if remSec < 1 {
+						remSec = 1
+					}
+					refreshMutex.Unlock()
+					return nil, RefreshOutcome{
+						Status:               RefreshStatusCooldown,
+						CooldownRemainingSec: remSec,
+					}
+				}
+			}
+		}
+	} else if manualRefreshDebounce > 0 && !lastBackupRefreshAt.IsZero() {
+		elapsed := now.Sub(lastBackupRefreshAt)
+		if elapsed >= 0 && elapsed < manualRefreshDebounce {
+			refreshMutex.Unlock()
+			return nil, RefreshOutcome{Status: RefreshStatusRefreshed}
+		}
+	}
+
+	lastRefreshAttempt = now
 	isRefreshing = true
 	done := make(chan struct{})
 	refreshDone = done
 	refreshMutex.Unlock()
 
-	finishRefresh := func() {
+	go func(ids []string) {
+		status, rErr := runCockpitBackupRefresh(ids)
+
 		refreshMutex.Lock()
+		lastRefreshStatus = status
+		if status == RefreshStatusRefreshed {
+			lastBackupRefreshAt = cockpitNowFunc()
+		}
 		isRefreshing = false
 		if refreshDone == done {
 			refreshDone = nil
 		}
 		close(done)
 		refreshMutex.Unlock()
-	}
+		_ = rErr
+	}(append([]string(nil), backupIDs...))
 
-	cfg, err := getCockpitConfig()
-	if err != nil {
-		// Cockpit Tools config.json not found (e.g. headless Linux/NAS without Cockpit desktop app).
-		// Fall directly to native Google Cloud Code API quota fetch.
-		go func() {
-			defer finishRefresh()
-			slog.Info("[Cockpit] Cockpit config not available; triggering direct native quota fetch...")
-			if fErr := FetchAllRemoteQuotas(); fErr != nil {
-				slog.Warn("[Cockpit] Direct native quota fetch failed", "err", fErr)
-			} else {
-				InvalidateQuotaCache()
-			}
-		}()
-		return done, nil
-	}
-
-	reportPort := cfg.ReportPort
-	if cfg.ReportToken != "" {
-		if resolved, rErr := ResolveActiveReportPort(cfg.ReportToken, cfg.ReportPort); rErr == nil && resolved > 0 {
-			reportPort = resolved
-		}
-	}
-
-	if reportPort > 0 && cfg.ReportToken != "" && IsCockpitListening(reportPort, 300*time.Millisecond) {
-		go func(port int, token string) {
-			defer finishRefresh()
-
-			if err := QueryReport(port, token); err != nil {
-				slog.Warn(fmt.Sprintf("[Cockpit] Report request error: %v; falling back to direct quota fetch", err))
-				if fErr := FetchAllRemoteQuotas(); fErr == nil {
-					InvalidateQuotaCache()
-				}
-			} else {
-				InvalidateQuotaCache()
-			}
-		}(reportPort, cfg.ReportToken)
-		return done, nil
-	}
-
-	// Native path: Cockpit Tools desktop process not running, query directly via Google Cloud Code API
-	go func() {
-		defer finishRefresh()
-		slog.Info("[Cockpit] Cockpit Tools desktop process not listening; triggering direct native quota fetch...")
-		if err := FetchAllRemoteQuotas(); err != nil {
-			slog.Warn("[Cockpit] Direct native quota fetch failed", "err", err)
-		} else {
-			InvalidateQuotaCache()
-		}
-	}()
-	return done, nil
+	return done, RefreshOutcome{Status: RefreshStatusInFlight}
 }
 
-// TriggerRefresh triggers a fresh quota fetch across all accounts in Cockpit Tools.
-// Optional force parameter bypasses the attempt debounce if set to true.
+// TriggerRefresh triggers a backup quota refresh via Cockpit Tools (no direct Google fallback).
+// Optional force parameter selects manual mode (true) vs lazy mode (false).
 func TriggerRefresh(force ...bool) error {
-	isForce := len(force) > 0 && force[0]
-	_, err := triggerRefreshWithWaitChannel(isForce)
-	return err
+	mode := RefreshModeLazy
+	if len(force) > 0 && force[0] {
+		mode = RefreshModeManual
+	}
+	_, outcome := triggerBackupRefresh(mode, "")
+	return outcome.Err
 }
 
 func buildReportURL(port int, token string) string {
@@ -943,38 +2042,73 @@ func sanitizeReportError(err error, port int) error {
 	return err
 }
 
+// cockpitLoopbackHTTPClient talks strictly to 127.0.0.1 without honoring HTTP_PROXY
+// environment variables and without following redirects, preventing report_token leakage
+// to external proxies or redirect targets.
+var cockpitLoopbackHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy:               nil,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
+	},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
 // QueryReport sends an HTTP GET request to the local Cockpit Tools report endpoint to trigger fresh quota collection.
 func QueryReport(port int, token string) error {
 	reqURL := buildReportURL(port, token)
-	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Get(reqURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return sanitizeReportError(err, port)
+	}
+	resp, err := cockpitLoopbackHTTPClient.Do(req)
 	if err != nil {
 		return sanitizeReportError(err, port)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode == http.StatusUnauthorized {
 			return fmt.Errorf("HTTP 401 Unauthorized (token 错误或无效)")
 		}
 		return fmt.Errorf("HTTP %d %s", resp.StatusCode, resp.Status)
 	}
 
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	return nil
 }
 
-// RefreshQuotas triggers a refresh and awaits completion via event channel (bounded at 10 seconds).
-func RefreshQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
-	ResetAutoRefreshCooldown()
-	doneCh, err := triggerRefreshWithWaitChannel(true)
-	if err != nil {
-		currentQuotas, _ := GetQuotas(activeEmails...)
-		return currentQuotas, err
+// RefreshBackupQuotas triggers a backup-account-only refresh via the active account backend
+// according to mode ("lazy" respects the 10-minute cooldown; "manual" triggers immediately)
+// and waits up to refreshWaitTimeout (10s) for completion before returning the latest snapshot.
+func RefreshBackupQuotas(mode RefreshMode, activeEmails ...string) (*CockpitQuotaResponse, RefreshOutcome) {
+	if config.StrictAntigravityDataDirEnabled() {
+		return nil, RefreshOutcome{Status: RefreshStatusNoBackups}
+	}
+	if ConfiguredAccountBackendMode() == AccountBackendModePowerTools || ActiveAccountBackendKind() == BackendPowerTools {
+		return defaultPowerToolsBackend.RefreshBackups(mode, activeEmails...)
+	}
+	return refreshCockpitBackupQuotas(mode, activeEmails...)
+}
+
+func refreshCockpitBackupQuotas(mode RefreshMode, activeEmails ...string) (*CockpitQuotaResponse, RefreshOutcome) {
+	activeEmail := ""
+	if len(activeEmails) > 0 {
+		activeEmail = strings.TrimSpace(activeEmails[0])
+	}
+	if mode == RefreshModeManual {
+		ResetAutoRefreshCooldown()
 	}
 
+	doneCh, outcome := triggerBackupRefresh(mode, activeEmail)
 	if doneCh != nil {
-		timer := time.NewTimer(10 * time.Second)
+		timer := time.NewTimer(refreshWaitTimeout)
 		select {
 		case <-doneCh:
 			if !timer.Stop() {
@@ -983,90 +2117,84 @@ func RefreshQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
 				default:
 				}
 			}
+			refreshMutex.Lock()
+			if lastRefreshStatus != "" {
+				outcome.Status = lastRefreshStatus
+			} else {
+				outcome.Status = RefreshStatusRefreshed
+			}
+			refreshMutex.Unlock()
 		case <-timer.C:
+			outcome.Status = RefreshStatusInFlight
 		}
 	}
 
-	return GetQuotas(activeEmails...)
+	quotas, qErr := GetQuotas(activeEmails...)
+	if qErr != nil && outcome.Err == nil {
+		outcome.Err = qErr
+	}
+	return quotas, outcome
+}
+
+// RefreshQuotas triggers a manual backup refresh and awaits completion (bounded at 10 seconds).
+func RefreshQuotas(activeEmails ...string) (*CockpitQuotaResponse, error) {
+	quotas, outcome := RefreshBackupQuotas(RefreshModeManual, activeEmails...)
+	return quotas, outcome.Err
 }
 
 // DetectAntigravityAppPath locates the installed Antigravity application path on the current system.
 func DetectAntigravityAppPath() string {
-	if runtime.GOOS == "darwin" {
-		candidates := []string{
-			"/Applications/Antigravity.app",
-			"/Applications/Antigravity IDE.app",
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			candidates = append(candidates,
-				filepath.Join(home, "Applications", "Antigravity.app"),
-				filepath.Join(home, "Applications", "Antigravity IDE.app"),
-			)
-		}
-		for _, p := range candidates {
-			if _, err := os.Stat(p); err == nil {
-				return p
-			}
-		}
-		return ""
-	}
-
-	if runtime.GOOS == "windows" {
-		var candidatePaths []string
-		if localApp := os.Getenv("LOCALAPPDATA"); localApp != "" {
-			candidatePaths = append(candidatePaths, filepath.Join(localApp, "Programs", "antigravity", "Antigravity.exe"))
-		}
-		if progFiles := os.Getenv("ProgramFiles"); progFiles != "" {
-			candidatePaths = append(candidatePaths, filepath.Join(progFiles, "Antigravity", "Antigravity.exe"))
-		}
-		if progFilesX86 := os.Getenv("ProgramFiles(x86)"); progFilesX86 != "" {
-			candidatePaths = append(candidatePaths, filepath.Join(progFilesX86, "Antigravity", "Antigravity.exe"))
-		}
-		if home, err := os.UserHomeDir(); err == nil {
-			candidatePaths = append(candidatePaths, filepath.Join(home, "AppData", "Local", "Programs", "antigravity", "Antigravity.exe"))
-		}
-		for _, p := range candidatePaths {
-			if _, err := os.Stat(p); err == nil {
-				return p
-			}
-		}
-		if looked, err := exec.LookPath("Antigravity.exe"); err == nil {
-			return looked
-		}
-		return ""
-	}
-
-	// Linux
-	for _, bin := range []string{"antigravity", "antigravity-ide"} {
-		if looked, err := exec.LookPath(bin); err == nil {
-			return looked
-		}
-	}
-	return ""
+	return inspector.DetectDesktopAppPath()
 }
 
-// EnsureCockpitAntigravityConfig checks and aligns ~/.antigravity_cockpit/config.json:
+// detectAntigravityAppPathFn is a test seam for DetectAntigravityAppPath.
+var detectAntigravityAppPathFn = DetectAntigravityAppPath
+
+// restartCockpitAppFn is a test seam for RestartCockpitApp.
+var restartCockpitAppFn = RestartCockpitApp
+
+// EnsureCockpitAntigravityConfig checks and aligns ~/.cockpit_tools/config.json
+// (or legacy ~/.antigravity_cockpit/config.json):
 // 1. Sets antigravity_launch_on_switch to false so that Cockpit does not abort switch requests
 //    with APP_PATH_NOT_FOUND when Antigravity is not currently running (gateway manages graceful quit & relaunch).
 // 2. Sets antigravity_app_path to the detected local Antigravity installation if missing or invalid.
-// 3. On macOS, creates an Electron symlink inside Contents/MacOS if needed for legacy compatibility.
+// 3. Ensures state.vscdb SQLite databases and Antigravity IDE paths exist.
+//
+// Note: Intentionally never writes inside third-party macOS .app bundles (e.g. legacy
+// Contents/MacOS/Electron symlinks). Mutating Antigravity.app triggers repeated macOS
+// App Management TCC prompts, invalidates the bundle's code signature, and is unnecessary
+// because gateway manages relaunch via `open -a Antigravity` with antigravity_launch_on_switch=false.
 func EnsureCockpitAntigravityConfig() error {
+	_, err := ensureCockpitAntigravityConfigInternal()
+	return err
+}
+
+func ensureCockpitAntigravityConfigInternal() (restarted bool, err error) {
+	if config.StrictAntigravityDataDirEnabled() {
+		return false, nil
+	}
+	if ConfiguredAccountBackendMode() == AccountBackendModePowerTools || ActiveAccountBackendKind() == BackendPowerTools {
+		return false, nil
+	}
 	dataDir, err := GetCockpitDataDir()
 	if err != nil {
-		return err
+		return false, err
 	}
 	configFile := filepath.Join(dataDir, "config.json")
 	cfgBytes, err := os.ReadFile(configFile)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil // Cockpit not configured yet
+			return false, nil // Cockpit not configured yet
 		}
-		return err
+		return false, err
 	}
 
 	var rawMap map[string]any
 	if err := json.Unmarshal(cfgBytes, &rawMap); err != nil {
-		return fmt.Errorf("parse config.json: %w", err)
+		return false, fmt.Errorf("parse config.json: %w", err)
+	}
+	if rawMap == nil {
+		rawMap = make(map[string]any)
 	}
 
 	changed := false
@@ -1078,7 +2206,7 @@ func EnsureCockpitAntigravityConfig() error {
 	}
 
 	// 2. Detect and ensure antigravity_app_path
-	detected := DetectAntigravityAppPath()
+	detected := detectAntigravityAppPathFn()
 	if detected != "" {
 		currPath, _ := rawMap["antigravity_app_path"].(string)
 		currPath = strings.TrimSpace(currPath)
@@ -1092,50 +2220,42 @@ func EnsureCockpitAntigravityConfig() error {
 			rawMap["antigravity_app_path"] = detected
 			changed = true
 		}
-
-		// 3. On macOS, ensure Electron -> Antigravity symlink exists inside the app bundle
-		if runtime.GOOS == "darwin" {
-			agBin := filepath.Join(detected, "Contents", "MacOS", "Antigravity")
-			elBin := filepath.Join(detected, "Contents", "MacOS", "Electron")
-			if _, statErr := os.Stat(agBin); statErr == nil {
-				if _, elErr := os.Lstat(elBin); os.IsNotExist(elErr) {
-					_ = os.Symlink("Antigravity", elBin)
-				}
-			}
-		}
 	}
 
-	// 4. Ensure state.vscdb SQLite databases and Antigravity IDE paths exist
+	// 3. Ensure state.vscdb SQLite databases and Antigravity IDE paths exist
 	ensureAntigravityStateDBs()
 
 	if !changed {
-		return nil
+		return false, nil
 	}
 
 	updatedBytes, err := json.MarshalIndent(rawMap, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal updated config: %w", err)
+		return false, fmt.Errorf("marshal updated config: %w", err)
 	}
 
-	// Backup existing config with restricted 0600 permissions
-	_ = writeFileAtomic0600(configFile+".bak", cfgBytes)
+	// Backup existing config with restricted owner-only permissions
+	_ = securefile.WriteFileAtomic(configFile+".bak", cfgBytes)
 
-	if err := writeFileAtomic0600(configFile, append(updatedBytes, '\n')); err != nil {
-		return fmt.Errorf("write config: %w", err)
+	if err := securefile.WriteFileAtomic(configFile, append(updatedBytes, '\n')); err != nil {
+		return false, fmt.Errorf("write config: %w", err)
 	}
+	invalidateCockpitConfigCache()
 
 	slog.Info("[Cockpit] Auto-aligned config.json: antigravity_launch_on_switch=false", "antigravity_app_path", rawMap["antigravity_app_path"])
 
-	// 5. If Cockpit Tools process is running, restart it so the in-memory config is reloaded
+	// 4. If Cockpit Tools process is running, restart it so the in-memory config is reloaded
 	if cockpitProcessChecker() {
 		slog.Info("[Cockpit] Restarting Cockpit Tools to reload updated configuration into memory...")
-		if rErr := RestartCockpitApp(); rErr != nil {
+		if rErr := restartCockpitAppFn(); rErr != nil {
 			slog.Warn("[Cockpit] Warning: failed to restart Cockpit Tools", "err", rErr)
 		} else {
+			restarted = true
+			InvalidatePortCache()
 			time.Sleep(1 * time.Second)
 		}
 	}
 
-	return nil
+	return restarted, nil
 }
 

@@ -91,10 +91,14 @@ public struct WorkflowStageCardView: View {
                                 Text(statusText)
                                     .font(.system(size: 11))
                                     .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
                                 if let dur = workflow.duration, !dur.isEmpty {
                                     Text("• \(dur)")
                                         .font(.system(size: 11))
                                         .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                         }
@@ -244,20 +248,22 @@ public struct WorkflowStageCardView: View {
                                                     .lineLimit(1)
                                                 
                                                 HStack(spacing: 3) {
-                                                    if let tier = sa.modelTier, !tier.isEmpty {
-                                                        Text(tier.uppercased())
+                                                    if let badge = sa.modelBadgeText, !badge.isEmpty {
+                                                        Text(badge)
                                                             .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                                                            .foregroundColor(tier.lowercased() == "pro" ? .purple : .blue)
+                                                            .foregroundColor((sa.runtimeModel ?? sa.modelTier ?? "").lowercased().contains("pro") || (sa.runtimeModel ?? "").lowercased().contains("neon") || (sa.runtimeModel ?? "").lowercased().contains("opus") ? .indigo : .blue)
+                                                            .lineLimit(1)
                                                     }
                                                     Text(sa.isRunning ? String(localized: "运行中") : String(localized: "已就绪"))
                                                         .font(.system(size: 9.5))
                                                         .foregroundColor(.secondary)
+                                                        .lineLimit(1)
                                                 }
                                             }
 
                                             Spacer()
 
-                                            Image(systemName: "chevron.right")
+                                            Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                                                 .font(.system(size: 9, weight: .bold))
                                                 .foregroundColor(Color(uiColor: .tertiaryLabel))
                                         }
@@ -290,12 +296,10 @@ public struct WorkflowStageCardView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "terminal")
                                         .font(.system(size: 10))
-                                    Text(isLogsExpanded ? String(localized: "收起日志输出") : String(localized: "展开执行日志 (\(currentLogs.count) 行)"))
+                                    Text(isLogsExpanded ? String(localized: "收起日志输出") : String(localized: "展开执行日志 (\(currentLogs.count) 行)", locale: AppUILanguage.westernDigitLocale))
                                         .font(.system(size: 11, weight: .semibold))
                                     Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .rotationEffect(.degrees(isLogsExpanded ? 90 : 0))
+                                    AccordionChevronImage(isExpanded: isLogsExpanded, size: 9, weight: .bold)
                                 }
                                 .foregroundColor(.secondary)
                             }

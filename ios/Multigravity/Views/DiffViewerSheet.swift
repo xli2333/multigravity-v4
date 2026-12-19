@@ -29,6 +29,7 @@ public struct DiffViewerSheet: View {
     public let file: RevertPreviewFile
     @Environment(\.dismiss) private var dismiss
     @State private var processedLines: [ProcessedDiffLine]
+    @State private var viewportWidth: CGFloat = 0
     
     public init(file: RevertPreviewFile) {
         self.file = file
@@ -47,19 +48,23 @@ public struct DiffViewerSheet: View {
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .environment(\.layoutDirection, .leftToRight)
                     
                     Spacer()
                     
-                    if file.additions > 0 {
-                        Text("+\(file.additions)")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.green)
+                    HStack(spacing: 8) {
+                        if file.additions > 0 {
+                            Text(verbatim: "+\(file.additions)")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.green)
+                        }
+                        if file.deletions > 0 {
+                            Text(verbatim: "-\(file.deletions)")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.red)
+                        }
                     }
-                    if file.deletions > 0 {
-                        Text("-\(file.deletions)")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.red)
-                    }
+                    .environment(\.layoutDirection, .leftToRight)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -87,7 +92,18 @@ public struct DiffViewerSheet: View {
                             }
                         }
                         .padding(.vertical, 4)
-                        .frame(minWidth: UIScreen.main.bounds.width, alignment: .leading)
+                        .frame(minWidth: viewportWidth > 0 ? viewportWidth : nil, alignment: .leading)
+                    }
+                    .environment(\.layoutDirection, .leftToRight)
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width.rounded()
+                    } action: { newWidth in
+                        guard newWidth > 0, abs(viewportWidth - newWidth) > 1 else { return }
+                        DispatchQueue.main.async {
+                            if abs(viewportWidth - newWidth) > 1 {
+                                viewportWidth = newWidth
+                            }
+                        }
                     }
                     .background(Color(uiColor: .systemBackground))
                 }
@@ -181,7 +197,7 @@ public struct DiffViewerSheet: View {
         }
         .padding(.trailing, 12)
         .padding(.vertical, 2)
-        .frame(minWidth: UIScreen.main.bounds.width, maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: viewportWidth > 0 ? viewportWidth : nil, maxWidth: .infinity, alignment: .leading)
         .background(bgColor)
     }
     

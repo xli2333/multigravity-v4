@@ -2,8 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -19,6 +22,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"antigravity-mobile/internal/testutil"
 )
 
 func setupMockUpstreamProxy(t *testing.T, handler http.HandlerFunc) *Proxy {
@@ -45,8 +50,7 @@ func setupMockUpstreamProxy(t *testing.T, handler http.HandlerFunc) *Proxy {
 }
 
 func TestParseTrajectoryDetails_ThinkingAndSuggestedResponses(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.TempHome(t)
 	resetTrajectoryGlobals()
 
 	rawJSON := `{
@@ -127,8 +131,7 @@ func TestParseTrajectoryDetails_ThinkingAndSuggestedResponses(t *testing.T) {
 }
 
 func TestParseTrajectoryDetails_ThinkingOnlyNoToolsCapsule(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.TempHome(t)
 	resetTrajectoryGlobals()
 
 	rawJSON := `{
@@ -155,8 +158,7 @@ func TestParseTrajectoryDetails_ThinkingOnlyNoToolsCapsule(t *testing.T) {
 }
 
 func TestHandlePermissions_LocalAndPresets(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.TempHome(t)
 
 	// Seed config.json with unrelated keys that must be preserved.
 	cfgPath := resolveLocalGeminiConfigPath()
@@ -198,8 +200,7 @@ func TestHandlePermissions_LocalAndPresets(t *testing.T) {
 }
 
 func TestHandleMemories_CRUDAndPathGuard(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := testutil.TempHome(t)
 	ws := filepath.Join(home, "Projects", "ws")
 	if err := os.MkdirAll(ws, 0o755); err != nil {
 		t.Fatal(err)
@@ -273,8 +274,7 @@ func TestHandleMemories_CRUDAndPathGuard(t *testing.T) {
 }
 
 func TestHandleAutomationCreateDelete(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	testutil.TempHome(t)
 	p := &Proxy{}
 
 	req := httptest.NewRequest(http.MethodPost, "/gateway/automations/create", strings.NewReader(`{
@@ -315,6 +315,9 @@ func TestHandleAutomationCreateDelete(t *testing.T) {
 }
 
 func TestHandleGitExtra_BranchAndDiscard(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping git subprocess test in short mode")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not installed")
 	}
@@ -328,6 +331,7 @@ func TestHandleGitExtra_BranchAndDiscard(t *testing.T) {
 		}
 	}
 	runGit("init", "-b", "main")
+	runGit("config", "core.autocrlf", "false")
 	runGit("config", "user.email", "test@example.com")
 	runGit("config", "user.name", "Test")
 	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
@@ -519,7 +523,7 @@ func TestHandleCreateProject_UpstreamAndOfflineAndValidation(t *testing.T) {
 	if err := json.Unmarshal(wGit.Body.Bytes(), &respGit); err != nil {
 		t.Fatal(err)
 	}
-	if !respGit.OK || respGit.AlreadyExists || respGit.Project.Name != "my-git-app" || respGit.Project.Path != gitDir {
+	if !respGit.OK || respGit.AlreadyExists || respGit.Project.Name != "my-git-app" || !sameLocalPath(evalSymlinksExistingPrefix(respGit.Project.Path), evalSymlinksExistingPrefix(gitDir)) {
 		t.Fatalf("unexpected git create resp: %+v", respGit)
 	}
 	if len(createPayloads) != 1 {
@@ -546,7 +550,7 @@ func TestHandleCreateProject_UpstreamAndOfflineAndValidation(t *testing.T) {
 	}
 	found := false
 	for _, item := range projects {
-		if item.Path == normalDir && item.Name == "notes" {
+		if sameLocalPath(evalSymlinksExistingPrefix(item.Path), evalSymlinksExistingPrefix(normalDir)) && item.Name == "notes" {
 			found = true
 			break
 		}
@@ -676,6 +680,9 @@ func TestHandleNarration_VoiceSelection(t *testing.T) {
 	}
 
 	// Test 2: If say exists (e.g. macOS), test narration fallback with voice
+	if testing.Short() {
+		t.Skip("skipping macOS say subprocess narration test in short mode")
+	}
 	if _, err := exec.LookPath("say"); err != nil {
 		t.Skip("say command not available on this platform")
 	}
@@ -772,9 +779,611 @@ func TestHandleSidecarUI_NamespacedSidecarID(t *testing.T) {
 	}
 }
 
+func TestHandleSidecarUI_UpstreamTokenHTMLRewriteOriginAndPortRedirect(t *testing.T) {
+	invalidateSidecarUICache()
+	t.Cleanup(invalidateSidecarUICache)
+
+	var seenQuery url.Values
+	var seenOrigin, seenReferer, seenSidecarToken string
+	sidecarSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenQuery = r.URL.Query()
+		seenOrigin = r.Header.Get("Origin")
+		seenReferer = r.Header.Get("Referer")
+		seenSidecarToken = r.Header.Get("X-Sidecar-Token")
+
+		// Enforce Antigravity sidecar-proxy auth token just like live localhost proxy ports.
+		if seenQuery.Get("token") != "upstream-sidecar-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; connect-src 'none'; sandbox allow-scripts; frame-ancestors 'none'")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+
+		html := `<!doctype html><html><head><script src="/preload.js"></script><link rel="stylesheet" href="/styles.css"><a href="//cdn.example/x">x</a></head><body>ok</body></html>`
+		if r.URL.Query().Get("gz") == "1" {
+			var buf bytes.Buffer
+			gw := gzip.NewWriter(&buf)
+			_, _ = gw.Write([]byte(html))
+			_ = gw.Close()
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(html))
+	}))
+	defer sidecarSrv.Close()
+	sidecarPort := sidecarSrv.Listener.Addr().(*net.TCPAddr).Port
+	baseURLWithToken := "http://127.0.0.1:" + strconv.Itoa(sidecarPort) + "?token=upstream-sidecar-secret"
+
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/GetSidecars") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"sidecars": []map[string]interface{}{
+					{
+						"sidecarId": "agy-market/market_pane",
+						"status":    "SIDECAR_STATUS_RUNNING",
+						"webPort":   sidecarPort - 1,
+						"baseUrl":   baseURLWithToken,
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	// 1. _port/<port> canonical redirect resolves registered sidecar ports and strips client token params.
+	reqPort := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/_port/"+strconv.Itoa(sidecarPort)+"/settings?token=leak&ticket=t1&tab=1", nil)
+	recPort := httptest.NewRecorder()
+	p.HandleSidecarUI(recPort, reqPort)
+	if recPort.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected 307 redirect for registered sidecar port, got %d (%q)", recPort.Code, recPort.Body.String())
+	}
+	if loc := recPort.Header().Get("Location"); loc != "/gateway/sidecar-ui/agy-market/market_pane/settings?tab=1" {
+		t.Fatalf("unexpected _port redirect location: %q", loc)
+	}
+
+	// 2. Unregistered loopback port is strictly rejected (no SSRF to arbitrary local services).
+	reqBadPort := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/_port/65432/", nil)
+	recBadPort := httptest.NewRecorder()
+	p.HandleSidecarUI(recBadPort, reqBadPort)
+	if recBadPort.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 for unregistered port, got %d", recBadPort.Code)
+	}
+	reqInvalidPort := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/_port/notaport/", nil)
+	recInvalidPort := httptest.NewRecorder()
+	p.HandleSidecarUI(recInvalidPort, reqInvalidPort)
+	if recInvalidPort.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid port, got %d", recInvalidPort.Code)
+	}
+
+	// 3. Proxied HTML request preserves upstream baseUrl ?token=, strips client spoofed token/ticket,
+	//    rewrites Origin/Referer to loopback sidecar origin, strips upstream framing headers, and
+	//    rewrites root-absolute HTML asset URLs + injects runtime subpath shim (both plain & gzip).
+	for _, gz := range []string{"0", "1"} {
+		req := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/agy-market/market_pane/?ticket=gw-secret&token=spoofed&view=all&gz="+gz, nil)
+		req.Header.Set("Origin", "https://r-demo.multigravity.app")
+		req.Header.Set("Referer", "https://r-demo.multigravity.app/gateway/sidecar-ui/agy-market/market_pane/")
+		rec := httptest.NewRecorder()
+		p.HandleSidecarUI(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("gz=%s: expected 200 OK, got %d body=%q", gz, rec.Code, rec.Body.String())
+		}
+		if seenQuery.Get("token") != "upstream-sidecar-secret" {
+			t.Fatalf("gz=%s: upstream token=%q, want upstream-sidecar-secret", gz, seenQuery.Get("token"))
+		}
+		if seenSidecarToken != "upstream-sidecar-secret" {
+			t.Fatalf("gz=%s: X-Sidecar-Token=%q, want upstream-sidecar-secret", gz, seenSidecarToken)
+		}
+		if seenQuery.Get("ticket") != "" || seenQuery.Get("view") != "all" {
+			t.Fatalf("gz=%s: unexpected forwarded query: %v", gz, seenQuery)
+		}
+		wantOrigin := "http://127.0.0.1:" + strconv.Itoa(sidecarPort)
+		if seenOrigin != wantOrigin || seenReferer != wantOrigin+"/" {
+			t.Fatalf("gz=%s: unexpected Origin/Referer: origin=%q referer=%q", gz, seenOrigin, seenReferer)
+		}
+		if v := rec.Header().Get("X-Frame-Options"); v != "" {
+			t.Fatalf("gz=%s: upstream X-Frame-Options must be stripped, got %q", gz, v)
+		}
+		gotCSP := rec.Header().Get("Content-Security-Policy")
+		if !strings.Contains(gotCSP, "frame-ancestors 'self'") || strings.Contains(gotCSP, "frame-ancestors 'none'") {
+			t.Fatalf("gz=%s: upstream CSP frame-ancestors must be rewritten to 'self', got %q", gz, gotCSP)
+		}
+		if !strings.Contains(gotCSP, "connect-src 'none'") || !strings.Contains(gotCSP, "sandbox allow-scripts") {
+			t.Fatalf("gz=%s: non-framing upstream CSP directives must be preserved, got %q", gz, gotCSP)
+		}
+		if !strings.Contains(gotCSP, "script-src 'self' 'sha256-") {
+			t.Fatalf("gz=%s: strict script-src must remain strict with exact shim hash, got %q", gz, gotCSP)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `src="/gateway/sidecar-ui/agy-market/market_pane/preload.js"`) {
+			t.Fatalf("gz=%s: expected root-absolute script src rewritten, got %q", gz, body)
+		}
+		if !strings.Contains(body, `href="/gateway/sidecar-ui/agy-market/market_pane/styles.css"`) {
+			t.Fatalf("gz=%s: expected root-absolute stylesheet href rewritten, got %q", gz, body)
+		}
+		if !strings.Contains(body, `href="//cdn.example/x"`) {
+			t.Fatalf("gz=%s: protocol-relative href should stay untouched, got %q", gz, body)
+		}
+		if !strings.Contains(body, `data-mgy-sidecar-base`) {
+			t.Fatalf("gz=%s: expected sidecar runtime subpath shim injected", gz)
+		}
+	}
+
+	// 4. Escaped path characters (? and #) in _port redirect remain percent-encoded in Location.
+	reqEsc := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/_port/"+strconv.Itoa(sidecarPort)+"/item%3F1%23frag?tab=2", nil)
+	recEsc := httptest.NewRecorder()
+	p.HandleSidecarUI(recEsc, reqEsc)
+	if recEsc.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("escaped _port status=%d, want 307", recEsc.Code)
+	}
+	if loc := recEsc.Header().Get("Location"); loc != "/gateway/sidecar-ui/agy-market/market_pane/item%3F1%23frag?tab=2" {
+		t.Fatalf("escaped _port Location=%q, want percent-encoded path preserved", loc)
+	}
+}
+
+func TestHandleSidecarUI_LargeHTMLAndUnsupportedEncodingPassthrough(t *testing.T) {
+	invalidateSidecarUICache()
+	t.Cleanup(invalidateSidecarUICache)
+
+	// 4.5 MiB HTML exceeding the 4 MiB rewrite cap must stream completely without truncation.
+	largePrefix := "<!doctype html><html><head></head><body>"
+	largeSuffix := "TAIL_MARKER_END</body></html>"
+	largeHTML := largePrefix + strings.Repeat("A", (4<<20)+64*1024) + largeSuffix
+	brPayload := []byte{0x1b, 0x0f, 0x00, 0x00, 0x24, 0x62, 0x72, 0x2d, 0x72, 0x61, 0x77}
+
+	sidecarSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/large":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(largeHTML))
+		case "/brotli":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Encoding", "br")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(brPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer sidecarSrv.Close()
+	sidecarPort := sidecarSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/GetSidecars") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"sidecars": []map[string]interface{}{
+					{
+						"sidecarId": "edge-plugin/ui",
+						"status":    "SIDECAR_STATUS_RUNNING",
+						"webPort":   sidecarPort,
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	// 1. Oversized HTML passes through completely without truncation or shim injection.
+	recLarge := httptest.NewRecorder()
+	p.HandleSidecarUI(recLarge, httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/edge-plugin/ui/large", nil))
+	if recLarge.Code != http.StatusOK {
+		t.Fatalf("large html status=%d, want 200", recLarge.Code)
+	}
+	if recLarge.Body.Len() != len(largeHTML) || !strings.HasSuffix(recLarge.Body.String(), largeSuffix) {
+		t.Fatalf("large html truncated: got %d bytes, want %d bytes", recLarge.Body.Len(), len(largeHTML))
+	}
+	if strings.Contains(recLarge.Body.String(), "data-mgy-sidecar-base") {
+		t.Fatalf("large html should not be rewritten")
+	}
+
+	// 2. Unsupported Content-Encoding (br) passes through byte-for-byte untouched.
+	recBr := httptest.NewRecorder()
+	p.HandleSidecarUI(recBr, httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/edge-plugin/ui/brotli", nil))
+	if recBr.Code != http.StatusOK {
+		t.Fatalf("brotli status=%d, want 200", recBr.Code)
+	}
+	if recBr.Header().Get("Content-Encoding") != "br" || !bytes.Equal(recBr.Body.Bytes(), brPayload) {
+		t.Fatalf("brotli payload corrupted: enc=%q bytes=%x", recBr.Header().Get("Content-Encoding"), recBr.Body.Bytes())
+	}
+}
+
+func TestHandleSidecarUI_HardeningFollowUp(t *testing.T) {
+	invalidateSidecarUICache()
+	t.Cleanup(invalidateSidecarUICache)
+
+	var seenSidecarToken string
+	sidecarSrvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenSidecarToken = r.Header.Get("X-Sidecar-Token")
+		switch r.URL.Path {
+		case "/no-content":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		case "/csp-edge":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'nonce-abc'; script-src-elem 'none', default-src 'self'; frame-ancestors 'none'")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodHead {
+				return
+			}
+			_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><script src="/app.js"></script><script>var s = "src='/keep";</script></head><body>ok</body></html>`))
+			return
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodHead {
+				return
+			}
+			_, _ = w.Write([]byte(`<html><head></head><body>a</body></html>`))
+		}
+	}))
+	defer sidecarSrvA.Close()
+	portA := sidecarSrvA.Listener.Addr().(*net.TCPAddr).Port
+
+	sidecarSrvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("sidecar-b-ok"))
+	}))
+	defer sidecarSrvB.Close()
+	portB := sidecarSrvB.Listener.Addr().(*net.TCPAddr).Port
+
+	sidecarBStarted := false
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/GetSidecars") {
+			list := []map[string]interface{}{
+				{
+					"sidecarId": "plugin-a/panel",
+					"status":    "SIDECAR_STATUS_RUNNING",
+					"baseUrl":   "http://127.0.0.1:" + strconv.Itoa(portA) + "?token=authoritative-secret",
+				},
+			}
+			if sidecarBStarted {
+				list = append(list, map[string]interface{}{
+					"sidecarId": "plugin-b/panel",
+					"status":    "SIDECAR_STATUS_RUNNING",
+					"webPort":   portB,
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"sidecars": list})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	// 1. Authoritative upstream token overwrites spoofed client X-Sidecar-Token, preserves early
+	//    <meta charset="utf-8"> before injected shim, ignores mismatched quotes inside inline JS,
+	//    and adapts multi-policy + nonce-shadowed + script-src-elem CSP headers properly.
+	req := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/plugin-a/panel/csp-edge", nil)
+	req.Header.Set("X-Sidecar-Token", "spoofed-client-token")
+	rec := httptest.NewRecorder()
+	p.HandleSidecarUI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("csp-edge status=%d, want 200", rec.Code)
+	}
+	if seenSidecarToken != "authoritative-secret" {
+		t.Fatalf("expected authoritative X-Sidecar-Token to overwrite spoofed header, got %q", seenSidecarToken)
+	}
+	body := rec.Body.String()
+	metaIdx := strings.Index(body, `<meta charset="utf-8">`)
+	shimIdx := strings.Index(body, `<script data-mgy-sidecar-base>`)
+	appIdx := strings.Index(body, `src="/gateway/sidecar-ui/plugin-a/panel/app.js"`)
+	if metaIdx < 0 || shimIdx < 0 || appIdx < 0 || !(metaIdx < shimIdx && shimIdx < appIdx) {
+		t.Fatalf("expected <meta charset> < shim < rewritten script order, got meta=%d shim=%d app=%d body=%q", metaIdx, shimIdx, appIdx, body)
+	}
+	if !strings.Contains(body, `var s = "src='/keep";`) {
+		t.Fatalf("mismatched quote inside inline script must not be mangled, got %q", body)
+	}
+	gotCSP := rec.Header().Get("Content-Security-Policy")
+	if strings.Contains(gotCSP, "frame-ancestors 'none'") || !strings.Contains(gotCSP, "frame-ancestors 'self'") {
+		t.Fatalf("comma-separated second CSP policy must rewrite frame-ancestors to 'self', got %q", gotCSP)
+	}
+	if !strings.Contains(gotCSP, "script-src 'self' 'unsafe-inline' 'nonce-abc' 'sha256-") {
+		t.Fatalf("nonce-shadowed script-src must still append shim hash, got %q", gotCSP)
+	}
+	if strings.Contains(gotCSP, "script-src-elem 'none'") || !strings.Contains(gotCSP, "script-src-elem 'sha256-") {
+		t.Fatalf("script-src-elem 'none' must drop 'none' and allow shim hash, got %q", gotCSP)
+	}
+
+	// 2. HEAD and 204 No Content must skip HTML shim injection so no illegal body is synthesized.
+	recHead := httptest.NewRecorder()
+	p.HandleSidecarUI(recHead, httptest.NewRequest(http.MethodHead, "/gateway/sidecar-ui/plugin-a/panel/csp-edge", nil))
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 {
+		t.Fatalf("HEAD response must not inject shim body: status=%d len=%d", recHead.Code, recHead.Body.Len())
+	}
+	rec204 := httptest.NewRecorder()
+	p.HandleSidecarUI(rec204, httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/plugin-a/panel/no-content", nil))
+	if rec204.Code != http.StatusNoContent || rec204.Body.Len() != 0 {
+		t.Fatalf("204 response must not inject shim body: status=%d len=%d", rec204.Code, rec204.Body.Len())
+	}
+
+	// 3. Cache-miss one-shot refresh: newly started sidecar resolves immediately even while 3s cache is warm.
+	sidecarBStarted = true
+	recPortB := httptest.NewRecorder()
+	p.HandleSidecarUI(recPortB, httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/_port/"+strconv.Itoa(portB)+"/home", nil))
+	if recPortB.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("expected immediate 307 redirect for newly started sidecar on cache miss, got %d", recPortB.Code)
+	}
+	if loc := recPortB.Header().Get("Location"); loc != "/gateway/sidecar-ui/plugin-b/panel/home" {
+		t.Fatalf("unexpected Location for newly started sidecar: %q", loc)
+	}
+	recDirectB := httptest.NewRecorder()
+	p.HandleSidecarUI(recDirectB, httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/plugin-b/panel/", nil))
+	if recDirectB.Code != http.StatusOK || recDirectB.Body.String() != "sidecar-b-ok" {
+		t.Fatalf("direct proxy to newly started sidecar failed: status=%d body=%q", recDirectB.Code, recDirectB.Body.String())
+	}
+}
+
+func TestHandleSidecarUI_SidecarSDKContextBridgeAndParamLifecycle(t *testing.T) {
+	invalidateSidecarUICache()
+	invalidateWorkspaceRootsCache()
+	t.Cleanup(func() {
+		invalidateSidecarUICache()
+		invalidateWorkspaceRootsCache()
+	})
+
+	home := testutil.TempHome(t)
+	wsDir := filepath.Join(home, "my repo", "demo workspace")
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatalf("mkdir temp workspace: %v", err)
+	}
+	resolvedWsDir := evalSymlinksExistingPrefix(wsDir)
+	expectedWsURI := localDirToFileURI(resolvedWsDir)
+	if !strings.HasPrefix(expectedWsURI, "file:///") || !strings.Contains(expectedWsURI, "my%20repo/demo%20workspace") {
+		t.Fatalf("unexpected localDirToFileURI output: %q", expectedWsURI)
+	}
+	// Cross-platform localDirToFileURI coverage (POSIX spaces + Windows drive paths).
+	if got := localDirToFileURI("/Users/foo/my repo"); got != "file:///Users/foo/my%20repo" {
+		t.Fatalf("posix localDirToFileURI=%q", got)
+	}
+	if got := localDirToFileURI(`C:\Users\foo\my repo`); got != "file:///C:/Users/foo/my%20repo" {
+		t.Fatalf("windows localDirToFileURI=%q", got)
+	}
+
+	const validCascadeUUID = "550e8400-e29b-41d4-a716-446655440000"
+	const emptyWsCascadeUUID = "660e8400-e29b-41d4-a716-446655440001"
+
+	var lastQuery url.Values
+	sidecarSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastQuery = r.URL.Query()
+		if lastQuery.Get("token") != "upstream-sidecar-secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/app.js" {
+			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("console.log('ok');"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; frame-ancestors 'none'")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta charset="utf-8"><script src="/preload.js"></script></head><body>panel</body></html>`))
+	}))
+	defer sidecarSrv.Close()
+	sidecarPort := sidecarSrv.Listener.Addr().(*net.TCPAddr).Port
+
+	trajCalls := 0
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetSidecars"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"sidecars": []map[string]interface{}{
+					{
+						"sidecarId": "demo-plugin/panel",
+						"status":    "SIDECAR_STATUS_RUNNING",
+						"webPort":   sidecarPort,
+						"baseUrl":   "http://127.0.0.1:" + strconv.Itoa(sidecarPort) + "?token=upstream-sidecar-secret",
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			trajCalls++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"trajectorySummaries": map[string]interface{}{
+					validCascadeUUID: map[string]interface{}{
+						"workspaces": []map[string]interface{}{
+							{"workspaceFolderAbsoluteUri": expectedWsURI},
+						},
+					},
+					emptyWsCascadeUUID: map[string]interface{}{
+						"workspaces": []map[string]interface{}{},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	// 1. /_port/<port> 307 redirect strips ticket while preserving mgy_cascade, mgy_theme, and plugin params.
+	recPort := httptest.NewRecorder()
+	p.HandleSidecarUI(recPort, httptest.NewRequest(
+		http.MethodGet,
+		"/gateway/sidecar-ui/_port/"+strconv.Itoa(sidecarPort)+"?ticket=t1&mgy_cascade="+validCascadeUUID+"&mgy_theme=dark&tab=2",
+		nil,
+	))
+	if recPort.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("_port status=%d, want 307", recPort.Code)
+	}
+	portLoc, err := url.Parse(recPort.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse _port Location: %v", err)
+	}
+	if portLoc.Path != "/gateway/sidecar-ui/demo-plugin/panel/" {
+		t.Fatalf("_port Location path=%q, want /gateway/sidecar-ui/demo-plugin/panel/", portLoc.Path)
+	}
+	portQ := portLoc.Query()
+	if portQ.Get("ticket") != "" || portQ.Get("mgy_cascade") != validCascadeUUID || portQ.Get("mgy_theme") != "dark" || portQ.Get("tab") != "2" {
+		t.Fatalf("_port Location query mismatch: %v", portQ)
+	}
+
+	// 2. Bare /gateway/sidecar-ui/demo-plugin/panel (no trailing slash) 307 redirect strips ticket and preserves mgy_*.
+	recBare := httptest.NewRecorder()
+	p.HandleSidecarUI(recBare, httptest.NewRequest(
+		http.MethodGet,
+		"/gateway/sidecar-ui/demo-plugin/panel?ticket=t1&mgy_cascade="+validCascadeUUID+"&mgy_theme=dark",
+		nil,
+	))
+	if recBare.Code != http.StatusTemporaryRedirect {
+		t.Fatalf("bare path status=%d, want 307", recBare.Code)
+	}
+	bareLoc, err := url.Parse(recBare.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse bare Location: %v", err)
+	}
+	if bareLoc.Path != "/gateway/sidecar-ui/demo-plugin/panel/" {
+		t.Fatalf("bare Location path=%q, want /gateway/sidecar-ui/demo-plugin/panel/", bareLoc.Path)
+	}
+	bareQ := bareLoc.Query()
+	if bareQ.Get("ticket") != "" || bareQ.Get("mgy_cascade") != validCascadeUUID || bareQ.Get("mgy_theme") != "dark" {
+		t.Fatalf("bare Location query mismatch: %v", bareQ)
+	}
+
+	// 3. Static JS asset skips workspace lookup and strips mgy_cascade/mgy_theme before reaching upstream.
+	trajCallsBeforeJS := trajCalls
+	recJS := httptest.NewRecorder()
+	p.HandleSidecarUI(recJS, httptest.NewRequest(
+		http.MethodGet,
+		"/gateway/sidecar-ui/demo-plugin/panel/app.js?ticket=t1&mgy_cascade="+validCascadeUUID+"&mgy_theme=dark&tab=2",
+		nil,
+	))
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("js asset status=%d, want 200", recJS.Code)
+	}
+	if trajCalls != trajCallsBeforeJS {
+		t.Fatalf("non-HTML asset should not trigger workspace resolution, trajCalls delta=%d", trajCalls-trajCallsBeforeJS)
+	}
+	if lastQuery.Has("mgy_cascade") || lastQuery.Has("mgy_theme") || lastQuery.Has("ticket") {
+		t.Fatalf("gateway-only params leaked to upstream on static asset: %v", lastQuery)
+	}
+	if lastQuery.Get("tab") != "2" || lastQuery.Get("token") != "upstream-sidecar-secret" {
+		t.Fatalf("expected plugin tab & upstream token preserved, got %v", lastQuery)
+	}
+
+	// 4. Proxied HTML strips mgy_* before reaching upstream, resolves workspace server-side,
+	//    injects context + theme variables, and updates CSP SHA-256 hash to match exact script bytes.
+	recHTML := httptest.NewRecorder()
+	p.HandleSidecarUI(recHTML, httptest.NewRequest(
+		http.MethodGet,
+		"/gateway/sidecar-ui/demo-plugin/panel/?ticket=t1&mgy_cascade="+validCascadeUUID+"&mgy_theme=dark&MGY_THEME=light&tab=2",
+		nil,
+	))
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("html status=%d, want 200 body=%q", recHTML.Code, recHTML.Body.String())
+	}
+	if lastQuery.Has("mgy_cascade") || lastQuery.Has("mgy_theme") || lastQuery.Has("MGY_THEME") || lastQuery.Has("ticket") {
+		t.Fatalf("gateway-only params leaked to upstream HTML request: %v", lastQuery)
+	}
+	if lastQuery.Get("tab") != "2" || lastQuery.Get("token") != "upstream-sidecar-secret" {
+		t.Fatalf("expected tab=2 and upstream token preserved, got %v", lastQuery)
+	}
+
+	htmlBody := recHTML.Body.String()
+	const openTag = `<script data-mgy-sidecar-base>`
+	startIdx := strings.Index(htmlBody, openTag)
+	if startIdx < 0 {
+		t.Fatalf("expected %s in rewritten HTML", openTag)
+	}
+	innerStart := startIdx + len(openTag)
+	endRel := strings.Index(htmlBody[innerStart:], `</script>`)
+	if endRel < 0 {
+		t.Fatalf("expected closing </script> for injected shim")
+	}
+	injectedScript := htmlBody[innerStart : innerStart+endRel]
+
+	if !strings.Contains(injectedScript, expectedWsURI) {
+		t.Fatalf("expected server-resolved workspace URI %q in injected shim, got %q", expectedWsURI, injectedScript)
+	}
+	if !strings.Contains(injectedScript, validCascadeUUID) {
+		t.Fatalf("expected cascadeId %q in injected shim", validCascadeUUID)
+	}
+	if !strings.Contains(injectedScript, `"theme":"dark"`) || !strings.Contains(injectedScript, `"--background":"#09090b"`) || !strings.Contains(injectedScript, `"color-scheme":"dark"`) {
+		t.Fatalf("expected dark theme variables in injected shim")
+	}
+	if strings.Contains(strings.ToLower(injectedScript), "</script><script>") {
+		t.Fatalf("unescaped closing script tag found in shim")
+	}
+
+	sum := sha256.Sum256([]byte(injectedScript))
+	wantCSPHash := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	gotCSP := recHTML.Header().Get("Content-Security-Policy")
+	if !strings.Contains(gotCSP, wantCSPHash) {
+		t.Fatalf("CSP header %q does not contain exact injected shim hash %s", gotCSP, wantCSPHash)
+	}
+
+	// 5. Script-closing / HTML-comment / JS line-separator payloads are strictly JSON-escaped.
+	evilJS := buildSidecarSDKBridgeJS(&sidecarSDKBridgeContext{
+		CascadeID:     "cid-safe",
+		HasCascade:    true,
+		WorkspaceURIs: []string{"file:///tmp/</script><script>alert(1)</script><!--\u2028\u2029"},
+		Theme:         "dark",
+		CSSVars:       sidecarThemeCSSVariables("dark"),
+	})
+	if strings.Contains(strings.ToLower(evilJS), "</script>") || strings.Contains(evilJS, "<!--") {
+		t.Fatalf("bridge JS must escape </script> and <!--, got %q", evilJS)
+	}
+	if !strings.Contains(evilJS, `\u003c/script\u003e\u003cscript\u003ealert(1)\u003c/script\u003e\u003c!--`) {
+		t.Fatalf("expected < and > escaped as \\u003c/\\u003e, got %q", evilJS)
+	}
+	if strings.ContainsRune(evilJS, '\u2028') || strings.ContainsRune(evilJS, '\u2029') ||
+		!strings.Contains(evilJS, `\u2028`) || !strings.Contains(evilJS, `\u2029`) {
+		t.Fatalf("expected U+2028/U+2029 escaped as literal \\u2028/\\u2029")
+	}
+
+	// 6. Valid cascade with no associated workspaces still injects hasCascade:true and empty uris:[].
+	recEmptyWs := httptest.NewRecorder()
+	p.HandleSidecarUI(recEmptyWs, httptest.NewRequest(
+		http.MethodGet,
+		"/gateway/sidecar-ui/demo-plugin/panel/?mgy_cascade="+emptyWsCascadeUUID,
+		nil,
+	))
+	if recEmptyWs.Code != http.StatusOK {
+		t.Fatalf("empty workspace html status=%d, want 200", recEmptyWs.Code)
+	}
+	if !strings.Contains(recEmptyWs.Body.String(), `"hasCascade":true,"uris":[]`) {
+		t.Fatalf("expected empty non-null uris array for workspace-less cascade, got %q", recEmptyWs.Body.String())
+	}
+
+	// 7. Malformed mgy_cascade (traversal or illegal chars) and spoofed ?workspace=/etc are rejected.
+	for _, badQuery := range []string{
+		"mgy_cascade=../../etc/passwd&workspace=/etc",
+		"mgy_cascade=bad.cascade.id&workspace=/etc",
+		"workspace=/etc",
+	} {
+		recBad := httptest.NewRecorder()
+		p.HandleSidecarUI(recBad, httptest.NewRequest(
+			http.MethodGet,
+			"/gateway/sidecar-ui/demo-plugin/panel/?"+badQuery,
+			nil,
+		))
+		if recBad.Code != http.StatusOK {
+			t.Fatalf("bad query %q status=%d, want 200", badQuery, recBad.Code)
+		}
+		badBody := recBad.Body.String()
+		if strings.Contains(badBody, "__ANTIGRAVITY_SIDECAR_CONFIG__") ||
+			strings.Contains(badBody, "file:///etc") ||
+			strings.Contains(badBody, "workspace-change") {
+			t.Fatalf("gateway must ignore invalid mgy_cascade / spoofed workspace for %q, got %q", badQuery, badBody)
+		}
+	}
+}
+
 func TestSecurityHardening_MethodAndCascadeIDAndSlugGuards(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
+	home := testutil.TempHome(t)
 	p := &Proxy{}
 
 	// 1. POST-only enforcement on state-mutating endpoints (HIGH-07)
@@ -922,5 +1531,216 @@ func TestPerformanceHardening_FlightCoalesceAndReactiveDeltaAndZipQuota(t *testi
 	}
 }
 
+func TestHandleMcpManage_StatesAndPluginToggleError(t *testing.T) {
+	p := setupMockUpstreamProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetMcpServerStates"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"states": [
+					{
+						"spec": {
+							"serverName": "google-developer-knowledge",
+							"serverUrl": "https://developerknowledge.googleapis.com/mcp",
+							"pluginName": "google-developer-knowledge",
+							"pluginAuthProvider": "google-cloud"
+						},
+						"status": "MCP_SERVER_STATUS_ERROR",
+						"error": "missing Google Cloud ADC credentials",
+						"needsPluginSignIn": true,
+						"tools": []
+					},
+					{
+						"spec": {
+							"serverName": "github",
+							"command": "npx",
+							"disabled": true
+						},
+						"status": "MCP_SERVER_STATUS_READY",
+						"tools": [{"name": "search_code"}]
+					}
+				],
+				"isLoading": false
+			}`))
+		case strings.HasSuffix(r.URL.Path, "/ToggleMcpServer"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":"unknown","message":"server \"google-developer-knowledge\" not found in config"}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
 
+	// 1. GET /gateway/mcp/states returns raw states + flattened backward-compatible servers.
+	wGet := httptest.NewRecorder()
+	p.HandleMcpManage(wGet, httptest.NewRequest(http.MethodGet, "/gateway/mcp/states", nil))
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /gateway/mcp/states, got %d: %s", wGet.Code, wGet.Body.String())
+	}
+	var resp struct {
+		States    []map[string]interface{} `json:"states"`
+		Servers   []map[string]interface{} `json:"servers"`
+		IsLoading bool                     `json:"isLoading"`
+	}
+	if err := json.Unmarshal(wGet.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode /gateway/mcp/states failed: %v", err)
+	}
+	if len(resp.States) != 2 || len(resp.Servers) != 2 {
+		t.Fatalf("expected 2 states and 2 servers, got %d / %d", len(resp.States), len(resp.Servers))
+	}
+	if resp.Servers[0]["pluginName"] != "google-developer-knowledge" || resp.Servers[0]["needsPluginSignIn"] != true || resp.Servers[0]["error"] != "missing Google Cloud ADC credentials" {
+		t.Fatalf("unexpected flattened server[0]: %+v", resp.Servers[0])
+	}
+	if resp.Servers[1]["enabled"] != false || resp.Servers[1]["disabled"] != true {
+		t.Fatalf("expected disabled server[1] to report enabled=false: %+v", resp.Servers[1])
+	}
 
+	// 2. Method enforcement on /gateway/mcp/states and /gateway/mcp/toggle.
+	wBadStates := httptest.NewRecorder()
+	p.HandleMcpManage(wBadStates, httptest.NewRequest(http.MethodPost, "/gateway/mcp/states", nil))
+	if wBadStates.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /gateway/mcp/states, got %d", wBadStates.Code)
+	}
+	wBadToggle := httptest.NewRecorder()
+	p.HandleMcpManage(wBadToggle, httptest.NewRequest(http.MethodGet, "/gateway/mcp/toggle", nil))
+	if wBadToggle.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET /gateway/mcp/toggle, got %d", wBadToggle.Code)
+	}
+
+	// 3. Plugin-managed ToggleMcpServer error ("not found in config") is translated cleanly.
+	reqToggle := httptest.NewRequest(http.MethodPost, "/gateway/mcp/toggle", strings.NewReader(`{"serverName":"google-developer-knowledge","enabled":false}`))
+	reqToggle.Header.Set("X-Antigravity-Lang", "en")
+	wToggle := httptest.NewRecorder()
+	p.HandleMcpManage(wToggle, reqToggle)
+	if wToggle.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 for plugin toggle failure, got %d", wToggle.Code)
+	}
+	if !strings.Contains(wToggle.Body.String(), "managed by a plugin") {
+		t.Fatalf("expected clean plugin guidance error, got: %s", wToggle.Body.String())
+	}
+}
+
+func TestGitDiscardStagedRenamedAndUnbornHead(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not available")
+	}
+
+	runGitCmd := func(t *testing.T, dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+		return string(out)
+	}
+
+	// --- Part 1: Repository with existing commits covering M, MM, A, D, R, and R-over-existing ---
+	repo := t.TempDir()
+	t.Setenv("ALLOWED_WORKSPACE_ROOTS", repo)
+	runGitCmd(t, repo, "init")
+	runGitCmd(t, repo, "config", "core.autocrlf", "false")
+	runGitCmd(t, repo, "config", "user.email", "test@example.com")
+	runGitCmd(t, repo, "config", "user.name", "Test")
+
+	for name, body := range map[string]string{
+		"mod.txt":     "orig-mod\n",
+		"mod2.txt":    "orig-mod2\n",
+		"del.txt":     "orig-del\n",
+		"ren_src.txt": "orig-ren-line-1\norig-ren-line-2\norig-ren-line-3\n",
+		"mv_src.txt":  "unique-source-payload-alpha-beta-gamma-delta-0123456789\nsecond-line-for-rename-detection\n",
+		"mv_dst.txt":  "different-existing-destination-content-xyz-9876543210\n",
+	} {
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGitCmd(t, repo, "add", ".")
+	runGitCmd(t, repo, "commit", "-m", "init")
+
+	// Prepare all staged states:
+	// 1. M  (staged modification)
+	_ = os.WriteFile(filepath.Join(repo, "mod.txt"), []byte("staged-mod\n"), 0o644)
+	runGitCmd(t, repo, "add", "mod.txt")
+	// 2. MM (staged + worktree modification)
+	_ = os.WriteFile(filepath.Join(repo, "mod2.txt"), []byte("staged-mod2\n"), 0o644)
+	runGitCmd(t, repo, "add", "mod2.txt")
+	_ = os.WriteFile(filepath.Join(repo, "mod2.txt"), []byte("worktree-mod2\n"), 0o644)
+	// 3. A  (staged addition)
+	_ = os.WriteFile(filepath.Join(repo, "added.txt"), []byte("new-staged\n"), 0o644)
+	runGitCmd(t, repo, "add", "added.txt")
+	// 4. D  (staged deletion)
+	runGitCmd(t, repo, "rm", "del.txt")
+	// 5. R  (staged rename to brand-new target)
+	runGitCmd(t, repo, "mv", "ren_src.txt", "ren_dst.txt")
+	// 6. git mv -f overwriting an existing HEAD file (shows as M mv_dst.txt + D mv_src.txt)
+	runGitCmd(t, repo, "mv", "-f", "mv_src.txt", "mv_dst.txt")
+
+	p := &Proxy{}
+	discardAll := []string{"mod.txt", "mod2.txt", "added.txt", "del.txt", "ren_dst.txt", "mv_dst.txt", "mv_src.txt"}
+	body, _ := json.Marshal(map[string]interface{}{
+		"repoPath": repo,
+		"paths":    discardAll,
+	})
+	w := httptest.NewRecorder()
+	p.HandleGitExtra(w, httptest.NewRequest(http.MethodPost, "/gateway/git/discard", bytes.NewReader(body)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 discarding staged files, got %d: %s", w.Code, w.Body.String())
+	}
+
+	if st := strings.TrimSpace(runGitCmd(t, repo, "status", "--porcelain")); st != "" {
+		t.Fatalf("expected completely clean repo after discarding staged changes, got:\n%s", st)
+	}
+	checkContent := func(name, want string) {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(repo, name))
+		if err != nil {
+			t.Fatalf("read %s failed: %v", name, err)
+		}
+		if string(b) != want {
+			t.Fatalf("%s content = %q, want %q", name, string(b), want)
+		}
+	}
+	checkContent("mod.txt", "orig-mod\n")
+	checkContent("mod2.txt", "orig-mod2\n")
+	checkContent("del.txt", "orig-del\n")
+	checkContent("ren_src.txt", "orig-ren-line-1\norig-ren-line-2\norig-ren-line-3\n")
+	checkContent("mv_src.txt", "unique-source-payload-alpha-beta-gamma-delta-0123456789\nsecond-line-for-rename-detection\n")
+	checkContent("mv_dst.txt", "different-existing-destination-content-xyz-9876543210\n")
+	for _, removed := range []string{"added.txt", "ren_dst.txt"} {
+		if _, err := os.Stat(filepath.Join(repo, removed)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be deleted, stat err=%v", removed, err)
+		}
+	}
+
+	// Idempotent second call on clean paths must also succeed with 200 OK.
+	w2 := httptest.NewRecorder()
+	p.HandleGitExtra(w2, httptest.NewRequest(http.MethodPost, "/gateway/git/discard", bytes.NewReader(body)))
+	if w2.Code != http.StatusOK {
+		t.Fatalf("expected idempotent 200 on clean paths, got %d: %s", w2.Code, w2.Body.String())
+	}
+
+	// --- Part 2: Unborn HEAD (brand-new git init with zero commits) ---
+	unborn := t.TempDir()
+	t.Setenv("ALLOWED_WORKSPACE_ROOTS", unborn)
+	runGitCmd(t, unborn, "init")
+	runGitCmd(t, unborn, "config", "core.autocrlf", "false")
+	_ = os.WriteFile(filepath.Join(unborn, "first.txt"), []byte("hello\n"), 0o644)
+	runGitCmd(t, unborn, "add", "first.txt")
+
+	bodyUnborn, _ := json.Marshal(map[string]interface{}{
+		"repoPath": unborn,
+		"path":     "first.txt",
+	})
+	wUnborn := httptest.NewRecorder()
+	p.HandleGitExtra(wUnborn, httptest.NewRequest(http.MethodPost, "/gateway/git/discard", bytes.NewReader(bodyUnborn)))
+	if wUnborn.Code != http.StatusOK {
+		t.Fatalf("expected 200 discarding staged file on unborn HEAD, got %d: %s", wUnborn.Code, wUnborn.Body.String())
+	}
+	if st := strings.TrimSpace(runGitCmd(t, unborn, "status", "--porcelain")); st != "" {
+		t.Fatalf("expected clean unborn repo, got:\n%s", st)
+	}
+	if _, err := os.Stat(filepath.Join(unborn, "first.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected first.txt removed on unborn HEAD, err=%v", err)
+	}
+}

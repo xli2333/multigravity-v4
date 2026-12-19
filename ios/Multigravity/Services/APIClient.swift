@@ -1,6 +1,6 @@
 import Foundation
 
-public final class APIClient: Sendable {
+public nonisolated final class APIClient: Sendable {
     public static let shared = APIClient()
     
     let transport: NetworkTransport
@@ -30,12 +30,76 @@ public final class APIClient: Sendable {
     public static let sharedDecoder = JSONDecoder()
     public static let sharedEncoder = JSONEncoder()
 
+    internal static func formattedServerErrorMessage(
+        data: Data,
+        headers: [AnyHashable: Any],
+        statusCode: Int
+    ) -> String {
+        let parsed = ErrorDiagnostics.extractBodySummary(
+            from: data,
+            headers: headers,
+            statusCode: statusCode
+        )
+        if let mgy = parsed.mgyError, !mgy.isEmpty, !parsed.detail.lowercased().contains(mgy) {
+            return "[\(mgy)] \(parsed.detail)"
+        }
+        return parsed.detail
+    }
+
+    internal func postTokenRevokedIfCurrentEpoch(
+        _ reqEpoch: UInt64,
+        url: URL? = nil,
+        data: Data? = nil,
+        response: HTTPURLResponse? = nil
+    ) {
+        guard GatewayRuntimeState.shared.epoch == reqEpoch else { return }
+        if let response, CloudflareAccessAuth.isCloudflareAccessRejection(response: response, data: data) {
+            // Never unpair the gateway when Cloudflare Access edge rejects or redirects a request.
+            return
+        }
+        if CloudflareAccessAuth.isCloudflareAccessRejectionBody(data) {
+            return
+        }
+        if let url {
+            // Never unpair the active gateway because of a 401 from a stale/non-active origin.
+            guard NetworkTransport.isConfiguredGatewayOrigin(url),
+                  !GatewayRuntimeState.shared.isOriginOwnedByInactiveProfile(url) else {
+                return
+            }
+        }
+        if let data,
+           E2EECrypto.parseClockSkewServerTimestamp(statusCode: 401, data: data) != nil {
+            // Transient E2EE replay clock-skew rejection is NOT a revoked device token.
+            return
+        }
+        DiagnosticLogStore.shared.record(tag: "Auth", message: "Device token revoked (401) on \(url?.host ?? "active")", level: "ERROR")
+        NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil, userInfo: ["epoch": reqEpoch])
+    }
+
+    public static let defaultRPCTimeout: TimeInterval = 15.0
+    public static let largePayloadRPCTimeout: TimeInterval = 180.0
+    public static let largePayloadByteThreshold: Int = 256 * 1024
+
+    internal static func resolvedRPCTimeout(
+        explicitTimeout: TimeInterval?,
+        bodyByteCount: Int
+    ) -> TimeInterval {
+        let candidate = explicitTimeout ?? defaultRPCTimeout
+        let base = candidate > 0 ? candidate : defaultRPCTimeout
+        if bodyByteCount >= largePayloadByteThreshold {
+            return max(base, largePayloadRPCTimeout)
+        }
+        return base
+    }
+
     // Core ConnectRPC POST request
-    public func rpc<Req: Encodable, Resp: Decodable>(
+    @concurrent
+    public func rpc<Req: Encodable & Sendable, Resp: Decodable & Sendable>(
         method: String,
         body: Req,
         baseURL: URL,
-        additionalHeaders: [String: String]? = nil
+        additionalHeaders: [String: String]? = nil,
+        timeoutInterval: TimeInterval? = nil
     ) async throws -> Resp {
         let endpoint = baseURL.appendingPathComponent("api/exa.language_server_pb.LanguageServerService/\(method)")
         var request = URLRequest(url: endpoint)
@@ -47,14 +111,20 @@ public final class APIClient: Sendable {
                 request.setValue(v, forHTTPHeaderField: k)
             }
         }
-        request.httpBody = try Self.sharedEncoder.encode(body)
-        request.timeoutInterval = 15.0
+        let encodedBody = try Self.sharedEncoder.encode(body)
+        request.httpBody = encodedBody
+        request.timeoutInterval = Self.resolvedRPCTimeout(
+            explicitTimeout: timeoutInterval,
+            bodyByteCount: encodedBody.count
+        )
         
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await transport.send(request: request)
         } catch {
+            DiagnosticLogStore.shared.recordError(tag: "RPC", message: "\(method) transport failed", error: error)
             throw APIError.networkError(error.localizedDescription)
         }
         
@@ -64,10 +134,23 @@ public final class APIClient: Sendable {
         
         guard (200...299).contains(httpResp.statusCode) else {
             if httpResp.statusCode == 401 {
-                NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil)
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: endpoint, data: data, response: httpResp)
             }
-            let errorMsg = String(data: data, encoding: .utf8) ?? httpResp.description
-            throw APIError.serverError(statusCode: httpResp.statusCode, message: errorMsg)
+            if let upstreamErr = APIError.upstreamUnavailableIfMatched(
+                statusCode: httpResp.statusCode,
+                headers: httpResp.allHeaderFields,
+                data: data
+            ) {
+                DiagnosticLogStore.shared.record(tag: "RPC", message: "\(method) HTTP \(httpResp.statusCode) upstream_not_connected", level: "WARN")
+                throw upstreamErr
+            }
+            let combinedMsg = Self.formattedServerErrorMessage(
+                data: data,
+                headers: httpResp.allHeaderFields,
+                statusCode: httpResp.statusCode
+            )
+            DiagnosticLogStore.shared.record(tag: "RPC", message: "\(method) HTTP \(httpResp.statusCode): \(combinedMsg)", level: "ERROR")
+            throw APIError.serverError(statusCode: httpResp.statusCode, message: combinedMsg)
         }
         
         // Handle void/empty responses safely (ConnectRPC void methods like SendUserCascadeMessage)

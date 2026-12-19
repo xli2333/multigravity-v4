@@ -7,7 +7,9 @@ public struct AccountQuotaSheet: View {
     public let isLoadingTokenHistory: Bool
     public let onLoadTokenHistory: ((Bool) async -> Void)?
     public let onSwitch: ((String) async throws -> Void)?
+    public let onClaimBankedReset: ((String, String) async throws -> Void)?
     public let onRefresh: (() async throws -> Void)?
+    public let onLazyRefresh: (() async -> Void)?
     public let onAppearFetch: (() async -> Void)?
 
     /// 是否显示账号切换按钮。网关会先退出电脑上的 Antigravity 再注入新账号。
@@ -21,7 +23,9 @@ public struct AccountQuotaSheet: View {
         isLoadingTokenHistory: Bool = false,
         onLoadTokenHistory: ((Bool) async -> Void)? = nil,
         onSwitch: ((String) async throws -> Void)? = nil,
+        onClaimBankedReset: ((String, String) async throws -> Void)? = nil,
         onRefresh: (() async throws -> Void)? = nil,
+        onLazyRefresh: (() async -> Void)? = nil,
         onAppearFetch: (() async -> Void)? = nil,
         enableSwitchButton: Bool = true,
         linkMonitor: ConversationEventsClient? = nil
@@ -32,7 +36,9 @@ public struct AccountQuotaSheet: View {
         self.isLoadingTokenHistory = isLoadingTokenHistory
         self.onLoadTokenHistory = onLoadTokenHistory
         self.onSwitch = onSwitch
+        self.onClaimBankedReset = onClaimBankedReset
         self.onRefresh = onRefresh
+        self.onLazyRefresh = onLazyRefresh
         self.onAppearFetch = onAppearFetch
         self.enableSwitchButton = enableSwitchButton
     }
@@ -45,6 +51,7 @@ public struct AccountQuotaSheet: View {
                 isLoadingTokenHistory: isLoadingTokenHistory,
                 onLoadTokenHistory: onLoadTokenHistory,
                 onSwitch: onSwitch,
+                onClaimBankedReset: onClaimBankedReset,
                 onRefresh: onRefresh,
                 onAppearFetch: onAppearFetch,
                 enableSwitchButton: enableSwitchButton,

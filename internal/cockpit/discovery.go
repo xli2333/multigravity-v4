@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -42,44 +43,52 @@ func InvalidatePortCache() {
 	cachedReportExpiry = time.Time{}
 	cachedWsPort = 0
 	cachedWsExpiry = time.Time{}
+	invalidateCockpitConfigCache()
 }
 
 // VerifyReportPort tests whether a given TCP port responds to Cockpit's /report HTTP query.
 // SEC (MED-08): Probes without sending the secret report token so blind port scans never leak credentials
 // to arbitrary local listeners, and requires a Cockpit signature when HTTP 200 is returned.
 func VerifyReportPort(port int, _ string, timeout time.Duration) bool {
+	ok, _ := verifyReportPortDetailed(port, timeout)
+	return ok
+}
+
+func verifyReportPortDetailed(port int, timeout time.Duration) (ok bool, hasSignature bool) {
 	if port <= 0 {
-		return false
+		return false, false
 	}
 	if !IsCockpitListening(port, timeout) {
-		return false
+		return false, false
 	}
 
 	reqURL := fmt.Sprintf("http://127.0.0.1:%d/report?format=yaml", port)
-	client := &http.Client{Timeout: timeout}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, reqURL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
-		return false
+		return false, false
 	}
 
-	resp, err := client.Do(req)
+	resp, err := cockpitLoopbackHTTPClient.Do(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer resp.Body.Close()
 
 	// Cockpit Tools responds with 401 Unauthorized when token is omitted/invalid
 	if resp.StatusCode == http.StatusUnauthorized {
-		return true
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		return true, false
 	}
 
 	buf, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	content := string(buf)
-	hasSignature := strings.Contains(content, "service:") || strings.Contains(content, "metric:") || strings.Contains(content, "Cockpit")
+	hasSig := strings.Contains(content, "service:") || strings.Contains(content, "metric:") || strings.Contains(content, "Cockpit")
 	if resp.StatusCode == http.StatusOK {
-		return hasSignature
+		return hasSig, hasSig
 	}
-	return hasSignature
+	return hasSig, hasSig
 }
 
 // VerifyWsPort tests whether a given TCP port accepts WebSocket connections.
@@ -104,33 +113,51 @@ func VerifyWsPort(port int, timeout time.Duration) bool {
 	return true
 }
 
+// parseWindowsNetstatListeningPortsForPID parses `netstat -ano` output and returns
+// unique TCP listening ports strictly owned by pid (exact field match on column 5).
+func parseWindowsNetstatListeningPortsForPID(netstatOutput string, pid int) []int {
+	if pid <= 0 {
+		return nil
+	}
+	pidStr := strconv.Itoa(pid)
+	var ports []int
+	seen := make(map[int]bool)
+	for _, line := range strings.Split(netstatOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 || !strings.EqualFold(fields[0], "TCP") || !strings.EqualFold(fields[3], "LISTENING") || fields[4] != pidStr {
+			continue
+		}
+		localAddr := fields[1]
+		idx := strings.LastIndex(localAddr, ":")
+		if idx == -1 {
+			continue
+		}
+		if p, convErr := strconv.Atoi(localAddr[idx+1:]); convErr == nil && p > 0 && p <= 65535 && !seen[p] {
+			seen[p] = true
+			ports = append(ports, p)
+		}
+	}
+	return ports
+}
+
 // GetListeningPortsForPID extracts all TCP listening ports for a given process PID.
 func GetListeningPortsForPID(pid int) []int {
 	if pid <= 0 {
 		return nil
 	}
 
-	var output []byte
-	var err error
-
 	if runtime.GOOS == "windows" {
 		out, runErr := runCmdTimeout(5*time.Second, "netstat", "-ano")
-		if runErr == nil {
-			pidStr := strconv.Itoa(pid)
-			var matchedLines []string
-			for _, line := range strings.Split(string(out), "\n") {
-				if strings.Contains(line, pidStr) && strings.Contains(strings.ToUpper(line), "LISTENING") {
-					matchedLines = append(matchedLines, line)
-				}
-			}
-			output = []byte(strings.Join(matchedLines, "\n"))
-		}
-	} else {
-		// macOS / Linux: use lsof
-		output, err = runCmdTimeout(5*time.Second, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strconv.Itoa(pid))
-		if err != nil || len(output) == 0 {
+		if runErr != nil || len(out) == 0 {
 			return nil
 		}
+		return parseWindowsNetstatListeningPortsForPID(string(out), pid)
+	}
+
+	// macOS / Linux: use lsof
+	output, err := runCmdTimeout(5*time.Second, "lsof", "-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", strconv.Itoa(pid))
+	if err != nil || len(output) == 0 {
+		return nil
 	}
 
 	matches := listenPortRegex.FindAllStringSubmatch(string(output), -1)
@@ -151,28 +178,108 @@ func GetListeningPortsForPID(pid int) []int {
 	return ports
 }
 
+func isWindowsDrivePrefix(s string) bool {
+	if len(s) < 3 {
+		return false
+	}
+	c := s[0]
+	isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+	return isLetter && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
+func hasWindowsSecondaryArg(prefix string) bool {
+	if strings.Contains(prefix, "\t") ||
+		strings.Contains(prefix, " /") ||
+		strings.Contains(prefix, " -") ||
+		strings.Contains(prefix, ` \\`) {
+		return true
+	}
+	for i := 0; i+3 < len(prefix); i++ {
+		if prefix[i] == ' ' && isWindowsDrivePrefix(prefix[i+1:]) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractCommandExecutable(cmdline string) string {
+	trimmed := strings.TrimSpace(cmdline)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed[0] == '"' || trimmed[0] == '\'' {
+		quote := trimmed[0]
+		if end := strings.IndexByte(trimmed[1:], quote); end >= 0 {
+			return trimmed[1 : 1+end]
+		}
+		return trimmed[1:]
+	}
+	lower := strings.ToLower(trimmed)
+	if idx := strings.Index(lower, ".app/contents/macos/"); idx > 0 {
+		prefix := trimmed[:idx]
+		// Only accept absolute macOS bundle paths whose parent directory contains no whitespace
+		// (rejects spoofed arguments such as "python3 Applications/Cockpit Tools.app/..." or
+		// "/usr/bin/vim Cockpit Tools.app/...").
+		if strings.HasPrefix(trimmed, "/") {
+			if lastSlash := strings.LastIndexByte(prefix, '/'); lastSlash >= 0 {
+				parentDir := prefix[:lastSlash]
+				bundleName := prefix[lastSlash+1:]
+				parentClean := !strings.ContainsAny(parentDir, " \t")
+				bundleOK := !strings.ContainsAny(bundleName, " \t") || strings.EqualFold(bundleName, "cockpit tools")
+				if parentClean && bundleOK {
+					restStart := idx + len(".app/contents/macos/")
+					rest := trimmed[restStart:]
+					if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+						return trimmed[:restStart+sp]
+					}
+					return trimmed
+				}
+			}
+		}
+	}
+	if idx := strings.Index(lower, ".exe"); idx > 0 {
+		end := idx + len(".exe")
+		if end == len(trimmed) || trimmed[end] == ' ' || trimmed[end] == '\t' {
+			prefix := trimmed[:idx]
+			if !strings.ContainsAny(prefix, " \t") {
+				return trimmed[:end]
+			}
+			// Allow spaces inside an unquoted Windows executable path only when the command
+			// begins with a drive letter or UNC root and contains no secondary path/flag arguments.
+			if (isWindowsDrivePrefix(trimmed) || strings.HasPrefix(trimmed, `\\`)) && !hasWindowsSecondaryArg(prefix) {
+				return trimmed[:end]
+			}
+		}
+	}
+	if fields := strings.Fields(trimmed); len(fields) > 0 {
+		return fields[0]
+	}
+	return ""
+}
+
 func isCockpitCommandLine(cmdline string) bool {
 	lower := strings.ToLower(strings.TrimSpace(cmdline))
 	if lower == "" || strings.Contains(lower, "<defunct>") {
 		return false
 	}
-	fields := strings.Fields(cmdline)
-	if len(fields) > 0 {
-		base := strings.ToLower(filepath.Base(fields[0]))
-		if base == "cockpit-tools" || base == "cockpit-tools.exe" {
-			return true
-		}
+	exe := extractCommandExecutable(cmdline)
+	if exe == "" {
+		return false
 	}
-	return strings.Contains(cmdline, "Cockpit Tools.app/Contents/MacOS/") ||
-		strings.Contains(lower, "/cockpit-tools") ||
-		strings.Contains(lower, `\cockpit-tools.exe`)
+	exeNorm := strings.ReplaceAll(exe, `\`, "/")
+	exeLower := strings.ToLower(exeNorm)
+	base := strings.ToLower(filepath.Base(exeNorm))
+	if base == "cockpit-tools" || base == "cockpit-tools.exe" {
+		return true
+	}
+	return strings.Contains(exeLower, "/cockpit tools.app/contents/macos/") && base != "" && base != "." && base != "/"
 }
 
 func isTrustedCockpitPID(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	if pid == os.Getpid() {
+	if testing.Testing() && pid == os.Getpid() {
 		return true
 	}
 	if runtime.GOOS == "windows" {
@@ -182,7 +289,7 @@ func isTrustedCockpitPID(pid int) bool {
 		}
 		return strings.Contains(strings.ToLower(string(out)), "cockpit-tools")
 	}
-	args := []string{"-p", strconv.Itoa(pid), "-o", "uid=,command="}
+	args := []string{"-ww", "-p", strconv.Itoa(pid), "-o", "uid=,command="}
 	out, err := runCmdTimeout(3*time.Second, "ps", args...)
 	if err != nil {
 		return false
@@ -199,8 +306,14 @@ func isTrustedCockpitPID(pid int) bool {
 	return isCockpitCommandLine(cmdPart)
 }
 
+var findCockpitPIDsFn = findCockpitPIDsImpl
+
 // FindCockpitPIDs locates running Cockpit Tools PIDs owned by the current user.
 func FindCockpitPIDs() []int {
+	return findCockpitPIDsFn()
+}
+
+func findCockpitPIDsImpl() []int {
 	var pids []int
 	seen := make(map[int]bool)
 
@@ -217,9 +330,9 @@ func FindCockpitPIDs() []int {
 		var out []byte
 		var err error
 		if uid := os.Getuid(); uid >= 0 {
-			out, err = runCmdTimeout(3*time.Second, "ps", "-u", strconv.Itoa(uid), "-o", "pid=,command=")
+			out, err = runCmdTimeout(3*time.Second, "ps", "-ww", "-u", strconv.Itoa(uid), "-o", "pid=,command=")
 		} else {
-			out, err = runCmdTimeout(3*time.Second, "ps", "-eo", "pid=,command=")
+			out, err = runCmdTimeout(3*time.Second, "ps", "-ww", "-eo", "pid=,command=")
 		}
 		if err == nil {
 			for _, rawLine := range strings.Split(string(out), "\n") {
@@ -244,14 +357,25 @@ func FindCockpitPIDs() []int {
 	return pids
 }
 
-// isCandidatePortOwnedByTrustedProcess verifies that an unconfigured fallback port belongs to a verified
-// Cockpit Tools process (or the current process in unit tests) before sending any credentials to it.
+var checkPortOwnerFn = isCandidatePortOwnedByTrustedProcess
+
+// isCandidatePortOwnedByTrustedProcess verifies that a port belongs to a verified
+// Cockpit Tools process (in unit tests, in-process httptest listeners owned by os.Getpid() are also permitted).
 func isCandidatePortOwnedByTrustedProcess(port int, trustedPIDs []int) bool {
 	if port <= 0 {
 		return false
 	}
 	trustedSet := make(map[int]bool, len(trustedPIDs)+1)
-	trustedSet[os.Getpid()] = true
+	if testing.Testing() {
+		trustedSet[os.Getpid()] = true
+		if runtime.GOOS == "windows" {
+			for _, lp := range GetListeningPortsForPID(os.Getpid()) {
+				if lp == port {
+					return true
+				}
+			}
+		}
+	}
 	for _, p := range trustedPIDs {
 		trustedSet[p] = true
 		for _, lp := range GetListeningPortsForPID(p) {
@@ -342,20 +466,23 @@ func ResolveActiveReportPort(token string, configuredPort int) (int, error) {
 	expiry := cachedReportExpiry
 	portCacheMutex.RUnlock()
 
+	// 1. Check in-memory cache (still requires Cockpit signature or verified PID ownership)
+	pids := FindCockpitPIDs()
 	if cached > 0 && now.Before(expiry) {
-		if VerifyReportPort(cached, token, 300*time.Millisecond) {
+		if checkPortOwnerFn(cached, pids) && VerifyReportPort(cached, token, 300*time.Millisecond) {
 			return cached, nil
 		}
 	}
 
-	// 2. Check configured port directly (tokenless VerifyReportPort)
-	if configuredPort > 0 && VerifyReportPort(configuredPort, token, 400*time.Millisecond) {
-		updateReportCache(configuredPort)
-		return configuredPort, nil
+	// 2. Check configured port directly (tokenless probe; 401-only requires verified PID ownership)
+	if configuredPort > 0 {
+		if ok, hasSig := verifyReportPortDetailed(configuredPort, 400*time.Millisecond); ok && (hasSig || checkPortOwnerFn(configuredPort, pids)) {
+			updateReportCache(configuredPort)
+			return configuredPort, nil
+		}
 	}
 
 	// 3. Process-level discovery: inspect ports listening by verified cockpit-tools PIDs
-	pids := FindCockpitPIDs()
 	for _, pid := range pids {
 		ports := GetListeningPortsForPID(pid)
 		for _, port := range ports {
@@ -374,7 +501,7 @@ func ResolveActiveReportPort(token string, configuredPort int) (int, error) {
 			if port == configuredPort {
 				continue
 			}
-			if !isCandidatePortOwnedByTrustedProcess(port, pids) {
+			if !checkPortOwnerFn(port, pids) {
 				continue
 			}
 			if VerifyReportPort(port, token, 250*time.Millisecond) {
@@ -406,20 +533,20 @@ func ResolveActiveWsPort() (int, string, error) {
 		serverJsonPort = serverInfo.WsPort
 	}
 
+	pids := FindCockpitPIDs()
 	if cached > 0 && now.Before(expiry) {
-		if VerifyWsPort(cached, 300*time.Millisecond) {
+		if checkPortOwnerFn(cached, pids) && VerifyWsPort(cached, 300*time.Millisecond) {
 			return cached, authToken, nil
 		}
 	}
 
-	// 2. Check server.json port
-	if serverJsonPort > 0 && VerifyWsPort(serverJsonPort, 400*time.Millisecond) {
+	// 2. Check server.json port (requires verified PID ownership so stale server.json never leaks AuthToken)
+	if serverJsonPort > 0 && checkPortOwnerFn(serverJsonPort, pids) && VerifyWsPort(serverJsonPort, 400*time.Millisecond) {
 		updateWsCache(serverJsonPort)
 		return serverJsonPort, authToken, nil
 	}
 
 	// 3. Process-level discovery (verified Cockpit PIDs only)
-	pids := FindCockpitPIDs()
 	for _, pid := range pids {
 		ports := GetListeningPortsForPID(pid)
 		for _, port := range ports {
@@ -431,7 +558,7 @@ func ResolveActiveWsPort() (int, string, error) {
 		}
 	}
 
-	// 4. Candidate port pool (configured port directly; unconfigured ports require trusted PID ownership)
+	// 4. Candidate port pool (all candidate ports require trusted PID ownership)
 	var configuredWsPort int
 	if cfg, err := getCockpitConfig(); err == nil && cfg != nil {
 		type cfgWithWs struct {
@@ -447,8 +574,8 @@ func ResolveActiveWsPort() (int, string, error) {
 		}
 	}
 
-	if configuredWsPort > 0 && VerifyWsPort(configuredWsPort, 250*time.Millisecond) {
-		slog.Info(fmt.Sprintf("[Cockpit] 🎯 Auto-detected active WebSocket port via configured ws_port: %d", configuredWsPort))
+	if configuredWsPort > 0 && len(pids) > 0 && checkPortOwnerFn(configuredWsPort, pids) && VerifyWsPort(configuredWsPort, 250*time.Millisecond) {
+		slog.Info(fmt.Sprintf("[Cockpit] 🎯 Auto-detected active WebSocket port via verified configured ws_port: %d", configuredWsPort))
 		updateWsCache(configuredWsPort)
 		return configuredWsPort, authToken, nil
 	}
@@ -459,7 +586,7 @@ func ResolveActiveWsPort() (int, string, error) {
 			if port == serverJsonPort || port == configuredWsPort {
 				continue
 			}
-			if !isCandidatePortOwnedByTrustedProcess(port, pids) {
+			if !checkPortOwnerFn(port, pids) {
 				continue
 			}
 			if VerifyWsPort(port, 250*time.Millisecond) {

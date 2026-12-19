@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +13,7 @@ import (
 
 	"antigravity-mobile/internal/config"
 	"antigravity-mobile/internal/proxy"
+	"antigravity-mobile/internal/securefile"
 )
 
 func sampleHexToken(prefix string) string {
@@ -41,14 +41,8 @@ func TestPushDeviceStore_PersistenceAndLifecycle(t *testing.T) {
 		t.Fatalf("UpsertLiveActivityToken failed: %v", err)
 	}
 
-	// Verify 0600 file permissions
-	fi, err := os.Stat(storePath)
-	if err != nil {
-		t.Fatalf("stat storePath: %v", err)
-	}
-	if fi.Mode().Perm() != 0600 {
-		t.Errorf("expected 0600 perms, got %o", fi.Mode().Perm())
-	}
+	// Verify owner-only file permissions (0600 on Unix; protected current-user DACL on Windows)
+	securefile.AssertPrivateFile(t, storePath)
 
 	// Reload from disk
 	store2, err := NewPushDeviceStore(storePath)
@@ -214,7 +208,9 @@ func TestLiveActivityDispatcher_StartThrottleCriticalAndEnd(t *testing.T) {
 	curTime := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
 	disp.nowFunc = func() time.Time { return curTime }
 
-	// 1. Push-to-Start when no active activity token exists yet
+	// 1. Short-task debounce: at t=0s, non-pending Push-to-Start is deferred (< 15s);
+	//    once the run stays active past 15s, Push-to-Start fires with StartedAt anchored at t=0s.
+	firstSeen := curTime
 	details := &proxy.TrajectoryDetails{
 		CascadeID:  "casc-live-1",
 		Title:      strings.Repeat("超长会话标题测试", 20),
@@ -224,6 +220,15 @@ func TestLiveActivityDispatcher_StartThrottleCriticalAndEnd(t *testing.T) {
 			{ID: "t1", ToolSummary: "编译测试", CommandLine: strings.Repeat("go test ", 40)},
 		},
 	}
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if len(requests) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected non-pending Push-to-Start to be debounced at t=0s, got %+v", requests)
+	}
+	mu.Unlock()
+
+	curTime = curTime.Add(15 * time.Second)
 	disp.SyncFromDetails(context.Background(), details)
 
 	mu.Lock()
@@ -238,6 +243,10 @@ func TestLiveActivityDispatcher_StartThrottleCriticalAndEnd(t *testing.T) {
 	if requests[0].Alert.Sound != "" {
 		mu.Unlock()
 		t.Fatalf("expected empty sound on start event so Live Activity push-to-start is silent, got %q", requests[0].Alert.Sound)
+	}
+	if requests[0].ContentState.StartedAt != float64(firstSeen.Unix()) {
+		mu.Unlock()
+		t.Fatalf("expected StartedAt %.0f, got %.0f", float64(firstSeen.Unix()), requests[0].ContentState.StartedAt)
 	}
 	if requests[0].ContentState.LastUpdated != float64(curTime.Unix()) {
 		mu.Unlock()
@@ -274,13 +283,22 @@ func TestLiveActivityDispatcher_StartThrottleCriticalAndEnd(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 5. Routine update after throttle interval (20s) -> sent with budget-friendly priority 5!
+	// 5. Routine update within 60s throttle interval (45s) -> skipped; after 60s (62s) -> sent with priority 5!
 	curTime = curTime.Add(20 * time.Second)
 	details.PendingInteraction = nil
 	details.TotalSteps = 4
 	disp.SyncFromDetails(context.Background(), details) // status WAITING_APPROVAL -> RUNNING (critical, p=10)
-	curTime = curTime.Add(20 * time.Second)
+	curTime = curTime.Add(45 * time.Second)
 	details.TotalSteps = 5
+	disp.SyncFromDetails(context.Background(), details) // routine within 60s window -> throttled
+	mu.Lock()
+	if len(requests) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected routine update at 45s (< 60s window) to be throttled, got %d requests", len(requests))
+	}
+	mu.Unlock()
+
+	curTime = curTime.Add(17 * time.Second) // 62s since last send >= 60s
 	disp.SyncFromDetails(context.Background(), details) // routine step 4 -> 5 (p=5)
 
 	mu.Lock()
@@ -335,7 +353,7 @@ func TestAPNsRelayClient_SoundPreferences(t *testing.T) {
 	tok2 := sampleHexToken("2222")
 	_ = store.UpsertAlertToken("dev-default", "ios", tok1, "production", nil, nil)
 	_ = store.UpsertAlertToken("dev-custom", "ios", tok2, "production", nil, nil)
-	if err := store.UpdateSoundPreferences("dev-custom", "chime", "electronic"); err != nil {
+	if err := store.UpdateSoundPreferences("dev-custom", "chime", "electronic", "horn"); err != nil {
 		t.Fatalf("UpdateSoundPreferences failed: %v", err)
 	}
 
@@ -361,12 +379,15 @@ func TestAPNsRelayClient_SoundPreferences(t *testing.T) {
 	if err := notif.NotifyFailed("casc-3", "Task 3", 4); err != nil {
 		t.Fatalf("NotifyFailed failed: %v", err)
 	}
+	if err := notif.NotifyStallAlert("casc-stall", "Task Stall", 10, 5); err != nil {
+		t.Fatalf("NotifyStallAlert failed: %v", err)
+	}
 
 	mu.Lock()
 	snap1 := append([]APNsRelayAlertRequest(nil), received...)
 	mu.Unlock()
-	if len(snap1) != 6 {
-		t.Fatalf("expected 6 requests (3 notifications x 2 devices), got %d", len(snap1))
+	if len(snap1) != 8 {
+		t.Fatalf("expected 8 requests (4 notifications x 2 devices), got %d", len(snap1))
 	}
 
 	soundByDeviceAndCat := make(map[string]string)
@@ -383,15 +404,24 @@ func TestAPNsRelayClient_SoundPreferences(t *testing.T) {
 	if got := soundByDeviceAndCat[tok1+"|antigravity_error"]; got != "suspense.caf" {
 		t.Errorf("dev-default error sound = %q, want suspense.caf", got)
 	}
+	if got := soundByDeviceAndCat[tok1+"|task_stall_alert"]; got != "alarm.caf" {
+		t.Errorf("dev-default stall sound = %q, want alarm.caf", got)
+	}
 	if got := soundByDeviceAndCat[tok2+"|antigravity_action"]; got != "electronic.caf" {
 		t.Errorf("dev-custom action sound = %q, want electronic.caf", got)
 	}
 	if got := soundByDeviceAndCat[tok2+"|antigravity_complete"]; got != "chime.caf" {
 		t.Errorf("dev-custom complete sound = %q, want chime.caf", got)
 	}
+	if got := soundByDeviceAndCat[tok2+"|antigravity_error"]; got != "horn.caf" {
+		t.Errorf("dev-custom error sound = %q, want horn.caf", got)
+	}
+	if got := soundByDeviceAndCat[tok2+"|task_stall_alert"]; got != "horn.caf" {
+		t.Errorf("dev-custom stall sound = %q, want horn.caf", got)
+	}
 
-	// Verify silence & default normalization
-	if err := reloaded.UpdateSoundPreferences("dev-custom", "silence", "default"); err != nil {
+	// Verify silence & default normalization (including empty soundError preserving previous value)
+	if err := reloaded.UpdateSoundPreferences("dev-custom", "silence", "default", ""); err != nil {
 		t.Fatalf("UpdateSoundPreferences silence/default failed: %v", err)
 	}
 	mu.Lock()
@@ -399,6 +429,7 @@ func TestAPNsRelayClient_SoundPreferences(t *testing.T) {
 	mu.Unlock()
 	_ = notif.NotifyAction("casc-4", "Task 4", &proxy.PendingInteraction{Type: "run_command", StepIndex: 2, Target: "pwd"})
 	_ = notif.NotifyCompleted("casc-5", "Task 5", 5)
+	_ = notif.NotifyFailed("casc-6", "Task 6", 6)
 
 	mu.Lock()
 	snap2 := append([]APNsRelayAlertRequest(nil), received...)
@@ -412,6 +443,36 @@ func TestAPNsRelayClient_SoundPreferences(t *testing.T) {
 	}
 	if got := soundByDeviceAndCat[tok2+"|antigravity_complete"]; got != "silence.caf" {
 		t.Errorf("dev-custom silence complete sound = %q, want silence.caf", got)
+	}
+	if got := soundByDeviceAndCat[tok2+"|antigravity_error"]; got != "horn.caf" {
+		t.Errorf("dev-custom preserved error sound = %q, want horn.caf", got)
+	}
+
+	// Verify explicit error sound silence override
+	if err := reloaded.UpdateSoundPreferences("dev-custom", "", "", "silence"); err != nil {
+		t.Fatalf("UpdateSoundPreferences error silence failed: %v", err)
+	}
+	mu.Lock()
+	received = nil
+	mu.Unlock()
+	_ = notif.NotifyFailed("casc-7", "Task 7", 7)
+	_ = notif.NotifyCockpitAlert("Cockpit Offline", "timeout")
+
+	mu.Lock()
+	snap3 := append([]APNsRelayAlertRequest(nil), received...)
+	mu.Unlock()
+	soundByDeviceAndCat = make(map[string]string)
+	for _, r := range snap3 {
+		soundByDeviceAndCat[r.DeviceToken+"|"+r.Category] = r.Sound
+	}
+	if got := soundByDeviceAndCat[tok2+"|antigravity_error"]; got != "silence.caf" {
+		t.Errorf("dev-custom silence error sound = %q, want silence.caf", got)
+	}
+	if got := soundByDeviceAndCat[tok2+"|cockpit_alert"]; got != "silence.caf" {
+		t.Errorf("dev-custom silence cockpit sound = %q, want silence.caf", got)
+	}
+	if got := soundByDeviceAndCat[tok1+"|cockpit_alert"]; got != "suspense.caf" {
+		t.Errorf("dev-default cockpit sound = %q, want suspense.caf", got)
 	}
 }
 
@@ -446,6 +507,7 @@ func TestLiveActivityDispatcher_NoDuplicateStartAcrossRestartAndConcurrentSessio
 
 	curTime := time.Now().UTC().Truncate(time.Second)
 	disp1 := NewLiveActivityDispatcher(NewAPNsRelayClient(relaySrv.URL, store), true)
+	disp1.SetStartDelay(0)
 	disp1.nowFunc = func() time.Time { return curTime }
 
 	// 1. Two concurrent working sessions A and B -> each gets exactly 1 Push-to-Start
@@ -490,6 +552,7 @@ func TestLiveActivityDispatcher_NoDuplicateStartAcrossRestartAndConcurrentSessio
 
 	curTime = curTime.Add(15 * time.Minute)
 	disp2 := NewLiveActivityDispatcher(NewAPNsRelayClient(relaySrv.URL, storeReloaded), true)
+	disp2.SetStartDelay(0)
 	disp2.nowFunc = func() time.Time { return curTime }
 
 	detailsA.TotalSteps = 5
@@ -556,6 +619,7 @@ func TestLiveActivityDispatcher_CapThreeCardsApprovalPriority(t *testing.T) {
 
 	curTime := time.Now().UTC().Truncate(time.Second)
 	disp := NewLiveActivityDispatcher(NewAPNsRelayClient(relaySrv.URL, store), true)
+	disp.SetStartDelay(0)
 	disp.nowFunc = func() time.Time { return curTime }
 
 	mk := func(id string) *proxy.TrajectoryDetails {
@@ -630,6 +694,7 @@ func TestLiveActivityDispatcher_FailureExponentialBackoffNoStorm(t *testing.T) {
 	apns := NewAPNsRelayClient(relaySrv.URL, store)
 	apns.nowFunc = func() time.Time { return curTime }
 	disp := NewLiveActivityDispatcher(apns, true)
+	disp.SetStartDelay(0)
 	disp.nowFunc = func() time.Time { return curTime }
 
 	details := &proxy.TrajectoryDetails{
@@ -672,5 +737,374 @@ func TestLiveActivityDispatcher_FailureExponentialBackoffNoStorm(t *testing.T) {
 	if store.HasLiveActivityTargets() {
 		t.Fatalf("expected mismatched BadEnvironmentKeyInToken push-to-start token to be cleared automatically")
 	}
+}
+
+func TestLiveActivityDispatcher_SuppressesRoutinePushWhileDeviceStreaming(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		requests []APNsLiveActivityRequest
+	)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req APNsLiveActivityRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		requests = append(requests, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(APNsRelayResponse{OK: true, Status: 200})
+	}))
+	defer relaySrv.Close()
+
+	store, _ := NewPushDeviceStore("")
+	tok1 := sampleHexToken("1111")
+	tok2 := sampleHexToken("2222")
+	_ = store.UpsertLiveActivityToken("dev-fg", "ios", "casc-stream", tok1, "production")
+	_ = store.UpsertLiveActivityToken("dev-bg", "ios", "casc-stream", tok2, "production")
+
+	apns := NewAPNsRelayClient(relaySrv.URL, store)
+	disp := NewLiveActivityDispatcher(apns, true)
+	curTime := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	disp.nowFunc = func() time.Time { return curTime }
+
+	streaming := map[string]bool{"dev-fg": true}
+	disp.SetActiveStreamChecker(func(deviceID, cascadeID string) bool {
+		return cascadeID == "casc-stream" && streaming[deviceID]
+	})
+
+	details := &proxy.TrajectoryDetails{
+		CascadeID:  "casc-stream",
+		Title:      "Stream Dedup",
+		Status:     "CASCADE_RUN_STATUS_RUNNING",
+		TotalSteps: 1,
+	}
+
+	// 1. Initial critical transition (!exists) notifies both devices once.
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if len(requests) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 initial pushes, got %d", len(requests))
+	}
+	mu.Unlock()
+
+	// 2. Routine progress update after 65s: dev-fg is actively streaming -> skipped; dev-bg still receives it!
+	curTime = curTime.Add(65 * time.Second)
+	details.TotalSteps = 4
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if len(requests) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected only background device to receive routine update (total 3), got %d", len(requests))
+	}
+	if requests[2].PushToken != tok2 || requests[2].Priority != 5 {
+		mu.Unlock()
+		t.Fatalf("expected routine push only for dev-bg (%s), got %+v", tok2, requests[2])
+	}
+	mu.Unlock()
+
+	// 2b. Routine status flip RUNNING <-> TASK_RUNNING within 60s MUST NOT bypass throttle or active-stream suppression!
+	curTime = curTime.Add(10 * time.Second)
+	details.Status = "CASCADE_RUN_STATUS_IDLE"
+	details.RunningTasks = []proxy.RunningTaskItem{{ID: "cmd-1", ToolSummary: "go test ./..."}}
+	disp.SyncFromDetails(context.Background(), details) // RUNNING -> TASK_RUNNING (routine, within 60s -> suppressed for both)
+	curTime = curTime.Add(10 * time.Second)
+	details.Status = "CASCADE_RUN_STATUS_RUNNING"
+	details.RunningTasks = nil
+	disp.SyncFromDetails(context.Background(), details) // TASK_RUNNING -> RUNNING (routine, within 60s -> suppressed for both)
+	mu.Lock()
+	if len(requests) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected RUNNING <-> TASK_RUNNING flips within 60s to stay throttled (total 3), got %d", len(requests))
+	}
+	mu.Unlock()
+
+	// 3. Critical transition (WAITING_APPROVAL) MUST bypass active-stream suppression for both devices.
+	curTime = curTime.Add(5 * time.Second)
+	details.PendingInteraction = &proxy.PendingInteraction{Type: "run_command", StepIndex: 4, Target: "go test"}
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if len(requests) != 5 {
+		mu.Unlock()
+		t.Fatalf("expected critical WAITING_APPROVAL to notify both devices (total 5), got %d", len(requests))
+	}
+	mu.Unlock()
+
+	// 4. Return to RUNNING, suppress routine push while dev-fg stays streaming, then disconnect dev-fg
+	// and verify the very next routine tick syncs the missed step to dev-fg.
+	curTime = curTime.Add(5 * time.Second)
+	details.PendingInteraction = nil
+	details.TotalSteps = 5
+	disp.SyncFromDetails(context.Background(), details) // critical transition (WAITING_APPROVAL -> RUNNING): +2 => 7
+
+	curTime = curTime.Add(65 * time.Second)
+	details.TotalSteps = 8
+	disp.SyncFromDetails(context.Background(), details) // routine: dev-fg skipped, dev-bg gets step 8: +1 => 8
+
+	streaming["dev-fg"] = false
+	curTime = curTime.Add(65 * time.Second)
+	disp.SyncFromDetails(context.Background(), details) // dev-fg disconnected: hash mismatch triggers sync for dev-fg, dev-bg unchanged -> +1 => 9
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 9 {
+		t.Fatalf("expected 9 total pushes after dev-fg disconnect resync, got %d", len(requests))
+	}
+	if requests[8].PushToken != tok1 || requests[8].ContentState.StepCount != 8 {
+		t.Fatalf("expected dev-fg resync at step 8, got %+v", requests[8])
+	}
+}
+
+func TestLiveActivityDispatcher_NonRateLimit4xxUsesExtendedBackoff(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits int
+	)
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(APNsRelayResponse{
+			OK:     false,
+			Status: http.StatusBadRequest,
+			Reason: "PayloadTooLarge",
+		})
+	}))
+	defer relaySrv.Close()
+
+	store, _ := NewPushDeviceStore("")
+	_ = store.UpsertLiveActivityToken("dev-400", "ios", "casc-400", sampleHexToken("9999"), "production")
+
+	curTime := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	apns := NewAPNsRelayClient(relaySrv.URL, store)
+	apns.nowFunc = func() time.Time { return curTime }
+	disp := NewLiveActivityDispatcher(apns, true)
+	disp.SetStartDelay(0)
+	disp.nowFunc = func() time.Time { return curTime }
+
+	details := &proxy.TrajectoryDetails{
+		CascadeID:  "casc-400",
+		Title:      "4xx Guard",
+		Status:     "CASCADE_RUN_STATUS_RUNNING",
+		TotalSteps: 2,
+	}
+
+	// First attempt returns 400 PayloadTooLarge (non-unregistered 4xx) -> 2m backoff.
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if hits != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 initial attempt, got %d", hits)
+	}
+	mu.Unlock()
+
+	// Advancing 90s (past old 15s backoff, under 2m client-error backoff) MUST NOT retry.
+	curTime = curTime.Add(90 * time.Second)
+	details.TotalSteps = 3
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if hits != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 0 retries within 2m 4xx backoff, got %d", hits)
+	}
+	mu.Unlock()
+
+	// Advancing past 2m allows retry.
+	curTime = curTime.Add(35 * time.Second)
+	details.TotalSteps = 4
+	disp.SyncFromDetails(context.Background(), details)
+	mu.Lock()
+	if hits != 2 {
+		mu.Unlock()
+		t.Fatalf("expected retry after 2m 4xx backoff, got %d", hits)
+	}
+	mu.Unlock()
+}
+
+func TestAPNsRelayClient_Routine429DoesNotBlockCriticalOrBackground(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		paths          []string
+		laRequests     []APNsLiveActivityRequest
+		failRoutine429 = true
+	)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		shouldFail := failRoutine429
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/push/live-activity" {
+			var req APNsLiveActivityRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			laRequests = append(laRequests, req)
+			mu.Unlock()
+			if shouldFail && req.Event == "update" && req.Priority == 5 {
+				w.Header().Set("Retry-After", "15")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(APNsRelayResponse{
+					OK:         false,
+					Status:     429,
+					Reason:     "RelayRateLimited",
+					Source:     "relay",
+					RetryAfter: 15,
+				})
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(APNsRelayResponse{OK: true, Status: 200})
+	}))
+	defer relaySrv.Close()
+
+	store, _ := NewPushDeviceStore("")
+	_ = store.UpsertAlertToken("dev-iso", "ios", sampleHexToken("1234"), "production", nil, nil)
+	_ = store.UpsertLiveActivityToken("dev-iso", "ios", "casc-iso", sampleHexToken("5678"), "production")
+
+	curTime := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	apns := NewAPNsRelayClient(relaySrv.URL, store)
+	apns.nowFunc = func() time.Time { return curTime }
+
+	target := APNsLiveActivityTarget{
+		DeviceID:  "dev-iso",
+		CascadeID: "casc-iso",
+		Token:     sampleHexToken("5678"),
+		Env:       "production",
+	}
+
+	// 1. Routine p=5 hits relay 429 -> marks ONLY routine backoff
+	err := apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{
+		Event:      "update",
+		Priority:   5,
+		CollapseID: "la-casc-iso",
+	})
+	if err == nil {
+		t.Fatalf("expected error on routine 429")
+	}
+
+	// 2. Second routine p=5 within 15s is locally skipped without hitting server
+	err = apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{
+		Event:    "update",
+		Priority: 5,
+	})
+	if err == nil || !strings.Contains(err.Error(), "routine rate-limited") {
+		t.Fatalf("expected local routine rate-limit backoff error, got: %v", err)
+	}
+
+	// 3. Critical p=10 Live Activity, /v1/push/alert, /v1/push/background, and end MUST ALL still pass!
+	if err := apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{
+		Event:      "update",
+		Priority:   10,
+		CollapseID: "la-casc-iso",
+	}); err != nil {
+		t.Fatalf("critical Live Activity update must NOT be blocked by routine 429: %v", err)
+	}
+	if err := apns.Send(context.Background(), PushPayload{
+		Title:     "Approval",
+		Body:      "Run command",
+		Level:     "timeSensitive",
+		CascadeID: "casc-iso",
+	}); err != nil {
+		t.Fatalf("alert push must NOT be blocked by routine 429: %v", err)
+	}
+	if err := apns.Send(context.Background(), PushPayload{
+		Silent:    true,
+		Action:    "dismiss_approval",
+		Category:  "dismiss_approval",
+		CascadeID: "casc-iso",
+	}); err != nil {
+		t.Fatalf("silent background push must NOT be blocked by routine 429: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Expect 4 server calls: 1 routine (429), 1 critical LA (200), 1 alert (200), 1 background (200)
+	if len(paths) != 4 {
+		t.Fatalf("expected 4 server calls (2nd routine skipped, critical/alert/bg allowed), got %d: %v", len(paths), paths)
+	}
+	if laRequests[0].CollapseID != "la-casc-iso" || laRequests[1].CollapseID != "la-casc-iso" {
+		t.Fatalf("expected collapse_id la-casc-iso on updates, got %+v", laRequests)
+	}
+}
+
+func TestAPNsRelayClient_UpstreamAPNs429HonorsExtendedRetryAfter(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		hits int
+	)
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hits++
+		h := hits
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if h == 1 {
+			w.Header().Set("Retry-After", "60")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(APNsRelayResponse{
+				OK:         false,
+				Status:     429,
+				Reason:     "TooManyRequests",
+				Source:     "apns",
+				RetryAfter: 60,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(APNsRelayResponse{OK: true, Status: 200})
+	}))
+	defer relaySrv.Close()
+
+	store, _ := NewPushDeviceStore("")
+	_ = store.UpsertLiveActivityToken("dev-apns429", "ios", "casc-a429", sampleHexToken("abcd"), "production")
+
+	curTime := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
+	apns := NewAPNsRelayClient(relaySrv.URL, store)
+	apns.nowFunc = func() time.Time { return curTime }
+
+	target := APNsLiveActivityTarget{
+		DeviceID:  "dev-apns429",
+		CascadeID: "casc-a429",
+		Token:     sampleHexToken("abcd"),
+		Env:       "production",
+	}
+
+	// First call triggers Apple-side 429 with 60s Retry-After -> escalates critical backoff to 60s
+	if err := apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{Event: "update", Priority: 5}); err == nil {
+		t.Fatalf("expected error on upstream apns 429")
+	}
+
+	// At +20s (past legacy 15s, inside 60s Apple backoff), critical update still backs off
+	curTime = curTime.Add(20 * time.Second)
+	if err := apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{Event: "update", Priority: 10}); err == nil {
+		t.Fatalf("expected critical update to respect 60s upstream APNs Retry-After at +20s")
+	}
+	mu.Lock()
+	if hits != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 total hit during 60s APNs backoff, got %d", hits)
+	}
+	mu.Unlock()
+
+	// At +61s, retry succeeds
+	curTime = curTime.Add(41 * time.Second)
+	if err := apns.SendLiveActivity(context.Background(), target, APNsLiveActivityRequest{Event: "update", Priority: 10}); err != nil {
+		t.Fatalf("expected retry after 60s APNs backoff to succeed, got: %v", err)
+	}
+	mu.Lock()
+	if hits != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 2 total hits after backoff elapsed, got %d", hits)
+	}
+	mu.Unlock()
 }
 

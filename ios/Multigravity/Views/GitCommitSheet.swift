@@ -30,6 +30,11 @@ public struct GitCommitSheet: View {
     @State private var pendingPushBranch: String = ""
     @State private var pendingPushCount: Int = 0
     @State private var gitErrorMessage: String? = nil
+    @State private var showWorktreePRSheet: Bool = false
+    @State private var prTitleInput: String = ""
+    @State private var prBodyInput: String = ""
+    @State private var isCreatingPR: Bool = false
+    @State private var createdPRURL: String? = nil
 
     public init(viewModel: ChatViewModel, onDelegateToAgent: @escaping () -> Void) {
         self.viewModel = viewModel
@@ -100,6 +105,42 @@ public struct GitCommitSheet: View {
         } message: {
             Text(gitErrorMessage ?? "")
         }
+        .sheet(isPresented: $showWorktreePRSheet) {
+            NavigationStack {
+                Form {
+                    Section(header: Text("Pull Request 信息")) {
+                        TextField("PR 标题（留空自动生成）", text: $prTitleInput)
+                        TextField("PR 说明（可选）", text: $prBodyInput, axis: .vertical)
+                            .lineLimit(3...6)
+                    }
+                    if let urlStr = createdPRURL, !urlStr.isEmpty {
+                        Section(header: Text("已创建 / 更新 PR")) {
+                            Button {
+                                if let u = Self.validatedWebURL(urlStr) { openURL(u) }
+                            } label: {
+                                Label(urlStr, systemImage: "arrow.up.right.square")
+                                    .font(.system(size: 13))
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("创建 / 更新 Worktree PR")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("关闭") { showWorktreePRSheet = false }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(isCreatingPR ? String(localized: "提交中...") : String(localized: "提交 PR")) {
+                            submitWorktreePR()
+                        }
+                        .fontWeight(.semibold)
+                        .disabled(isCreatingPR)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
     }
 
     private func loadBranches() async {
@@ -147,6 +188,30 @@ public struct GitCommitSheet: View {
         }
     }
 
+    private func submitWorktreePR() {
+        guard let gwUrl = AppSettings.shared.gatewayURL, !viewModel.cascadeId.isEmpty else { return }
+        isCreatingPR = true
+        Task { @MainActor in
+            defer { isCreatingPR = false }
+            do {
+                let resp = try await APIClient.shared.updateWorktreePR(
+                    cascadeId: viewModel.cascadeId,
+                    title: prTitleInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                    body: prBodyInput.trimmingCharacters(in: .whitespacesAndNewlines),
+                    commitMessage: message.trimmingCharacters(in: .whitespacesAndNewlines),
+                    baseURL: gwUrl
+                )
+                createdPRURL = resp.prUrl
+                viewModel.refreshGitStatus()
+                if let urlStr = resp.prUrl, !urlStr.isEmpty, let u = Self.validatedWebURL(urlStr) {
+                    openURL(u)
+                }
+            } catch {
+                gitErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
     @ViewBuilder
     private func content(_ state: GitSheetState) -> some View {
         if let result = state.result, result.committed {
@@ -161,7 +226,7 @@ public struct GitCommitSheet: View {
             VStack(spacing: 14) {
                 notice(err, icon: "exclamationmark.triangle.fill", tint: .orange)
                 Button("改为让 Agent 提交") { onDelegateToAgent() }
-                    .buttonStyle(.glass)
+                    .mgyGlassButtonStyle()
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let status = state.status {
@@ -186,6 +251,27 @@ public struct GitCommitSheet: View {
                     ForEach(prs) { pr in
                         pullRequestRow(pr)
                     }
+                    if status.isWorktree == true {
+                        Button {
+                            createdPRURL = nil
+                            showWorktreePRSheet = true
+                        } label: {
+                            Label("同步更新 Worktree PR", systemImage: "arrow.triangle.pull")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundColor(.indigo)
+                        }
+                    }
+                }
+            } else if status.isWorktree == true {
+                Section("Worktree Pull Request") {
+                    Button {
+                        createdPRURL = nil
+                        showWorktreePRSheet = true
+                    } label: {
+                        Label("创建 / 更新 Worktree PR", systemImage: "arrow.triangle.pull")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(.indigo)
+                    }
                 }
             }
             if status.clean {
@@ -195,10 +281,10 @@ public struct GitCommitSheet: View {
                         Button {
                             viewModel.retryGitPush()
                         } label: {
-                            Text(state.isWorking ? String(localized: "推送中...") : String(localized: "推送 \(status.ahead) 个未推送的提交"))
+                            Text(state.isWorking ? String(localized: "推送中...") : String(localized: "推送 \(status.ahead) 个未推送的提交", locale: AppUILanguage.westernDigitLocale))
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glass)
+                        .mgyGlassButtonStyle()
                         .disabled(state.isWorking)
                     }
                     if let err = state.actionError {
@@ -215,7 +301,8 @@ public struct GitCommitSheet: View {
                     Button { onDelegateToAgent() } label: {
                         Text("让 Agent 提交").font(.system(size: 16, weight: .semibold)).frame(maxWidth: .infinity)
                     }
-                    .buttonStyle(.glassProminent)
+                    .mgyGlassButtonStyle(prominent: true)
+                    .tint(.blue)
                     .controlSize(.large)
                     .disabled(state.isWorking)
                     .listRowBackground(Color.clear)
@@ -239,7 +326,7 @@ public struct GitCommitSheet: View {
                         } label: {
                             Text("提交").frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glass)
+                        .mgyGlassButtonStyle()
                         .disabled(!canCommit)
 
                         Button {
@@ -251,8 +338,8 @@ public struct GitCommitSheet: View {
                         } label: {
                             Text(state.isWorking ? String(localized: "处理中...") : String(localized: "提交并推送")).frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.glass)
-                        .tint(.indigo)
+                        .mgyGlassButtonStyle()
+                        .tint(.blue)
                         .disabled(!canCommit)
                     }
                     .controlSize(.large)
@@ -332,6 +419,17 @@ public struct GitCommitSheet: View {
         }
     }
 
+    private static func validatedWebURL(_ raw: String) -> URL? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     private func pullRequestRow(_ pr: GitPullRequestItem) -> some View {
         let stateUpper = pr.state.uppercased()
         let stateTint: Color = {
@@ -343,7 +441,7 @@ public struct GitCommitSheet: View {
             }
         }()
         return Button {
-            if let url = URL(string: pr.url) {
+            if let url = Self.validatedWebURL(pr.url) {
                 openURL(url)
             }
         } label: {
@@ -373,6 +471,7 @@ public struct GitCommitSheet: View {
                             .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(.secondary)
                             .lineLimit(1)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
                 Spacer()
@@ -420,6 +519,7 @@ public struct GitCommitSheet: View {
                             .foregroundColor(.secondary)
                             .lineLimit(1)
                             .truncationMode(.head)
+                            .environment(\.layoutDirection, .leftToRight)
                     }
                 }
                 Spacer()
@@ -450,11 +550,11 @@ public struct GitCommitSheet: View {
                 } label: {
                     Text(state.isWorking ? String(localized: "推送中...") : String(localized: "重试推送"))
                 }
-                .buttonStyle(.glass)
+                .mgyGlassButtonStyle()
                 .disabled(state.isWorking)
             }
             Button("完成") { dismiss() }
-                .buttonStyle(.glass)
+                .mgyGlassButtonStyle()
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

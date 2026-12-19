@@ -11,12 +11,8 @@ public struct NewConversationSheet: View {
     @State private var errorMessage: String? = nil
     @State private var editingAliasProject: ProjectItem? = nil
     @State private var aliasInputText: String = ""
-    @State private var showCloneAlert: Bool = false
-    @State private var cloneRepoSlug: String = ""
-    @State private var isCloning: Bool = false
-    @State private var showAddWorkspaceAlert: Bool = false
-    @State private var localWorkspacePath: String = ""
-    @State private var isAddingWorkspace: Bool = false
+    @State private var showClonePage: Bool = false
+    @State private var showAddWorkspacePage: Bool = false
     @State private var isCreatingWorktree: Bool = false
     
     public init(
@@ -30,19 +26,31 @@ public struct NewConversationSheet: View {
         _isLoading = State(initialValue: cached.isEmpty)
     }
     
+    private var workspaceProjects: [ProjectItem] {
+        projects.filter { !$0.isPureChat }
+    }
+
+    private var pureChatSessionCount: Int {
+        projects.first(where: { $0.isPureChat })?.sessionCount ?? 0
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 // Header description
-                HStack {
-                    Text("选择模式或工作区发起新会话")
+                HStack(spacing: 8) {
+                    Text("选择模式、项目或工作区发起新会话")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(.secondary)
-                    Spacer()
-                    if !projects.isEmpty {
-                        Text("\(projects.count) 个工作区")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    if !workspaceProjects.isEmpty {
+                        Text("\(workspaceProjects.count) 个项目")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
                 .padding(.horizontal, 20)
@@ -72,8 +80,12 @@ public struct NewConversationSheet: View {
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 9) {
                         chatCard
+
+                        if GatewayCompatStore.shared.compat.cloudConversations {
+                            cloudChatCard
+                        }
                         
-                        if isLoading && projects.isEmpty {
+                        if isLoading && workspaceProjects.isEmpty {
                             VStack(spacing: 12) {
                                 ProgressView()
                                     .scaleEffect(1.0)
@@ -84,8 +96,14 @@ public struct NewConversationSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 28)
                         } else {
-                            ForEach(projects) { project in
+                            ForEach(workspaceProjects) { project in
                                 projectCard(for: project)
+                            }
+                        }
+
+                        RemoteSSHSectionView {
+                            Task {
+                                await refreshProjectsInBackground()
                             }
                         }
                     }
@@ -99,28 +117,23 @@ public struct NewConversationSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        showCloneAlert = true
+                        showClonePage = true
                     } label: {
-                        if isCloning {
-                            ProgressView()
-                                .scaleEffect(0.8)
-                        } else {
-                            Image("file_icon_github")
-                                .renderingMode(.template)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 25, height: 25)
-                        }
+                        Image("file_icon_github")
+                            .renderingMode(.template)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(width: 25, height: 25)
                     }
-                    .disabled(isCloning || isCreatingWorktree || isAddingWorkspace)
+                    .disabled(isCreatingWorktree)
                     .accessibilityLabel("克隆 GitHub 仓库")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showAddWorkspaceAlert = true
+                        showAddWorkspacePage = true
                     } label: {
-                        if isAddingWorkspace || isCreatingWorktree {
+                        if isCreatingWorktree {
                             ProgressView()
                                 .scaleEffect(0.8)
                         } else {
@@ -128,41 +141,33 @@ public struct NewConversationSheet: View {
                                 .font(.system(size: 16, weight: .semibold))
                         }
                     }
-                    .disabled(isCloning || isCreatingWorktree || isAddingWorkspace)
+                    .disabled(isCreatingWorktree)
                     .accessibilityLabel("添加本地工作区")
                 }
+            }
+            .navigationDestination(isPresented: $showClonePage) {
+                CloneGitHubRepoView(
+                    onProjectReady: { created in
+                        handleNewProjectRegistered(created)
+                    },
+                    onStartConversation: { project in
+                        selectProject(for: project)
+                    }
+                )
+            }
+            .navigationDestination(isPresented: $showAddWorkspacePage) {
+                AddLocalWorkspaceView(
+                    onProjectReady: { created in
+                        handleNewProjectRegistered(created)
+                    },
+                    onStartConversation: { project in
+                        selectProject(for: project)
+                    }
+                )
             }
             .presentationDragIndicator(.visible)
         }
         .presentationDragIndicator(.visible)
-        .alert("添加本地工作区", isPresented: $showAddWorkspaceAlert) {
-            TextField(localWorkspacePlaceholder, text: $localWorkspacePath)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("取消", role: .cancel) { localWorkspacePath = "" }
-            Button("添加") {
-                let path = localWorkspacePath.trimmingCharacters(in: .whitespacesAndNewlines)
-                localWorkspacePath = ""
-                guard !path.isEmpty else { return }
-                startAddWorkspace(path: path)
-            }
-        } message: {
-            Text("输入电脑上的文件夹路径，将添加为新的工作区。")
-        }
-        .alert("从 GitHub 克隆仓库", isPresented: $showCloneAlert) {
-            TextField("owner/repo 或 HTTPS URL", text: $cloneRepoSlug)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("取消", role: .cancel) { cloneRepoSlug = "" }
-            Button("克隆并开启会话") {
-                let slug = cloneRepoSlug.trimmingCharacters(in: .whitespacesAndNewlines)
-                cloneRepoSlug = ""
-                guard !slug.isEmpty else { return }
-                startCloneRepo(slug: slug)
-            }
-        } message: {
-            Text("克隆完成后将在新工作区中自动发起会话。")
-        }
         .task {
             await refreshProjectsInBackground()
         }
@@ -199,24 +204,38 @@ public struct NewConversationSheet: View {
                 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text("Chat")
+                        Text("独立会话")
                             .font(.system(size: 15.5, weight: .semibold))
                             .foregroundColor(.primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         
-                        Text("新对话")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(.indigo)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.indigo.opacity(0.12))
-                            .clipShape(Capsule())
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .layoutPriority(1)
+                        if pureChatSessionCount > 0 {
+                            Text("\(pureChatSessionCount) 会话")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12))
+                                .clipShape(Capsule())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
+                        } else {
+                            Text("新对话")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12))
+                                .clipShape(Capsule())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
+                        }
                     }
                     
-                    Text("新对话 · 不关联任何工作区")
+                    Text("不关联任何工作区")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -224,7 +243,7 @@ public struct NewConversationSheet: View {
                 
                 Spacer()
                 
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Color(uiColor: .tertiaryLabel))
             }
@@ -239,16 +258,74 @@ public struct NewConversationSheet: View {
         }
         .buttonStyle(.plain)
     }
+
+    private var cloudChatCard: some View {
+        Button {
+            selectProject(for: .cloudChat(backend: GatewayCompatStore.shared.compat.cloudBackend))
+        } label: {
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle()
+                        .fill(Color.blue.opacity(0.14))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: "cloud")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.blue)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text("云端对话")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+
+                        Text("云端")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(.blue)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.blue.opacity(0.12))
+                            .clipShape(Capsule())
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
+
+                    Text("在云端环境运行")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(Color(uiColor: .tertiaryLabel))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color(uiColor: .secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(Color.blue.opacity(0.2), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
     
     private func projectCard(for project: ProjectItem) -> some View {
         HStack(spacing: 14) {
                 ZStack {
                     Circle()
-                        .fill(Color.accentColor.opacity(0.12))
+                        .fill((project.isVirtual ? Color.indigo : Color.accentColor).opacity(0.12))
                         .frame(width: 42, height: 42)
-                    Image(systemName: project.isWorkspace ? "briefcase.fill" : "folder.fill")
+                    Image(systemName: project.isCloud ? "cloud" : (project.isVirtual ? "square.stack.fill" : (project.isWorkspace ? "briefcase.fill" : "folder.fill")))
                         .font(.system(size: 17))
-                        .foregroundColor(.accentColor)
+                        .foregroundColor(project.isVirtual ? .indigo : .accentColor)
                 }
                 
                 VStack(alignment: .leading, spacing: 3) {
@@ -257,7 +334,26 @@ public struct NewConversationSheet: View {
                             .font(.system(size: 15.5, weight: .semibold))
                             .foregroundColor(.primary)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .truncationMode(.tail)
+
+                        if project.isCloud {
+                            Image(systemName: "cloud")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.secondary)
+                                .fixedSize()
+                        } else if project.isVirtual {
+                            Text(String(localized: "项目"))
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.indigo)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.indigo.opacity(0.12))
+                                .clipShape(Capsule())
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
+                        }
                         
                         if project.sessionCount > 0 {
                             Text("\(project.sessionCount) 会话")
@@ -273,15 +369,24 @@ public struct NewConversationSheet: View {
                         }
                     }
                     
-                    Text(project.hasCustomAlias ? "\(project.name) · \(project.path)" : project.path)
-                        .font(.system(size: 11, design: .monospaced))
+                    let subtitleText: String = {
+                        if project.isCloud { return String(localized: "在云端环境运行") }
+                        if project.isVirtual && project.path.isEmpty {
+                            return project.hasCustomAlias
+                                ? "\(project.name) · \(String(localized: "虚拟项目 · 无关联本地目录"))"
+                                : String(localized: "虚拟项目 · 无关联本地目录")
+                        }
+                        return project.hasCustomAlias ? "\(project.name) · \(project.path)" : project.path
+                    }()
+                    Text(subtitleText)
+                        .font(.system(size: 11, design: (project.isCloud || project.isVirtual) ? .default : .monospaced))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
                 }
                 
                 Spacer()
                 
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(Color(uiColor: .tertiaryLabel))
             }
@@ -294,19 +399,47 @@ public struct NewConversationSheet: View {
                 selectProject(for: project)
             }
             .contextMenu {
-                Button {
-                    startWorktreeSession(for: project)
-                } label: {
-                    Label("在独立 Worktree 开启会话", systemImage: "arrow.triangle.branch")
+                if !project.isCloud && !project.isVirtual && !project.uri.isEmpty {
+                    Button {
+                        startWorktreeSession(for: project)
+                    } label: {
+                        Label("在独立 Worktree 开启会话", systemImage: "arrow.triangle.branch")
+                    }
                 }
 
                 Button {
-                    aliasInputText = project.alias ?? AppSettings.shared.workspaceNote(for: project.path.isEmpty ? project.uri : project.path)
+                    let noteKey = !project.path.isEmpty ? project.path : (!project.uri.isEmpty ? project.uri : "project:\(project.id)")
+                    aliasInputText = project.alias ?? AppSettings.shared.workspaceNote(for: noteKey)
                     editingAliasProject = project
                 } label: {
                     Label("设置工作区备注", systemImage: "pencil")
                 }
+
+                if let pid = project.rawId, !pid.isEmpty, pid != "outside-of-project" {
+                    Button {
+                        archiveProject(project, projectId: pid)
+                    } label: {
+                        Label(String(localized: "归档项目"), systemImage: "archivebox")
+                    }
+                }
             }
+    }
+
+    private func archiveProject(_ project: ProjectItem, projectId: String) {
+        guard let url = AppSettings.shared.gatewayURL else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            projects.removeAll { $0.id == project.id || $0.rawId == projectId }
+        }
+        ProjectCacheManager.shared.saveProjects(projects)
+        Task {
+            do {
+                try await APIClient.shared.setProjectArchived(projectId: projectId, archived: true, baseURL: url)
+            } catch {
+                errorMessage = String(localized: "归档项目失败: \(error.localizedDescription)")
+                await refreshProjectsInBackground()
+            }
+        }
     }
 
     private func startWorktreeSession(for project: ProjectItem) {
@@ -338,89 +471,31 @@ public struct NewConversationSheet: View {
         }
     }
 
-    private var localWorkspacePlaceholder: String {
-        if AppSettings.shared.gatewayPlatform == "windows" {
-            return #"C:\Users\...\project"#
-        }
-        return String(localized: "/Users/... 或 ~/Projects/...")
-    }
-
-    private func startAddWorkspace(path: String) {
-        guard let url = AppSettings.shared.gatewayURL, !isAddingWorkspace else { return }
-        isAddingWorkspace = true
-        errorMessage = nil
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        Task {
-            defer { isAddingWorkspace = false }
-            do {
-                let resp = try await APIClient.shared.createProjectWorkspace(
-                    path: path,
-                    startSession: false,
-                    baseURL: url
-                )
-                if resp.ok == false {
-                    errorMessage = resp.error ?? String(localized: "添加工作区失败")
-                    return
-                }
-                await refreshProjectsInBackground()
-                if let created = resp.project {
-                    let existsInList = projects.contains {
-                        $0.id == created.id ||
-                        $0.uri == created.uri ||
-                        (!created.path.isEmpty && $0.path == created.path)
-                    }
-                    if !existsInList {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            projects.insert(created, at: 0)
-                        }
-                        ProjectCacheManager.shared.saveProjects(projects)
-                    }
-                } else if let err = resp.error, !err.isEmpty {
-                    errorMessage = err
-                    return
-                }
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            } catch {
-                errorMessage = String(localized: "添加工作区失败: \(error.localizedDescription)")
+    private func handleNewProjectRegistered(_ created: ProjectItem) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            projects.removeAll {
+                $0.id == created.id ||
+                (!created.uri.isEmpty && $0.uri == created.uri) ||
+                (!created.path.isEmpty && $0.path == created.path)
             }
+            projects.insert(created, at: 0)
         }
-    }
-
-    private func startCloneRepo(slug: String) {
-        guard let url = AppSettings.shared.gatewayURL, !isCloning else { return }
-        isCloning = true
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        ProjectCacheManager.shared.saveProjects(projects)
         Task {
-            defer { isCloning = false }
-            do {
-                let resp = try await APIClient.shared.cloneGitHubRepo(
-                    repoSlug: slug,
-                    startSession: true,
-                    baseURL: url
-                )
-                await refreshProjectsInBackground()
-                if let cid = resp.cascadeId, !cid.isEmpty {
-                    dismiss()
-                    NotificationCenter.default.post(name: .openConversationById, object: cid)
-                } else if let err = resp.error, !err.isEmpty {
-                    errorMessage = err
-                }
-            } catch {
-                errorMessage = String(localized: "克隆仓库失败: \(error.localizedDescription)")
-            }
+            await refreshProjectsInBackground()
         }
     }
     
     private func saveAlias(_ text: String, for project: ProjectItem) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let newAlias: String? = trimmed.isEmpty ? nil : trimmed
-        let targetPath = project.path.isEmpty ? project.uri : project.path
+        let targetPath = !project.path.isEmpty ? project.path : (!project.uri.isEmpty ? project.uri : "project:\(project.id)")
         AppSettings.shared.setWorkspaceNote(trimmed, for: targetPath)
         
         // Optimistic local update + cache
         projects = projects.map { item in
             var copy = item
-            let itemPath = item.path.isEmpty ? item.uri : item.path
+            let itemPath = !item.path.isEmpty ? item.path : (!item.uri.isEmpty ? item.uri : "project:\(item.id)")
             if itemPath == targetPath || item.id == project.id {
                 copy.alias = newAlias
             }
@@ -454,6 +529,12 @@ public struct NewConversationSheet: View {
             return
         }
         
+        // Refresh gateway cloud_conversations / compat flag concurrently so the cloud entry
+        // reflects the live upstream backend even if initial list refresh hit a cold-start window.
+        async let compatRefreshed: Bool = AppSettings.shared.isDemoMode
+            ? false
+            : APIClient.shared.refreshGatewayCompat(baseURL: url)
+
         do {
             let fetched = try await APIClient.shared.fetchProjects(baseURL: url)
             if !fetched.isEmpty {
@@ -472,5 +553,6 @@ public struct NewConversationSheet: View {
             }
             isLoading = false
         }
+        _ = await compatRefreshed
     }
 }

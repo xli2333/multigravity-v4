@@ -3,6 +3,7 @@ import WebKit
 
 public struct MermaidDiagramView: View {
     public let code: String
+    public let isStreaming: Bool
     
     public enum ViewMode: String, CaseIterable, Identifiable {
         case diagram = "图表"
@@ -19,28 +20,33 @@ public struct MermaidDiagramView: View {
     @State private var viewMode: ViewMode = .diagram
     @State private var diagramHeight: CGFloat = 200
     @State private var renderError: String? = nil
+    @State private var rendererCrashed: Bool = false
+    @State private var reloadKey: Int = 0
     @State private var isFullscreen: Bool = false
     @State private var isCopied: Bool = false
     @Environment(\.colorScheme) private var colorScheme
     
-    public init(code: String) {
+    public init(code: String, isStreaming: Bool = false) {
         self.code = code
+        self.isStreaming = isStreaming
     }
     
     public var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             // Header Bar
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
+            HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.secondary)
                     Text("MERMAID")
                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 
-                Spacer()
+                Spacer(minLength: 4)
                 
                 // Mode Switcher (Diagram / Code)
                 HStack(spacing: 2) {
@@ -53,7 +59,9 @@ public struct MermaidDiagramView: View {
                         }) {
                             Text(mode.localizedTitle)
                                 .font(.system(size: 11, weight: viewMode == mode ? .semibold : .regular))
-                                .padding(.horizontal, 7)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 6.5)
                                 .padding(.vertical, 3)
                                 .background(viewMode == mode ? Color(uiColor: .systemBackground) : Color.clear)
                                 .foregroundColor(viewMode == mode ? .primary : .secondary)
@@ -66,9 +74,11 @@ public struct MermaidDiagramView: View {
                 .padding(2)
                 .background(Color(uiColor: .quaternarySystemFill))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
                 
-                // Fullscreen button (only in diagram mode)
-                if viewMode == .diagram && renderError == nil {
+                // Fullscreen button (only in settled diagram mode)
+                if !isStreaming && viewMode == .diagram && renderError == nil {
                     Button(action: {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         isFullscreen = true
@@ -98,6 +108,8 @@ public struct MermaidDiagramView: View {
                         Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 10))
                         Text(isCopied ? String(localized: "已复制") : String(localized: "复制"))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .font(.system(size: 11))
                     }
                     .foregroundColor(isCopied ? .green : .secondary)
@@ -111,7 +123,7 @@ public struct MermaidDiagramView: View {
             Divider()
             
             // Content
-            if viewMode == .diagram {
+            if viewMode == .diagram && !isStreaming {
                 if let error = renderError {
                     // Fallback on Mermaid syntax error
                     VStack(alignment: .leading, spacing: 8) {
@@ -137,12 +149,42 @@ public struct MermaidDiagramView: View {
                     }
                     .padding(12)
                     .background(Color(uiColor: .secondarySystemBackground).opacity(0.5))
+                } else if rendererCrashed {
+                    VStack(alignment: .center, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(.orange)
+                            Text("页面渲染进程已中断")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.primary)
+                        }
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            rendererCrashed = false
+                            renderError = nil
+                            reloadKey += 1
+                        } label: {
+                            Text("重新加载")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(Color.indigo.opacity(0.12))
+                                .foregroundColor(.indigo)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 120)
+                    .background(Color(uiColor: .secondarySystemBackground).opacity(0.5))
                 } else {
                     // Rendered Diagram
                     ZStack(alignment: .bottomTrailing) {
                         MermaidWebView(
                             code: code,
                             isDark: colorScheme == .dark,
+                            reloadKey: reloadKey,
                             onHeightChange: { height in
                                 // Clamp between 120 and 520 for inline display
                                 let target = max(120, min(height, 520))
@@ -153,6 +195,11 @@ public struct MermaidDiagramView: View {
                             onError: { err in
                                 withAnimation {
                                     self.renderError = err
+                                }
+                            },
+                            onProcessTerminated: {
+                                withAnimation {
+                                    self.rendererCrashed = true
                                 }
                             }
                         )
@@ -182,6 +229,7 @@ public struct MermaidDiagramView: View {
                         .textSelection(.enabled)
                         .padding(10)
                 }
+                .environment(\.layoutDirection, .leftToRight)
                 .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -194,6 +242,24 @@ public struct MermaidDiagramView: View {
         .sheet(isPresented: $isFullscreen) {
             MermaidFullscreenViewer(code: code)
         }
+        .onChange(of: code) { _, _ in
+            if renderError != nil {
+                renderError = nil
+            }
+            if rendererCrashed {
+                rendererCrashed = false
+            }
+        }
+        .onChange(of: isStreaming) { _, streaming in
+            if !streaming {
+                if renderError != nil {
+                    renderError = nil
+                }
+                if rendererCrashed {
+                    rendererCrashed = false
+                }
+            }
+        }
     }
 }
 
@@ -202,19 +268,25 @@ public struct MermaidDiagramView: View {
 public struct MermaidWebView: UIViewRepresentable {
     public let code: String
     public let isDark: Bool
+    public var reloadKey: Int = 0
     public var onHeightChange: ((CGFloat) -> Void)? = nil
     public var onError: ((String) -> Void)? = nil
+    public var onProcessTerminated: (() -> Void)? = nil
     
     public init(
         code: String,
         isDark: Bool,
+        reloadKey: Int = 0,
         onHeightChange: ((CGFloat) -> Void)? = nil,
-        onError: ((String) -> Void)? = nil
+        onError: ((String) -> Void)? = nil,
+        onProcessTerminated: (() -> Void)? = nil
     ) {
         self.code = code
         self.isDark = isDark
+        self.reloadKey = reloadKey
         self.onHeightChange = onHeightChange
         self.onError = onError
+        self.onProcessTerminated = onProcessTerminated
     }
     
     public func makeCoordinator() -> Coordinator {
@@ -227,9 +299,9 @@ public struct MermaidWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.processPool = Self.sharedProcessPool
         let controller = WKUserContentController()
-        
-        controller.add(context.coordinator, name: "sizeNotifier")
-        controller.add(context.coordinator, name: "errorNotifier")
+        let weakHandler = WeakWKScriptMessageHandler(delegate: context.coordinator)
+        controller.add(weakHandler, name: "sizeNotifier")
+        controller.add(weakHandler, name: "errorNotifier")
         config.userContentController = controller
         
         let webView = WKWebView(frame: .zero, configuration: config)
@@ -239,17 +311,26 @@ public struct MermaidWebView: UIViewRepresentable {
         webView.scrollView.showsVerticalScrollIndicator = false
         webView.scrollView.showsHorizontalScrollIndicator = true
         webView.scrollView.bounces = false
+        webView.navigationDelegate = context.coordinator
         
         context.coordinator.webView = webView
         loadContent(into: webView)
         return webView
     }
+
+    public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        let controller = uiView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "sizeNotifier")
+        controller.removeScriptMessageHandler(forName: "errorNotifier")
+        uiView.navigationDelegate = nil
+    }
     
     public func updateUIView(_ uiView: WKWebView, context: Context) {
         context.coordinator.parent = self
-        if context.coordinator.lastCode != code || context.coordinator.lastIsDark != isDark {
+        if context.coordinator.lastCode != code || context.coordinator.lastIsDark != isDark || context.coordinator.lastReloadKey != reloadKey {
             context.coordinator.lastCode = code
             context.coordinator.lastIsDark = isDark
+            context.coordinator.lastReloadKey = reloadKey
             loadContent(into: uiView)
         }
     }
@@ -261,19 +342,54 @@ public struct MermaidWebView: UIViewRepresentable {
         webView.loadHTMLString(html, baseURL: baseURL)
     }
     
-    public final class Coordinator: NSObject, WKScriptMessageHandler {
+    public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var parent: MermaidWebView
         weak var webView: WKWebView?
         var lastCode: String = ""
         var lastIsDark: Bool = false
+        var lastReloadKey: Int = 0
+        private let allowedBasePath: String? = Bundle.main.url(forResource: "mermaid.min", withExtension: "js")?
+            .deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
         
         init(_ parent: MermaidWebView) {
             self.parent = parent
             self.lastCode = parent.code
             self.lastIsDark = parent.isDark
+            self.lastReloadKey = parent.reloadKey
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard navigationAction.targetFrame?.isMainFrame == true,
+                  let targetURL = navigationAction.request.url else {
+                return .cancel
+            }
+            if targetURL.absoluteString.lowercased() == "about:blank" {
+                return .allow
+            }
+            if navigationAction.navigationType == .other,
+               targetURL.isFileURL,
+               let allowedBasePath,
+               targetURL.resolvingSymlinksInPath().standardizedFileURL.path == allowedBasePath {
+                return .allow
+            }
+            return .cancel
+        }
+
+        public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            DiagnosticLogStore.shared.record(tag: "WebView", message: "Mermaid web content process terminated", level: "WARN")
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.onProcessTerminated?()
+            }
         }
         
         public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame else { return }
             DispatchQueue.main.async {
                 if message.name == "sizeNotifier", let body = message.body as? [String: Any] {
                     if let height = body["height"] as? CGFloat, height > 0 {
@@ -296,6 +412,8 @@ public struct MermaidFullscreenViewer: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var isCopied: Bool = false
+    @State private var rendererCrashed: Bool = false
+    @State private var reloadKey: Int = 0
     
     public init(code: String) {
         self.code = code
@@ -303,15 +421,53 @@ public struct MermaidFullscreenViewer: View {
     
     public var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                MermaidWebView(
-                    code: code,
-                    isDark: colorScheme == .dark,
-                    onHeightChange: nil,
-                    onError: nil
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color(uiColor: .systemBackground))
+            ZStack {
+                VStack(spacing: 0) {
+                    MermaidWebView(
+                        code: code,
+                        isDark: colorScheme == .dark,
+                        reloadKey: reloadKey,
+                        onHeightChange: nil,
+                        onError: nil,
+                        onProcessTerminated: {
+                            rendererCrashed = true
+                        }
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(uiColor: .systemBackground))
+                }
+
+                if rendererCrashed {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 28))
+                            .foregroundColor(.orange)
+                        Text("页面渲染进程已中断")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.primary)
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            rendererCrashed = false
+                            reloadKey += 1
+                        } label: {
+                            Text("重新加载")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color.indigo.opacity(0.14))
+                                .foregroundColor(.indigo)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(24)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
+                    )
+                    .padding()
+                }
             }
             .navigationTitle("Mermaid 架构图")
             .navigationBarTitleDisplayMode(.inline)
@@ -350,19 +506,29 @@ public struct MermaidFullscreenViewer: View {
 // MARK: - HTML Template Generator
 
 private enum MermaidHTMLTemplate {
-    static func buildHTML(code: String, isDark: Bool, isFullscreen: Bool) -> String {
-        let jsonCode: String = {
-            if let data = try? JSONEncoder().encode(code), let str = String(data: data, encoding: .utf8) {
-                return str
-            }
+    private static func escapeForInlineScript(_ raw: String) -> String {
+        guard let data = try? JSONEncoder().encode(raw),
+              let json = String(data: data, encoding: .utf8) else {
             return "\"\""
-        }()
+        }
+        return json
+            .replacingOccurrences(of: "<", with: "\\u003c")
+            .replacingOccurrences(of: ">", with: "\\u003e")
+            .replacingOccurrences(of: "&", with: "\\u0026")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
+    static func buildHTML(code: String, isDark: Bool, isFullscreen: Bool) -> String {
+        let jsonCode = escapeForInlineScript(code)
+        let missingEngineErrorJSON = escapeForInlineScript(String(localized: "未能加载 mermaid.min.js 引擎"))
         
         return """
         <!DOCTYPE html>
         <html>
         <head>
           <meta charset="utf-8">
+          <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' file:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">
           <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
           <style>
             :root {
@@ -393,7 +559,8 @@ private enum MermaidHTMLTemplate {
               -webkit-overflow-scrolling: touch;
             }
             #container {
-              display: inline-block;
+              display: block;
+              width: 100%;
               max-width: 100%;
               text-align: center;
             }
@@ -423,7 +590,7 @@ private enum MermaidHTMLTemplate {
               
               if (typeof mermaid === 'undefined') {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.errorNotifier) {
-                  window.webkit.messageHandlers.errorNotifier.postMessage({ error: "\(String(localized: "未能加载 mermaid.min.js 引擎"))" });
+                  window.webkit.messageHandlers.errorNotifier.postMessage({ error: \(missingEngineErrorJSON) });
                 }
                 return;
               }
@@ -446,7 +613,7 @@ private enum MermaidHTMLTemplate {
                       return token;
                     });
 
-                    // Subgraph with unquoted sensitive characters
+                    // Subgraph with unquoted sensitive characters: subgraph ID[content]
                     l = l.replace(/^(\\s*subgraph\\s+)([A-Za-z0-9_\\-\\u4e00-\\u9fa5]+)\\s*\\[([^\\[\\]\\r\\n]+)\\](?=[^\\]]|$)/g, function(match, prefix, id, content) {
                       const cTrim = content.trim();
                       if (cTrim.indexOf('___STR_') === 0 && cTrim.slice(-3) === '___') return match;
@@ -455,6 +622,20 @@ private enum MermaidHTMLTemplate {
                         const token = '___STR_' + stashedStrings.length + '___';
                         stashedStrings.push('"' + safe + '"');
                         return prefix + id + '[' + token + ']';
+                      }
+                      return match;
+                    });
+
+                    // Bare subgraph title without brackets containing sensitive characters (e.g. subgraph Container 1: 40ft FCL (4,000 Gallons))
+                    l = l.replace(/^(\\s*subgraph\\s+)([^\\r\\n]+)$/g, function(match, prefix, rest) {
+                      const rTrim = rest.trim();
+                      if (!rTrim || rTrim.indexOf('[') !== -1) return match;
+                      if (rTrim.indexOf('___STR_') === 0 && rTrim.slice(-3) === '___') return match;
+                      if (/[()\\[\\]{}+*#;:,]/.test(rTrim)) {
+                        const safe = rTrim.replace(/"/g, "'");
+                        const token = '___STR_' + stashedStrings.length + '___';
+                        stashedStrings.push('"' + safe + '"');
+                        return prefix + token;
                       }
                       return match;
                     });
@@ -497,6 +678,16 @@ private enum MermaidHTMLTemplate {
                         return prefix + id + '[' + token + ']';
                       }
                       return match;
+                    });
+
+                    // Round parentheses with nested parentheses: ID(outer (inner) tail)
+                    l = l.replace(/(^|[>\\s\\-|&,;])([A-Za-z0-9_\\-\\u4e00-\\u9fa5]+)\\s*\\((?![(\\[])([^()\\r\\n]*\\([^()\\r\\n]*\\)[^()\\r\\n]*)\\)/g, function(match, prefix, id, content) {
+                      const cTrim = content.trim();
+                      if (cTrim.indexOf('___STR_') === 0 && cTrim.slice(-3) === '___') return match;
+                      const safe = cTrim.replace(/"/g, "'");
+                      const token = '___STR_' + stashedStrings.length + '___';
+                      stashedStrings.push('"' + safe + '"');
+                      return prefix + id + '(' + token + ')';
                     });
 
                     // Round parentheses: ID(content)
@@ -553,9 +744,29 @@ private enum MermaidHTMLTemplate {
                   }
                 });
 
+                function cleanupMermaidTemp(id) {
+                  if (id) {
+                    ['d' + id, id, 'i' + id].forEach(function(elId) {
+                      const el = document.getElementById(elId);
+                      if (el) el.remove();
+                    });
+                  }
+                  document.querySelectorAll('body > [id^="dmermaid_"], body > svg[id^="mermaid_"], body > iframe[id^="imermaid_"]').forEach(function(el) {
+                    el.remove();
+                  });
+                }
+
+                function reportRenderError(err) {
+                  const msg = (err && err.message) ? err.message : String(err);
+                  if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.errorNotifier) {
+                    window.webkit.messageHandlers.errorNotifier.postMessage({ error: msg });
+                  }
+                }
+
                 function doRender(targetCode, isRetry) {
                   const id = 'mermaid_' + Math.random().toString(36).substring(2, 9);
                   mermaid.render(id, targetCode).then(function(result) {
+                    cleanupMermaidTemp(id);
                     const container = document.getElementById('container');
                     container.innerHTML = result.svg;
                     
@@ -574,6 +785,7 @@ private enum MermaidHTMLTemplate {
                       }
                     }, 60);
                   }).catch(function(err) {
+                    cleanupMermaidTemp(id);
                     if (!isRetry) {
                       const repaired = repairMermaid(targetCode);
                       if (repaired && repaired !== targetCode) {
@@ -581,14 +793,34 @@ private enum MermaidHTMLTemplate {
                         return;
                       }
                     }
-                    const msg = (err && err.message) ? err.message : String(err);
-                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.errorNotifier) {
-                      window.webkit.messageHandlers.errorNotifier.postMessage({ error: msg });
-                    }
+                    reportRenderError(err);
                   });
                 }
 
-                doRender(rawCode, false);
+                if (typeof mermaid.parse === 'function') {
+                  Promise.resolve().then(function() {
+                    return mermaid.parse(rawCode);
+                  }).then(function(ok) {
+                    if (ok === false) throw new Error('Mermaid syntax error');
+                    doRender(rawCode, false);
+                  }).catch(function(parseErr) {
+                    const repaired = repairMermaid(rawCode);
+                    if (repaired && repaired !== rawCode) {
+                      Promise.resolve().then(function() {
+                        return mermaid.parse(repaired);
+                      }).then(function(ok) {
+                        if (ok === false) throw parseErr;
+                        doRender(repaired, true);
+                      }).catch(function(retryParseErr) {
+                        reportRenderError(retryParseErr);
+                      });
+                    } else {
+                      reportRenderError(parseErr);
+                    }
+                  });
+                } else {
+                  doRender(rawCode, false);
+                }
               } catch (e) {
                 if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.errorNotifier) {
                   window.webkit.messageHandlers.errorNotifier.postMessage({ error: String(e) });

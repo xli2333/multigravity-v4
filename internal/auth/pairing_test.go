@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/e2ee"
+	"antigravity-mobile/internal/i18n"
 )
 
 func TestPairingManager_GenerateAndConsume(t *testing.T) {
@@ -181,6 +182,24 @@ func TestPrintPairingQRCode(t *testing.T) {
 }
 
 func TestFormatPairingQRCode(t *testing.T) {
+	prevLang := i18n.GetLang()
+	defer i18n.SetLang(prevLang)
+
+	// Default English output
+	i18n.SetLang(i18n.LangEn)
+	enOut := FormatPairingQRCode("825a5a50.jiuge.space", 443, "abc123code", true, "192.168.50.9")
+	if !strings.Contains(enOut, "Multigravity Mobile One-Tap Pairing") {
+		t.Errorf("expected English header banner in output, got: %s", enOut)
+	}
+	if !strings.Contains(enOut, "Cloudflare") || !strings.Contains(enOut, "🔗 Pairing URI:") {
+		t.Errorf("expected English Cloudflare & Pairing URI in output, got: %s", enOut)
+	}
+	if strings.Contains(enOut, "jiuge.space") {
+		t.Errorf("domain should be hidden from output")
+	}
+
+	// Explicit Chinese output
+	i18n.SetLang(i18n.LangZh)
 	out := FormatPairingQRCode("825a5a50.jiuge.space", 443, "abc123code", true, "192.168.50.9")
 	if !strings.Contains(out, "Multigravity 客户端扫码一键配对") && !strings.Contains(out, "Antigravity Mobile 客户端扫码一键配对") {
 		t.Errorf("expected header banner in output")
@@ -199,6 +218,25 @@ func TestFormatPairingQRCode(t *testing.T) {
 	}
 	if !strings.Contains(out, "请使用 Multigravity 手机客户端扫描上方二维码") && !strings.Contains(out, "请使用 Antigravity 手机客户端扫描上方二维码") {
 		t.Errorf("expected footer instructions in output")
+	}
+
+	// Explicit Turkish output
+	i18n.SetLang(i18n.LangTr)
+	trOut := FormatPairingQRCode("825a5a50.jiuge.space", 443, "abc123code", true, "192.168.50.9")
+	if !strings.Contains(trOut, "Multigravity Mobil Tek Dokunuşla Eşleştirme") {
+		t.Errorf("expected Turkish header banner in output, got: %s", trOut)
+	}
+	if !strings.Contains(trOut, "Cloudflare özel HTTPS alan adı hazır") || !strings.Contains(trOut, "🔗 Eşleştirme URI:") {
+		t.Errorf("expected Turkish Cloudflare & Pairing URI in output, got: %s", trOut)
+	}
+	if !IsWhitelistedPath("/manifest-tr.json") {
+		t.Errorf("expected /manifest-tr.json to be whitelisted")
+	}
+	if !IsWhitelistedPath("/mgy-i18n/tr.json") {
+		t.Errorf("expected /mgy-i18n/tr.json to be whitelisted")
+	}
+	if !IsWhitelistedPath("/i18n/tr.json") {
+		t.Errorf("expected /i18n/tr.json to be whitelisted")
 	}
 }
 
@@ -343,7 +381,7 @@ func TestAuthHandler_GetEndpoints(t *testing.T) {
 		if ep.Type == "lan" && strings.Contains(ep.URL, "192.168.1.50:58900") {
 			foundLAN = true
 		}
-		if ep.Type == "ddns" && strings.Contains(ep.URL, "mac.example.com:58900") {
+		if ep.Type == "ddns" && ep.URL == "https://mac.example.com" {
 			foundDDNS = true
 		}
 		if ep.Type == "relay" && strings.Contains(ep.URL, "relay.example.com:58900") {
@@ -757,6 +795,13 @@ func TestFormatPairingQRCode_RelayDomainLabel(t *testing.T) {
 	if !strings.Contains(out, "E2EE") {
 		t.Fatalf("expected relay QR output to show E2EE label, got:\n%s", out)
 	}
+	if !strings.Contains(out, "https://541ba9e5.multigravity.app") {
+		t.Fatalf("expected relay QR output to show dedicated portal URL, got:\n%s", out)
+	}
+	byoOut := FormatPairingQRCode("r-541ba9e5.relay.example.com", 443, "testcode123", true, "192.168.50.99")
+	if strings.Contains(byoOut, "multigravity.app") {
+		t.Fatalf("expected self-hosted relay QR output not to show official portal URL, got:\n%s", byoOut)
+	}
 	for _, host := range []string{"r-541ba9e5", "r-541ba9e5.jiuge.space", "r-541ba9e5.tokyo.jiuge.space", "sid.relay.example.com"} {
 		if !isRelayDomainLabel(host) {
 			t.Errorf("expected isRelayDomainLabel(%q) == true", host)
@@ -768,4 +813,353 @@ func TestFormatPairingQRCode_RelayDomainLabel(t *testing.T) {
 		}
 	}
 }
+
+func TestHasLegacyNonE2EEDevices_IgnoresWebAndLocalBrowsers(t *testing.T) {
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("NewAuthStore: %v", err)
+	}
+	defer store.Close()
+
+	// All native devices E2EE-ready + a LAN desktop web browser without E2EE: must NOT trigger legacy CF Dual-Track
+	_ = store.AddDevice(PairedDevice{DeviceID: "ios-1", Platform: "ios", E2EEReady: true})
+	_ = store.AddDevice(PairedDevice{DeviceID: "web-1", Platform: "web", E2EEReady: false})
+	_ = store.AddDevice(PairedDevice{DeviceID: "pwa-1", Platform: "pwa", E2EEReady: false})
+	if store.HasLegacyNonE2EEDevices() {
+		t.Fatalf("expected web/pwa non-E2EE sessions not to trigger legacy CF Dual-Track")
+	}
+
+	// Adding a genuine legacy native mobile app MUST still return true
+	_ = store.AddDevice(PairedDevice{DeviceID: "android-old", Platform: "android", E2EEReady: false})
+	if !store.HasLegacyNonE2EEDevices() {
+		t.Fatalf("expected legacy non-E2EE android app to trigger HasLegacyNonE2EEDevices() == true")
+	}
+}
+
+func TestHasLegacyNonE2EEDevices_IgnoresStaleZombieDevices(t *testing.T) {
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("NewAuthStore: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now()
+	// E2EE-ready active device + zombie legacy phones inactive > 14 days must NOT keep CF alive
+	_ = store.AddDevice(PairedDevice{
+		DeviceID:   "ios-modern",
+		Platform:   "ios",
+		E2EEReady:  true,
+		CreatedAt:  now.Add(-30 * 24 * time.Hour),
+		LastSeenAt: now.Add(-1 * time.Hour),
+	})
+	_ = store.AddDevice(PairedDevice{
+		DeviceID:   "ios-zombie-seen",
+		Platform:   "ios",
+		E2EEReady:  false,
+		CreatedAt:  now.Add(-40 * 24 * time.Hour),
+		LastSeenAt: now.Add(-15 * 24 * time.Hour),
+	})
+	_ = store.AddDevice(PairedDevice{
+		DeviceID:  "android-zombie-created",
+		Platform:  "android",
+		E2EEReady: false,
+		CreatedAt: now.Add(-20 * 24 * time.Hour),
+	})
+	if store.hasLegacyNonE2EEDevicesAt(now) {
+		t.Fatalf("expected stale legacy devices (>14d inactive) not to trigger Dual-Track CF")
+	}
+
+	// A recently created legacy device (within 14d, LastSeenAt zero) MUST still return true
+	_ = store.AddDevice(PairedDevice{
+		DeviceID:  "android-recent-created",
+		Platform:  "android",
+		E2EEReady: false,
+		CreatedAt: now.Add(-2 * 24 * time.Hour),
+	})
+	if !store.hasLegacyNonE2EEDevicesAt(now) {
+		t.Fatalf("expected legacy device created within 14d to trigger HasLegacyNonE2EEDevices() == true")
+	}
+
+	// Removing that device and adding one seen 3 days ago MUST still return true, then expire after 14d
+	_ = store.RemoveDevice("android-recent-created")
+	_ = store.AddDevice(PairedDevice{
+		DeviceID:   "ios-recent-seen",
+		Platform:   "ios",
+		E2EEReady:  false,
+		CreatedAt:  now.Add(-30 * 24 * time.Hour),
+		LastSeenAt: now.Add(-3 * 24 * time.Hour),
+	})
+	if !store.hasLegacyNonE2EEDevicesAt(now) {
+		t.Fatalf("expected legacy device seen 3d ago to trigger HasLegacyNonE2EEDevices() == true")
+	}
+	if store.hasLegacyNonE2EEDevicesAt(now.Add(12 * 24 * time.Hour)) {
+		t.Fatalf("expected legacy device to stop triggering Dual-Track CF once inactive > 14d")
+	}
+}
+
+func TestResolveCustomDomainEndpoint(t *testing.T) {
+	tests := []struct {
+		name          string
+		raw           string
+		localPort     int
+		localSSL      bool
+		nativeTLSPort int
+		wantHost      string
+		wantPort      int
+		wantSSL       bool
+		wantURL       string
+		wantOK        bool
+	}{
+		{
+			name:      "bare public domain behind 443 reverse proxy",
+			raw:       "mgy.example.com",
+			localPort: 58900,
+			wantHost:  "mgy.example.com",
+			wantPort:  443,
+			wantSSL:   true,
+			wantURL:   "https://mgy.example.com",
+			wantOK:    true,
+		},
+		{
+			name:      "https url with path",
+			raw:       "https://mgy.example.com/chat/",
+			localPort: 58900,
+			wantHost:  "mgy.example.com",
+			wantPort:  443,
+			wantSSL:   true,
+			wantURL:   "https://mgy.example.com",
+			wantOK:    true,
+		},
+		{
+			name:          "bare public domain with native TLS listener",
+			raw:           "home.example.com",
+			localPort:     58900,
+			nativeTLSPort: 58943,
+			wantHost:      "home.example.com",
+			wantPort:      58943,
+			wantSSL:       true,
+			wantURL:       "https://home.example.com:58943",
+			wantOK:        true,
+		},
+		{
+			name:          "explicit custom port overrides native TLS port",
+			raw:           "home.example.com:8443",
+			localPort:     58900,
+			nativeTLSPort: 58943,
+			wantHost:      "home.example.com",
+			wantPort:      8443,
+			wantSSL:       true,
+			wantURL:       "https://home.example.com:8443",
+			wantOK:        true,
+		},
+		{
+			name:      "bracketed IPv6 public address with port",
+			raw:       "[2408:8207:1::1]:58943",
+			localPort: 58900,
+			wantHost:  "2408:8207:1::1",
+			wantPort:  58943,
+			wantSSL:   true,
+			wantURL:   "https://[2408:8207:1::1]:58943",
+			wantOK:    true,
+		},
+		{
+			name:      "explicit http tailscale address",
+			raw:       "http://100.64.10.2:58900",
+			localPort: 58900,
+			wantHost:  "100.64.10.2",
+			wantPort:  58900,
+			wantSSL:   false,
+			wantURL:   "http://100.64.10.2:58900",
+			wantOK:    true,
+		},
+		{
+			name:      "empty input",
+			raw:       "   ",
+			localPort: 58900,
+			wantOK:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, p, s, u, ok := ResolveCustomDomainEndpoint(tc.raw, tc.localPort, tc.localSSL, tc.nativeTLSPort)
+			if ok != tc.wantOK {
+				t.Fatalf("ok=%v want %v", ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if h != tc.wantHost || p != tc.wantPort || s != tc.wantSSL || u != tc.wantURL {
+				t.Fatalf("got (%q, %d, %v, %q), want (%q, %d, %v, %q)", h, p, s, u, tc.wantHost, tc.wantPort, tc.wantSSL, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestAuthHandler_NewPairingSession_CustomDomainPromotedToPrimary443(t *testing.T) {
+	t.Setenv("MULTIGRAVITY_ADMIN_TOKEN", "pair-admin-token")
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer store.Close()
+	pm := NewPairingManager()
+	h := NewAuthHandler(store, pm, "192.168.0.71", 58900, false)
+	h.SetEndpoints("192.168.0.71", "mgy.example.com")
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer pair-admin-token")
+	rr := httptest.NewRecorder()
+	h.HandleNewPairingSession(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("session status %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(resp.URI, "host=mgy.example.com") {
+		t.Fatalf("expected custom domain as primary host, got %s", resp.URI)
+	}
+	if !strings.Contains(resp.URI, "lan=192.168.0.71") {
+		t.Fatalf("expected LAN host retained alongside custom domain, got %s", resp.URI)
+	}
+	if strings.Contains(resp.URI, "port=58900") {
+		t.Fatalf("custom domain behind 443 reverse proxy must not advertise port=58900: %s", resp.URI)
+	}
+}
+
+func TestAuthHandler_NewPairingSession_CustomDomainWithNativeTLS(t *testing.T) {
+	t.Setenv("MULTIGRAVITY_ADMIN_TOKEN", "pair-admin-token")
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer store.Close()
+	pm := NewPairingManager()
+	h := NewAuthHandler(store, pm, "192.168.0.71", 58900, false)
+	h.SetEndpoints("192.168.0.71", "home.example.com")
+	h.SetNativeTLSPort(58943)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer pair-admin-token")
+	rr := httptest.NewRecorder()
+	h.HandleNewPairingSession(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("session status %d: %s", rr.Code, rr.Body.String())
+	}
+	var resp struct {
+		URI string `json:"uri"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !strings.Contains(resp.URI, "host=home.example.com") || !strings.Contains(resp.URI, "port=58943") || !strings.Contains(resp.URI, "ssl=1") {
+		t.Fatalf("expected native TLS custom domain URI, got %s", resp.URI)
+	}
+	if !strings.Contains(resp.URI, "lan=192.168.0.71") {
+		t.Fatalf("expected LAN host retained, got %s", resp.URI)
+	}
+}
+
+func TestAuthHandler_IgnoresPlaceholderCustomMgyURL(t *testing.T) {
+	t.Setenv("MULTIGRAVITY_ADMIN_TOKEN", "pair-admin-token")
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer store.Close()
+	pm := NewPairingManager()
+	h := NewAuthHandler(store, pm, "192.168.0.71", 58900, false)
+	h.SetEndpoints("192.168.0.71", "cf.example.com")
+	h.SetCloudflareURL("https://custom.mgy")
+
+	for _, ep := range h.GetEndpoints() {
+		if strings.Contains(ep.URL, "custom.mgy") {
+			t.Fatalf("placeholder custom.mgy must not be advertised: %+v", ep)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/session", nil)
+	req.Header.Set("Authorization", "Bearer pair-admin-token")
+	rr := httptest.NewRecorder()
+	h.HandleNewPairingSession(rr, req)
+	var resp struct {
+		URI string `json:"uri"`
+	}
+	_ = json.Unmarshal(rr.Body.Bytes(), &resp)
+	if strings.Contains(resp.URI, "custom.mgy") {
+		t.Fatalf("placeholder custom.mgy must not appear in pairing URI: %s", resp.URI)
+	}
+	if !strings.Contains(resp.URI, "host=cf.example.com") {
+		t.Fatalf("expected real custom domain promoted in pairing URI: %s", resp.URI)
+	}
+}
+
+func TestAuthHandler_DynamicLANURLRefreshAndHeader(t *testing.T) {
+	store, err := NewAuthStore(t.TempDir() + "/auth.json")
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	defer store.Close()
+
+	devToken := "lan-refresh-test-token"
+	if err := store.AddDevice(PairedDevice{
+		DeviceID:   "dev_lan_test",
+		DeviceName: "iPhone",
+		Platform:   "ios",
+		TokenHash:  HashToken(devToken),
+		CreatedAt:  time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pm := NewPairingManager()
+	h := NewAuthHandler(store, pm, "192.168.50.9", 58900, false)
+	defer h.Close()
+	h.SetEndpoints("192.168.50.9", "")
+	h.SetCloudEndpoint("https://r-825a5a50.hk2.multigravity.app", "relay_v1")
+
+	currentIP := "192.168.50.9"
+	h.SetLANIPResolver(func() string { return currentIP })
+
+	if got := h.LANURL(); got != "http://192.168.50.9:58900" {
+		t.Fatalf("initial LANURL = %q, want http://192.168.50.9:58900", got)
+	}
+
+	// Simulate DHCP / interface switch and expired TTL
+	currentIP = "192.168.50.227"
+	h.mu.Lock()
+	h.lanHostRefreshedAt = time.Now().Add(-lanHostRefreshTTL - time.Second)
+	h.mu.Unlock()
+
+	if got := h.LANURL(); got != "http://192.168.50.227:58900" {
+		t.Fatalf("refreshed LANURL = %q, want http://192.168.50.227:58900", got)
+	}
+
+	// Authenticated /api/v1/auth/endpoints includes X-Antigravity-Lan-URL header & updated lan endpoint
+	reqAuthed := httptest.NewRequest(http.MethodGet, "/api/v1/auth/endpoints", nil)
+	reqAuthed.Header.Set("Authorization", "Bearer "+devToken)
+	reqAuthed.Header.Set("CF-Connecting-IP", "203.0.113.10")
+	rrAuthed := httptest.NewRecorder()
+	h.HandleEndpoints(rrAuthed, reqAuthed)
+	if got := rrAuthed.Header().Get("X-Antigravity-Lan-URL"); got != "http://192.168.50.227:58900" {
+		t.Fatalf("authed HandleEndpoints X-Antigravity-Lan-URL = %q, want http://192.168.50.227:58900", got)
+	}
+	if !strings.Contains(rrAuthed.Body.String(), `"http://192.168.50.227:58900"`) {
+		t.Fatalf("authed HandleEndpoints body missing refreshed LAN URL: %s", rrAuthed.Body.String())
+	}
+
+	// Unauthenticated external request must NOT receive X-Antigravity-Lan-URL
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/v1/auth/endpoints", nil)
+	reqUnauth.Header.Set("CF-Connecting-IP", "203.0.113.10")
+	rrUnauth := httptest.NewRecorder()
+	h.HandleEndpoints(rrUnauth, reqUnauth)
+	if got := rrUnauth.Header().Get("X-Antigravity-Lan-URL"); got != "" {
+		t.Fatalf("unauthenticated HandleEndpoints leaked X-Antigravity-Lan-URL = %q", got)
+	}
+}
+
 

@@ -27,8 +27,11 @@ public struct ConversationListView: View {
     @State private var conversationToRename: ConversationItem?
     @State private var renameText = ""
     @State private var showRenameAlert = false
+    @State private var conversationToMoveProject: ConversationItem? = nil
+    @State private var showArchivedProjectsSheet: Bool = false
+    @State private var desktopWorkbenchTargetCascadeID: String? = nil
     @State private var draftsVersion: Int = 0
-    @ObservedObject private var audioRecorder = AudioRecorderManager.shared
+    private let audioRecorder = AudioRecorderManager.shared
     @State private var pendingPairing: PairingInfo?
     @State private var showPairingConfirm = false
     @State private var pairingErrorMessage: String?
@@ -89,6 +92,13 @@ public struct ConversationListView: View {
                 // Keep the welcome page readable on wide iPad screens.
                 .frame(maxWidth: 640)
                 .frame(maxWidth: .infinity)
+            } else if usesDesktopWorkbench {
+                DesktopWorkbenchView(
+                    targetCascadeID: desktopWorkbenchTargetCascadeID,
+                    onConsumeTargetCascadeID: { desktopWorkbenchTargetCascadeID = nil },
+                    onExitToNative: { settings.tabletDesktopWorkbenchEnabled = false },
+                    onOpenSettings: { showSettings = true }
+                )
             } else if usesSplitLayout {
                 splitLayout
             } else {
@@ -143,8 +153,14 @@ public struct ConversationListView: View {
                 onSwitch: { id in
                     try await viewModel.switchCockpitAccount(id: id)
                 },
+                onClaimBankedReset: { resetId, requestId in
+                    _ = try await viewModel.claimBankedQuotaReset(resetId: resetId, requestId: requestId)
+                },
                 onRefresh: {
                     try await viewModel.refreshCockpitQuotas()
+                },
+                onLazyRefresh: {
+                    try? await viewModel.refreshCockpitQuotas(lazy: true)
                 },
                 onAppearFetch: {
                     await viewModel.fetchQuotas(force: true)
@@ -153,6 +169,18 @@ public struct ConversationListView: View {
                 linkMonitor: viewModel.linkMonitor
             )
             .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $conversationToMoveProject) { conv in
+            MoveConversationProjectPickerSheet(conversation: conv) { targetProjectId in
+                Task {
+                    _ = await viewModel.moveConversationToProject(item: conv, targetProjectId: targetProjectId)
+                }
+            }
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showArchivedProjectsSheet) {
+            ArchivedProjectsManagerSheet(viewModel: viewModel)
+                .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showBackgroundTasksSheet) {
             McpSkillsSheet(
@@ -245,6 +273,7 @@ public struct ConversationListView: View {
                 }
                 PushNotificationManager.shared.syncAllTokensIfPaired()
             }
+            handleShareExtensionHandoff()
             if let pendingRoute = PushNotificationManager.shared.consumePendingRoute() {
                 handleNotificationRoute(pendingRoute)
             }
@@ -342,14 +371,25 @@ public struct ConversationListView: View {
             )
         }
         .overlay(alignment: .bottom) {
-            if !shareInbox.files.isEmpty && !shareInbox.showSheet && navigationPath.isEmpty && settings.isPaired {
+            if shareInbox.hasStagedContent && !shareInbox.showSheet && navigationPath.isEmpty && settings.isPaired {
+                let fileCount = shareInbox.files.count
+                let hasText = !(shareInbox.sharedText?.isEmpty ?? true)
+                let pillTitle: String = {
+                    if fileCount > 0 && hasText {
+                        return String(localized: "文本与 \(fileCount) 个文件待投递 · 选择去向")
+                    }
+                    if hasText {
+                        return String(localized: "分享文本待投递 · 选择去向")
+                    }
+                    return String(localized: "\(fileCount) 个文件待投递 · 选择去向")
+                }()
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     shareInbox.showSheet = true
                 } label: {
                     HStack(spacing: 7) {
-                        AGLinearIcon(.paperclip, size: 13.5, color: .white, lineWidth: 2.1)
-                        Text("\(shareInbox.files.count) 个文件待投递 · 选择去向")
+                        AGLinearIcon(fileCount > 0 ? .paperclip : .chat, size: 13.5, color: .white, lineWidth: 2.1)
+                        Text(pillTitle)
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.white)
                         AGLinearIcon(.chevronRight, size: 12, color: .white.opacity(0.85), lineWidth: 2.1)
@@ -370,6 +410,11 @@ public struct ConversationListView: View {
     /// Regular width (iPad full screen, large Stage Manager windows) gets the two-column layout;
     /// iPhone and compact iPad windows (Slide Over, narrow Split View) keep the push navigation.
     private var usesSplitLayout: Bool { horizontalSizeClass == .regular }
+
+    /// iPad opt-in full Desktop Workbench view (enabled in System tab or iPad toolbar).
+    private var usesDesktopWorkbench: Bool {
+        settings.isPaired && !settings.isDemoMode && usesSplitLayout && settings.tabletDesktopWorkbenchEnabled && !isPairingInProgress
+    }
     
     private var selectedConversationID: String? { navigationPath.last?.id }
     
@@ -403,6 +448,8 @@ public struct ConversationListView: View {
             || showManualInput
             || shareInbox.showSheet
             || showEasterEgg
+            || conversationToMoveProject != nil
+            || showArchivedProjectsSheet
     }
 
     private static func activeRootViewController() -> UIViewController? {
@@ -452,6 +499,8 @@ public struct ConversationListView: View {
             hadModal = true
         }
         if showEasterEgg { showEasterEgg = false; hadModal = true }
+        if conversationToMoveProject != nil { conversationToMoveProject = nil; hadModal = true }
+        if showArchivedProjectsSheet { showArchivedProjectsSheet = false; hadModal = true }
         showRenameAlert = false
         showDeleteConfirm = false
         showPinConfirm = false
@@ -528,6 +577,11 @@ public struct ConversationListView: View {
         PushNotificationManager.shared.clearPendingRouteIfMatching(.cascade(trimmedId))
         dismissAllModals()
 
+        if usesDesktopWorkbench {
+            desktopWorkbenchTargetCascadeID = trimmedId
+            return
+        }
+
         if navigationPath.last?.id == trimmedId {
             return
         }
@@ -601,6 +655,8 @@ public struct ConversationListView: View {
             } else {
                 showNewConversation = true
             }
+        case .starred, .archived:
+            showNewConversation = true
         }
     }
 
@@ -748,6 +804,9 @@ public struct ConversationListView: View {
                 },
                 onSwitch: { id in
                     try await viewModel.switchCockpitAccount(id: id)
+                },
+                onClaimBankedReset: { resetId, requestId in
+                    _ = try await viewModel.claimBankedQuotaReset(resetId: resetId, requestId: requestId)
                 },
                 onRefresh: {
                     try await viewModel.refreshCockpitQuotas()
@@ -971,6 +1030,19 @@ public struct ConversationListView: View {
             }
         }
         .toolbar {
+            if usesSplitLayout && !settings.isDemoMode {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        settings.tabletDesktopWorkbenchEnabled = true
+                    } label: {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(AGPalette.accentText(colorScheme))
+                    }
+                    .help(String(localized: "切换至桌面工作台"))
+                }
+            }
             if selectedMainTab == .sessions {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button(action: handleNewConversationTapped) {
@@ -1022,7 +1094,11 @@ public struct ConversationListView: View {
     
     @ViewBuilder
     private func chatDestination(for item: ConversationItem) -> some View {
-        ChatView(conversation: item, isNewConversation: item.isDraft || item.stepCount == 0)
+        ChatView(
+            conversation: item,
+            isNewConversation: item.isDraft || item.stepCount == 0,
+            linkMonitor: viewModel.linkMonitor
+        )
             .id(item.id)
             .environment(\.isSplitDetail, usesSplitLayout)
             .onAppear {
@@ -1032,7 +1108,11 @@ public struct ConversationListView: View {
                 }
                 Task {
                     if let url = AppSettings.shared.gatewayURL {
-                        await APIClient.shared.markConversationAsRead(cascadeId: item.id, baseURL: url)
+                        await APIClient.shared.markConversationAsRead(
+                            cascadeId: item.id,
+                            lastModified: item.lastModified,
+                            baseURL: url
+                        )
                     } else {
                         CacheManager.shared.markConversationAsRead(cascadeId: item.id)
                     }
@@ -1124,6 +1204,39 @@ public struct ConversationListView: View {
                 .padding(.horizontal, 32)
             
             VStack(spacing: 10) {
+                if viewModel.syncWarningCanLaunchUpstream || viewModel.isLaunchingUpstreamFromSyncWarning {
+                    Button {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        viewModel.launchUpstreamFromSyncWarning()
+                    } label: {
+                        HStack(spacing: 6) {
+                            if viewModel.isLaunchingUpstreamFromSyncWarning {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .tint(.white)
+                            } else {
+                                Image(systemName: "play.fill")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            Text(viewModel.syncWarningLaunchStatusText ?? String(localized: "启动电脑端 Antigravity"))
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.indigo)
+                    .disabled(viewModel.isLaunchingUpstreamFromSyncWarning)
+
+                    if let launchErr = viewModel.syncWarningLaunchError, !launchErr.isEmpty {
+                        Text(launchErr)
+                            .font(.system(size: 12))
+                            .foregroundColor(.orange)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                    }
+                }
+
                 HStack(spacing: 12) {
                     Button("智能重测端点") {
                         Task {
@@ -1181,6 +1294,14 @@ public struct ConversationListView: View {
     
     private var listView: some View {
         List {
+            // Remote on-demand Antigravity desktop launch banner when upstream is down
+            if viewModel.syncWarningCanLaunchUpstream || viewModel.isLaunchingUpstreamFromSyncWarning {
+                remoteLaunchUpstreamBanner
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 6, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+            }
+
             // Top Urgent Approval Triage Card (1-tap approve/reject without opening chat)
             if viewModel.conversations.contains(where: \.status.needsAction) {
                 UrgentApprovalTriageCardView(
@@ -1250,11 +1371,26 @@ public struct ConversationListView: View {
                     .modifier(RowActions(
                         isSplit: usesSplitLayout,
                         item: item,
-                        onRename: {
+                        onTogglePin: item.isSideQuestion ? nil : {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            viewModel.togglePin(item: item)
+                        },
+                        onRename: item.isDraft ? nil : {
                             conversationToRename = item
                             renameText = item.title
                             showRenameAlert = true
                         },
+                        onMoveToProject: (!item.isDraft && !item.isSideQuestion) ? {
+                            conversationToMoveProject = item
+                        } : nil,
+                        onToggleArchive: (!item.isDraft && !item.isSideQuestion) ? {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            viewModel.toggleArchive(item: item)
+                        } : nil,
+                        onToggleUnread: (!item.isDraft && !item.isArchived && !item.status.needsAction && !item.status.isError && !item.isWorking) ? {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            Task { await viewModel.setConversationUnread(for: item, unread: !item.isUnread) }
+                        } : nil,
                         onDelete: {
                             conversationToDelete = item
                             showDeleteConfirm = true
@@ -1374,8 +1510,61 @@ public struct ConversationListView: View {
         .animation(.spring(response: 0.42, dampingFraction: 0.72), value: viewModel.globalBackgroundTasks.isEmpty)
         .animation(.spring(response: 0.36, dampingFraction: 0.82), value: viewModel.selectedWorkspaceFilter)
         .refreshable {
-            await viewModel.fetchConversations()
+            await viewModel.pullToRefresh()
         }
+    }
+
+    private var remoteLaunchUpstreamBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(AGPalette.accentText(colorScheme))
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill(AGPalette.accentSoft(colorScheme)))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(viewModel.isLaunchingUpstreamFromSyncWarning
+                         ? (viewModel.syncWarningLaunchStatusText ?? String(localized: "正在启动电脑端 Antigravity..."))
+                         : String(localized: "电脑端 Antigravity 尚未运行"))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(AGPalette.textPrimary(colorScheme))
+                    Text(viewModel.syncWarningLaunchError ?? String(localized: "当前显示本地缓存，点击可远程唤醒电脑端服务"))
+                        .font(.system(size: 11.5))
+                        .foregroundColor(viewModel.syncWarningLaunchError != nil ? .orange : AGPalette.textSecondary(colorScheme))
+                        .lineLimit(2)
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    viewModel.launchUpstreamFromSyncWarning()
+                } label: {
+                    HStack(spacing: 4) {
+                        if viewModel.isLaunchingUpstreamFromSyncWarning {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(.white)
+                        } else {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 10.5, weight: .bold))
+                        }
+                        Text(viewModel.isLaunchingUpstreamFromSyncWarning ? String(localized: "启动中") : String(localized: "远程启动"))
+                            .font(.system(size: 12, weight: .bold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(Capsule().fill(AGPalette.accentFill(colorScheme)))
+                }
+                .buttonStyle(.plain)
+                .disabled(viewModel.isLaunchingUpstreamFromSyncWarning)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .agCard(cornerRadius: 14)
     }
 
     /// 内容命中里去掉已经按标题/工作区出现在上面列表中的会话，同时遵守当前项目筛选。
@@ -1421,6 +1610,7 @@ public struct ConversationListView: View {
 
     private func handleScenePhaseChange(_ newPhase: ScenePhase) {
         if newPhase == .active {
+            handleShareExtensionHandoff()
             if AppSettings.shared.isPaired {
                 BackgroundKeepAliveManager.shared.refreshKeepAliveState()
                 viewModel.startAutoRefresh()
@@ -1446,6 +1636,7 @@ public struct ConversationListView: View {
     
     private func handleAppDidBecomeActive() {
         ActivityManager.shared.reconcileActiveActivities()
+        handleShareExtensionHandoff()
         if AppSettings.shared.isPaired {
             viewModel.startAutoRefresh()
             PushNotificationManager.shared.syncAllTokensIfPaired()
@@ -1518,6 +1709,20 @@ public struct ConversationListView: View {
         startPairing(info: info)
     }
     
+    /// Consumes completed batches staged by `ShareExtension` in the shared App Group container.
+    private func handleShareExtensionHandoff(preferredBatchId: String? = nil) {
+        guard settings.isPaired else {
+            if shareInbox.hasPendingAppGroupBatch() {
+                shareInbox.discardAppGroupInbox()
+                pairingErrorMessage = String(localized: "请先完成配对，再分享内容到 Multigravity")
+            } else if preferredBatchId != nil {
+                pairingErrorMessage = String(localized: "请先完成配对，再分享内容到 Multigravity")
+            }
+            return
+        }
+        _ = shareInbox.receiveFromAppGroup(preferredBatchId: preferredBatchId)
+    }
+
     /// A document handed over by another app ("用其他应用打开" / share sheet "open in").
     private func handleSharedFile(_ url: URL) {
         guard settings.isPaired else {
@@ -1528,9 +1733,9 @@ public struct ConversationListView: View {
         // Copy synchronously during `.onOpenURL` while any open-in security grant is still active.
         let hadModal = dismissAllModals()
         shareInbox.receive([url], presentSheetImmediately: !hadModal)
-        if hadModal && !shareInbox.files.isEmpty {
+        if hadModal && shareInbox.hasStagedContent {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                if !shareInbox.files.isEmpty {
+                if shareInbox.hasStagedContent {
                     shareInbox.showSheet = true
                 }
             }
@@ -1538,10 +1743,21 @@ public struct ConversationListView: View {
     }
     
     private func handleDeepLink(_ url: URL) {
-        guard url.scheme == "antigravity" || url.scheme == "agy" || url.scheme == "multigravity" else { return }
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "antigravity" || scheme == "agy" || scheme == "multigravity" else { return }
+        let normalizedHost = url.host?.lowercased()
+
+        // Handle multigravity://share?batch=... handoff from ShareExtension
+        if normalizedHost == ShareExtensionHandoff.deepLinkHost.lowercased() {
+            let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            let batchId = comps?.queryItems?.first(where: { $0.name == "batch" })?.value
+            _ = dismissAllModals()
+            handleShareExtensionHandoff(preferredBatchId: batchId)
+            return
+        }
         
         // Handle agy://pair pairing deep link
-        if url.host == "pair" {
+        if normalizedHost == "pair" {
             switch PairingService.shared.parsePairingURI(url.absoluteString) {
             case .success(let info):
                 pendingPairing = info
@@ -2041,34 +2257,254 @@ private struct NavigationBarTapHelper: UIViewRepresentable {
 
 
 
-/// Row interactions: iPad (pointer / long press) gets a context menu, iPhone keeps long-press to rename.
+/// Row interactions: native context menu on both iPhone and iPad with Pin, Rename, Move to Project, Archive, Read/Unread, and Delete.
 private struct RowActions: ViewModifier {
     let isSplit: Bool
     let item: ConversationItem
-    let onRename: () -> Void
+    var onTogglePin: (() -> Void)? = nil
+    var onRename: (() -> Void)? = nil
+    var onMoveToProject: (() -> Void)? = nil
+    var onToggleArchive: (() -> Void)? = nil
+    var onToggleUnread: (() -> Void)? = nil
     let onDelete: () -> Void
     
     func body(content: Content) -> some View {
-        if isSplit {
-            content.contextMenu {
-                if !item.isDraft {
-                    Button {
-                        onRename()
-                    } label: {
-                        Label("重命名", systemImage: "pencil")
-                    }
-                }
-                Button(role: .destructive) {
-                    onDelete()
+        content.contextMenu {
+            if let onTogglePin {
+                Button {
+                    onTogglePin()
                 } label: {
-                    Label("删除", systemImage: "trash")
+                    Label(
+                        item.isPinned ? String(localized: "取消置顶") : String(localized: "置顶会话"),
+                        systemImage: item.isPinned ? "pin.slash" : "pin"
+                    )
                 }
             }
-        } else {
-            content.onLongPressGesture(minimumDuration: 0.45) {
-                guard !item.isDraft else { return }
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                onRename()
+            if !item.isDraft, let onRename {
+                Button {
+                    onRename()
+                } label: {
+                    Label(String(localized: "重命名"), systemImage: "pencil")
+                }
+            }
+            if !item.isDraft && !item.isSideQuestion, let onMoveToProject {
+                Button {
+                    onMoveToProject()
+                } label: {
+                    Label(String(localized: "移至其他项目"), systemImage: "folder.badge.gearshape")
+                }
+            }
+            if !item.isDraft && !item.isSideQuestion, let onToggleArchive {
+                Button {
+                    onToggleArchive()
+                } label: {
+                    Label(
+                        item.isArchived ? String(localized: "取消归档") : String(localized: "归档会话"),
+                        systemImage: item.isArchived ? "tray.and.arrow.up" : "archivebox"
+                    )
+                }
+            }
+            if let onToggleUnread {
+                Button {
+                    onToggleUnread()
+                } label: {
+                    Label(
+                        item.isUnread ? String(localized: "标为已读") : String(localized: "标为未读"),
+                        systemImage: item.isUnread ? "envelope.open" : "envelope.badge"
+                    )
+                }
+            }
+            Divider()
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Label(String(localized: "删除"), systemImage: "trash")
+            }
+        }
+    }
+}
+
+/// Sheet for moving a conversation to another project or detaching it to standalone chat.
+private struct MoveConversationProjectPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let conversation: ConversationItem
+    let onSelectProjectId: (String) -> Void
+
+    @State private var projects: [ProjectItem] = ProjectCacheManager.shared.loadProjects()
+    @State private var isLoading: Bool = false
+
+    private var currentProjectId: String {
+        (conversation.projectID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var selectableProjects: [ProjectItem] {
+        projects.filter { project in
+            let rid = (project.rawId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return !rid.isEmpty && rid != "outside-of-project" && !project.archived
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !currentProjectId.isEmpty && currentProjectId != "outside-of-project" {
+                    Section {
+                        Button {
+                            onSelectProjectId("outside-of-project")
+                            dismiss()
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "bubble.left.and.bubble.right")
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(String(localized: "移出项目"))
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    Text(String(localized: "转为不关联项目的独立会话"))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                Section(String(localized: "目标项目")) {
+                    if isLoading && selectableProjects.isEmpty {
+                        HStack(spacing: 10) {
+                            ProgressView().controlSize(.small)
+                            Text(String(localized: "正在加载项目列表..."))
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 12)
+                    } else if selectableProjects.isEmpty {
+                        Text(String(localized: "暂无可移入的项目"))
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 12)
+                    } else {
+                        ForEach(selectableProjects) { project in
+                            let pid = (project.rawId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                            let isCurrent = !currentProjectId.isEmpty && currentProjectId == pid
+                            Button {
+                                guard !isCurrent else { dismiss(); return }
+                                onSelectProjectId(pid)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: project.isCloud ? "cloud" : "folder")
+                                        .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                                        .frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(project.displayName)
+                                            .font(.system(size: 15, weight: isCurrent ? .semibold : .medium))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        if !project.path.isEmpty {
+                                            Text(project.path)
+                                                .font(.system(size: 12, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
+                                    }
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "移至项目"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(String(localized: "取消")) { dismiss() }
+                }
+            }
+            .task {
+                isLoading = true
+                let fetched = await ProjectCacheManager.shared.fetchAndCacheProjects()
+                if !fetched.isEmpty { projects = fetched }
+                isLoading = false
+            }
+        }
+    }
+}
+
+/// Sheet for inspecting & restoring archived projects.
+private struct ArchivedProjectsManagerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let viewModel: ConversationListViewModel
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if viewModel.isLoadingArchivedProjects && viewModel.archivedProjects.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView().controlSize(.small)
+                        Text(String(localized: "正在加载已归档项目..."))
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+                } else if viewModel.archivedProjects.isEmpty {
+                    Text(String(localized: "暂无已归档项目"))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 20)
+                } else {
+                    ForEach(viewModel.archivedProjects) { project in
+                        let pid = (project.rawId ?? project.id).trimmingCharacters(in: .whitespacesAndNewlines)
+                        HStack(spacing: 12) {
+                            Image(systemName: "archivebox")
+                                .foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(project.displayName)
+                                    .font(.system(size: 15, weight: .medium))
+                                if !project.path.isEmpty {
+                                    Text(project.path)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            Spacer()
+                            Button(String(localized: "恢复")) {
+                                Task {
+                                    _ = await viewModel.setProjectArchived(projectId: pid, archived: false)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(String(localized: "已归档项目"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(String(localized: "完成")) { dismiss() }
+                }
+            }
+            .task {
+                await viewModel.loadArchivedProjects()
             }
         }
     }

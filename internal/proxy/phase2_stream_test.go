@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+
+	"antigravity-mobile/internal/testutil"
 )
 
 func writeConnectFrame(w http.ResponseWriter, flusher http.Flusher, payload interface{}) error {
@@ -33,9 +35,8 @@ func writeConnectFrame(w http.ResponseWriter, flusher http.Flusher, payload inte
 }
 
 func TestPhase2StreamSinceRevResume(t *testing.T) {
-	oldLinger := agentStateStreamLinger
-	agentStateStreamLinger = 0
-	defer func() { agentStateStreamLinger = oldLinger }()
+	oldLinger := agentStateStreamLinger.Swap(0)
+	defer func() { agentStateStreamLinger.Store(oldLinger) }()
 
 	var mu sync.Mutex
 	respText := "Hello world"
@@ -168,9 +169,8 @@ func TestPhase2StreamSinceRevResume(t *testing.T) {
 }
 
 func TestPhase2ReactiveAgentStateStreamAndLiveContext(t *testing.T) {
-	oldLinger := agentStateStreamLinger
-	agentStateStreamLinger = 0
-	defer func() { agentStateStreamLinger = oldLinger }()
+	oldLinger := agentStateStreamLinger.Swap(0)
+	defer func() { agentStateStreamLinger.Store(oldLinger) }()
 
 	var mu sync.Mutex
 	stepText := "Thinking step 1"
@@ -373,6 +373,25 @@ func TestPhase2ReactiveSummariesAndEventsSinceRev(t *testing.T) {
 		t.Fatal("timed out waiting for JetboxSubscribeToSummaries connection")
 	}
 
+	// Wait until the initial Jetbox burst and runEventsDetector's first baseline
+	// check have settled (hasSig=true & warm allTrajectories snapshot) so the live
+	// delta pushed below cannot race ahead of cold-start baseline initialization.
+	baselineDeadline := time.Now().Add(2 * time.Second)
+	for {
+		_, hasSig := p.events.currentRevAndHasSig()
+		p.allTrajectories.mu.Lock()
+		warm := p.allTrajectories.entries != nil
+		p.allTrajectories.mu.Unlock()
+		if p.IsReactiveSummariesLive() && hasSig && warm {
+			break
+		}
+		if time.Now().After(baselineDeadline) {
+			t.Fatalf("timed out waiting for initial reactive summary baseline (live=%v hasSig=%v warm=%v)",
+				p.IsReactiveSummariesLive(), hasSig, warm)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	// Push live summary update via Connect stream -> client should get "changed" immediately without polling!
 	summaryPushCh <- map[string]interface{}{
 		"updates": map[string]interface{}{
@@ -384,7 +403,7 @@ func TestPhase2ReactiveSummariesAndEventsSinceRev(t *testing.T) {
 		},
 	}
 
-	_ = c1.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_ = c1.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
 	var changedFrame eventsFrame
 	if err := c1.ReadJSON(&changedFrame); err != nil {
 		t.Fatalf("expected immediate changed frame from JetboxSubscribeToSummaries, got %v", err)
@@ -428,8 +447,7 @@ func TestPhase2SQLiteHierarchyFastPath(t *testing.T) {
 		return
 	}
 
-	tmpHome := t.TempDir()
-	t.Setenv("HOME", tmpHome)
+	tmpHome := testutil.TempHome(t)
 	dbDir := filepath.Join(tmpHome, ".gemini", "antigravity")
 	if err := os.MkdirAll(dbDir, 0o755); err != nil {
 		t.Fatal(err)

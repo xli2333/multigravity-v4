@@ -8,7 +8,7 @@ import UIKit
 /// while line breaks, list bullets / numbers, table rows and code block bodies are kept.
 public enum MarkdownPlainText {
     public static func convert(_ content: String) -> String {
-        let blocks = MarkdownParser.parse(content)
+        let blocks = MarkdownBlockCache.shared.blocks(for: content)
         var parts: [String] = []
 
         for block in blocks {
@@ -21,12 +21,18 @@ public enum MarkdownPlainText {
                 parts.append("────────")
             case .codeBlock(_, _, let code):
                 parts.append(code.trimmingCharacters(in: .newlines))
+            case .mathBlock(_, let latex):
+                parts.append(MathSymbolProcessor.cleanMathExpression(latex.replacingOccurrences(of: #"\\\\"#, with: "\n")))
             case .table(_, let headers, let rows, _):
                 var lines = [headers.map(inline).joined(separator: "\t")]
                 lines += rows.map { $0.map(inline).joined(separator: "\t") }
                 parts.append(lines.joined(separator: "\n"))
-            case .list(_, let items):
-                parts.append(items.map { "• " + inline($0) }.joined(separator: "\n"))
+            case .list(_, let items, let indents):
+                parts.append(items.enumerated().map { idx, item in
+                    let level = idx < indents.count ? max(0, min(indents[idx], 4)) : 0
+                    let prefix = level > 0 ? String(repeating: "  ", count: level) : ""
+                    return prefix + "• " + inline(item)
+                }.joined(separator: "\n"))
             case .orderedList(_, let start, let items):
                 parts.append(items.enumerated().map { "\(start + $0.offset). " + inline($0.element) }.joined(separator: "\n"))
             case .alert(_, let type, let content):
@@ -43,6 +49,8 @@ public enum MarkdownPlainText {
                 parts.append(String(localized: "[交互组件: \(filename)]"))
             case .pluginCard(_, let catalogId):
                 parts.append(String(localized: "[推荐插件: \(catalogId)]"))
+            case .automationCard(_, let sidecarId):
+                parts.append("[\(String(localized: "定时自动化")): \(sidecarId)]")
             case .carousel(_, let slides):
                 let slideTexts = slides.map { convert($0.content) }
                 parts.append(slideTexts.joined(separator: "\n\n"))
@@ -53,7 +61,7 @@ public enum MarkdownPlainText {
 
     static func inline(_ text: String) -> String {
         let processed = MathSymbolProcessor.process(text)
-        let attr = MarkdownContentView.renderInlineMarkdown(processed)
+        let attr = MarkdownContentView.renderInlineMarkdown(processed, enableInlineCopyLinks: false)
         return String(attr.characters).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

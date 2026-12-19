@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"antigravity-mobile/internal/i18n"
+	"antigravity-mobile/internal/securefile"
 )
 
 const (
@@ -20,12 +22,13 @@ const (
 	apnsEnvSandbox             = "sandbox"
 )
 
-// PushDeviceRecord persists APNs push tokens and preferences for a paired iOS device.
+// PushDeviceRecord persists APNs/FCM push tokens and preferences for a paired mobile device.
 type PushDeviceRecord struct {
 	DeviceID              string            `json:"device_id"`
-	Platform              string            `json:"platform"` // "ios"
+	Platform              string            `json:"platform"` // "ios" | "android"
 	APNSDeviceToken       string            `json:"apns_device_token,omitempty"`
 	APNSEnv               string            `json:"apns_env,omitempty"` // "production" | "sandbox"
+	FCMDeviceToken        string            `json:"fcm_device_token,omitempty"`
 	PushToStartToken      string            `json:"push_to_start_token,omitempty"`
 	ActivityTokens        map[string]string `json:"activity_tokens,omitempty"` // cascadeID -> update token
 	ActivityUpdatedAt     map[string]int64  `json:"activity_updated_at,omitempty"`
@@ -34,25 +37,52 @@ type PushDeviceRecord struct {
 	LiveActivitiesEnabled bool              `json:"live_activities_enabled"`
 	SoundComplete         string            `json:"sound_complete,omitempty"`
 	SoundAction           string            `json:"sound_action,omitempty"`
+	SoundError            string            `json:"sound_error,omitempty"`
+	Lang                  string            `json:"lang,omitempty"`
+	RawLocale             string            `json:"raw_locale,omitempty"`
+	ShowGatewayLabel      bool              `json:"show_gateway_label,omitempty"`
+	GatewayLabel          string            `json:"gateway_label,omitempty"`
 	UpdatedAt             time.Time         `json:"updated_at"`
 }
 
 // APNsAlertTarget identifies a registered iOS device eligible for standard APNs alert notifications.
 type APNsAlertTarget struct {
-	DeviceID      string
-	Token         string
-	Env           string
-	SoundComplete string
-	SoundAction   string
+	DeviceID         string
+	Token            string
+	Env              string
+	SoundComplete    string
+	SoundAction      string
+	SoundError       string
+	Lang             string
+	RawLocale        string
+	ShowGatewayLabel bool
+	GatewayLabel     string
+}
+
+// FCMAlertTarget identifies a registered Android device eligible for FCM push notifications.
+type FCMAlertTarget struct {
+	DeviceID         string
+	Token            string
+	SoundComplete    string
+	SoundAction      string
+	SoundError       string
+	Lang             string
+	RawLocale        string
+	ShowGatewayLabel bool
+	GatewayLabel     string
 }
 
 // APNsLiveActivityTarget identifies a registered iOS device Live Activity token (update or push-to-start).
 type APNsLiveActivityTarget struct {
-	DeviceID  string
-	CascadeID string
-	Token     string
-	Env       string
-	IsStart   bool
+	DeviceID         string
+	CascadeID        string
+	Token            string
+	Env              string
+	Lang             string
+	RawLocale        string
+	ShowGatewayLabel bool
+	GatewayLabel     string
+	IsStart          bool
 }
 
 // PushDeviceStore persists APNs push registrations to disk atomically (~/.multigravity/push_devices.json).
@@ -73,8 +103,8 @@ func NewPushDeviceStore(filePath string) (*PushDeviceStore, error) {
 		if err := s.load(); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("load push device store %s: %w", s.filePath, err)
 		}
-		if err := os.Chmod(s.filePath, 0600); err != nil && !os.IsNotExist(err) {
-			slog.Warn("[PushStore] failed to enforce 0600 permissions", "path", s.filePath, "err", err)
+		if err := securefile.Restrict(s.filePath); err != nil && !os.IsNotExist(err) {
+			slog.Warn("[PushStore] failed to enforce private permissions", "path", s.filePath, "err", err)
 		}
 	}
 	return s, nil
@@ -279,6 +309,7 @@ func pruneActivityTokensLocked(rec *PushDeviceRecord) {
 func normalizeSoundPreference(raw string) string {
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	clean = strings.TrimSuffix(clean, ".caf")
+	clean = strings.TrimSuffix(clean, ".ogg")
 	if clean == "" {
 		return ""
 	}
@@ -314,14 +345,15 @@ func (s *PushDeviceStore) UpdatePreferences(deviceID string, notifEnabled, liveE
 }
 
 // UpdateSoundPreferences updates per-device custom notification sound preferences.
-func (s *PushDeviceStore) UpdateSoundPreferences(deviceID, soundComplete, soundAction string) error {
+func (s *PushDeviceStore) UpdateSoundPreferences(deviceID, soundComplete, soundAction, soundError string) error {
 	deviceID = strings.TrimSpace(deviceID)
 	if deviceID == "" {
 		return nil
 	}
 	sc := normalizeSoundPreference(soundComplete)
 	sa := normalizeSoundPreference(soundAction)
-	if sc == "" && sa == "" {
+	se := normalizeSoundPreference(soundError)
+	if sc == "" && sa == "" && se == "" {
 		return nil
 	}
 	s.mu.Lock()
@@ -339,11 +371,185 @@ func (s *PushDeviceStore) UpdateSoundPreferences(deviceID, soundComplete, soundA
 		rec.SoundAction = sa
 		changed = true
 	}
+	if se != "" && rec.SoundError != se {
+		rec.SoundError = se
+		changed = true
+	}
 	if !changed {
 		return nil
 	}
 	rec.UpdatedAt = time.Now()
 	return s.saveLocked()
+}
+
+// UpdateLanguage records the preferred notification language ("zh", "zh-Hant", "en", "ja", or "tr") and raw BCP-47 locale
+// (e.g. "fr-FR", "ko-KR", "zh-Hant", "tr-TR") for a paired mobile device.
+// Any explicit non-empty locale other than supported UI languages is stored as "en" in Lang for UI chrome
+// while preserving RawLocale for AI Assist Live Activity translation.
+func (s *PushDeviceStore) UpdateLanguage(deviceID, lang string) error {
+	deviceID = strings.TrimSpace(deviceID)
+	rawLang := strings.TrimSpace(lang)
+	if deviceID == "" || rawLang == "" {
+		return nil
+	}
+	norm := i18n.NormalizeLang(rawLang)
+	if norm == "" {
+		norm = i18n.LangEn
+	}
+	rawLocale := i18n.CleanLocaleTag(rawLang)
+	if rawLocale == "" {
+		rawLocale = norm
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.devices[deviceID]
+	if !ok {
+		return nil
+	}
+	if rec.Lang == norm && rec.RawLocale == rawLocale {
+		return nil
+	}
+	rec.Lang = norm
+	rec.RawLocale = rawLocale
+	rec.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+// UpdateGatewayLabel updates whether notifications sent to deviceID should include a gateway label
+// and optionally overrides the display label with the user's custom alias on that device.
+func (s *PushDeviceStore) UpdateGatewayLabel(deviceID string, show *bool, label string) error {
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		return nil
+	}
+	cleanLabel := truncateString(SanitizePushText(label), 24)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.devices[deviceID]
+	if !ok {
+		return nil
+	}
+	changed := false
+	if show != nil && rec.ShowGatewayLabel != *show {
+		rec.ShowGatewayLabel = *show
+		changed = true
+	}
+	if strings.TrimSpace(label) != "" && rec.GatewayLabel != cleanLabel {
+		rec.GatewayLabel = cleanLabel
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	rec.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+// UpsertFCMToken registers or updates an Android device's FCM registration token in the shared store.
+func (s *PushDeviceStore) UpsertFCMToken(deviceID, token, lang string, notifEnabled *bool) error {
+	deviceID = strings.TrimSpace(deviceID)
+	token = strings.TrimSpace(token)
+	if deviceID == "" {
+		return fmt.Errorf("device_id is required")
+	}
+	if token == "" || len(token) > 4096 {
+		return fmt.Errorf("invalid FCM device token")
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rec := s.getOrCreateLocked(deviceID, "android", "")
+	rec.Platform = "android"
+	rec.FCMDeviceToken = token
+	for otherID, other := range s.devices {
+		if otherID != deviceID && other.FCMDeviceToken == token {
+			other.FCMDeviceToken = ""
+			if other.APNSDeviceToken == "" && other.PushToStartToken == "" && len(other.ActivityTokens) == 0 {
+				delete(s.devices, otherID)
+			}
+		}
+	}
+	if notifEnabled != nil {
+		rec.NotificationsEnabled = *notifEnabled
+	}
+	if rawLang := strings.TrimSpace(lang); rawLang != "" {
+		norm := i18n.NormalizeLang(rawLang)
+		if norm == "" {
+			norm = i18n.LangEn
+		}
+		rec.Lang = norm
+		if rawLocale := i18n.CleanLocaleTag(rawLang); rawLocale != "" {
+			rec.RawLocale = rawLocale
+		} else {
+			rec.RawLocale = norm
+		}
+	}
+	rec.UpdatedAt = time.Now()
+	return s.saveLocked()
+}
+
+// ClearFCMToken removes an invalid/unregistered FCM token for a device.
+func (s *PushDeviceStore) ClearFCMToken(deviceID, badToken string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.devices[deviceID]
+	if !ok || rec.FCMDeviceToken == "" {
+		return
+	}
+	if badToken != "" && rec.FCMDeviceToken != badToken {
+		return
+	}
+	rec.FCMDeviceToken = ""
+	rec.UpdatedAt = time.Now()
+	_ = s.saveLocked()
+}
+
+// ListFCMTargets returns all Android devices with an active FCM token and notifications enabled.
+func (s *PushDeviceStore) ListFCMTargets() []FCMAlertTarget {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []FCMAlertTarget
+	for _, rec := range s.devices {
+		if rec.NotificationsEnabled && rec.FCMDeviceToken != "" {
+			out = append(out, FCMAlertTarget{
+				DeviceID:         rec.DeviceID,
+				Token:            rec.FCMDeviceToken,
+				SoundComplete:    rec.SoundComplete,
+				SoundAction:      rec.SoundAction,
+				SoundError:       rec.SoundError,
+				Lang:             i18n.NormalizeLang(rec.Lang),
+				RawLocale:        rec.RawLocale,
+				ShowGatewayLabel: rec.ShowGatewayLabel,
+				GatewayLabel:     rec.GatewayLabel,
+			})
+		}
+	}
+	return out
+}
+
+// HasFCMTargets reports whether at least one Android device is subscribed to FCM notifications.
+func (s *PushDeviceStore) HasFCMTargets() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.devices {
+		if rec.NotificationsEnabled && rec.FCMDeviceToken != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyFCMDevice reports whether at least one device record holds an FCM token regardless of opt-in toggle.
+func (s *PushDeviceStore) HasAnyFCMDevice() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rec := range s.devices {
+		if rec.FCMDeviceToken != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // RemoveLiveActivityToken deletes a specific cascade's Live Activity update token (e.g. after end or 410).
@@ -491,11 +697,16 @@ func (s *PushDeviceStore) ListAlertTargets() []APNsAlertTarget {
 	for _, rec := range s.devices {
 		if rec.NotificationsEnabled && rec.APNSDeviceToken != "" {
 			out = append(out, APNsAlertTarget{
-				DeviceID:      rec.DeviceID,
-				Token:         rec.APNSDeviceToken,
-				Env:           normalizeAPNSEnv(rec.APNSEnv),
-				SoundComplete: rec.SoundComplete,
-				SoundAction:   rec.SoundAction,
+				DeviceID:         rec.DeviceID,
+				Token:            rec.APNSDeviceToken,
+				Env:              normalizeAPNSEnv(rec.APNSEnv),
+				SoundComplete:    rec.SoundComplete,
+				SoundAction:      rec.SoundAction,
+				SoundError:       rec.SoundError,
+				Lang:             i18n.NormalizeLang(rec.Lang),
+				RawLocale:        rec.RawLocale,
+				ShowGatewayLabel: rec.ShowGatewayLabel,
+				GatewayLabel:     rec.GatewayLabel,
 			})
 		}
 	}
@@ -520,24 +731,33 @@ func (s *PushDeviceStore) ListLiveActivityTargetsAt(cascadeID string, includeSta
 			continue
 		}
 		env := normalizeAPNSEnv(rec.APNSEnv)
+		lang := i18n.NormalizeLang(rec.Lang)
 		if tok := rec.ActivityTokens[cascadeID]; tok != "" {
 			out = append(out, APNsLiveActivityTarget{
-				DeviceID:  rec.DeviceID,
-				CascadeID: cascadeID,
-				Token:     tok,
-				Env:       env,
-				IsStart:   false,
+				DeviceID:         rec.DeviceID,
+				CascadeID:        cascadeID,
+				Token:            tok,
+				Env:              env,
+				Lang:             lang,
+				RawLocale:        rec.RawLocale,
+				ShowGatewayLabel: rec.ShowGatewayLabel,
+				GatewayLabel:     rec.GatewayLabel,
+				IsStart:          false,
 			})
 		} else if includeStart && rec.PushToStartToken != "" {
 			if startedTs := rec.ActivityStartedAt[cascadeID]; startedTs > 0 && now.Sub(time.Unix(startedTs, 0)) < liveActivityStartRunTTL {
 				continue
 			}
 			out = append(out, APNsLiveActivityTarget{
-				DeviceID:  rec.DeviceID,
-				CascadeID: cascadeID,
-				Token:     rec.PushToStartToken,
-				Env:       env,
-				IsStart:   true,
+				DeviceID:         rec.DeviceID,
+				CascadeID:        cascadeID,
+				Token:            rec.PushToStartToken,
+				Env:              env,
+				Lang:             lang,
+				RawLocale:        rec.RawLocale,
+				ShowGatewayLabel: rec.ShowGatewayLabel,
+				GatewayLabel:     rec.GatewayLabel,
+				IsStart:          true,
 			})
 		}
 	}
@@ -621,10 +841,6 @@ func (s *PushDeviceStore) saveLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	dir := filepath.Dir(s.filePath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create push store dir: %w", err)
-	}
 	list := make([]*PushDeviceRecord, 0, len(s.devices))
 	for _, rec := range s.devices {
 		list = append(list, rec)
@@ -634,15 +850,5 @@ func (s *PushDeviceStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", s.filePath, time.Now().UnixNano())
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	_ = os.Chmod(tmp, 0600)
-	if err := os.Rename(tmp, s.filePath); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	_ = os.Chmod(s.filePath, 0600)
-	return nil
+	return securefile.WriteFileAtomic(s.filePath, data)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/inspector"
+	"antigravity-mobile/internal/testutil"
 )
 
 func TestParseTrajectoryDetails_CanProceed(t *testing.T) {
@@ -1079,6 +1080,37 @@ MEDIA:/Users/hal9000/Downloads/baby-teeth-brushing-guide.png
 	}
 }
 
+func TestExtractImageURLsFromText_SpacedAndWindowsPaths(t *testing.T) {
+	input := strings.Join([]string{
+		`![示例截图](/C:/Users/alice/AppData/Roaming/AGY Lab/gemini/agy-lab/brain/id-1/demo.png "Caption (v1)")`,
+		`![bare](C:/Users/John's PC/AGY Lab/demo (1).png)`,
+		`[![缩略](/C:/AGY Lab/thumb.png "t")](/C:/AGY Lab/full (2).png "full")`,
+		`![angle](</C:/AGY Lab/pic (unclosed.png>)`,
+		`[查看原图](file:///C:/Users/alice/AGY Lab/detail.webp "detail")`,
+		`[普通文档](/C:/Users/alice/AGY Lab/notes.md)`,
+		`MEDIA:/C:/Users/alice/AGY Lab/standalone.png`,
+		"![broken](/C:/AGY Lab/bad.png\nsecond line)",
+	}, "\n")
+
+	got := extractImageURLsFromText(input)
+	want := []string{
+		"/C:/Users/alice/AppData/Roaming/AGY Lab/gemini/agy-lab/brain/id-1/demo.png",
+		"C:/Users/John's PC/AGY Lab/demo (1).png",
+		"/C:/AGY Lab/full (2).png",
+		"/C:/AGY Lab/pic (unclosed.png",
+		"file:///C:/Users/alice/AGY Lab/detail.webp",
+		"/C:/Users/alice/AGY Lab/standalone.png",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("extractImageURLsFromText() len = %d (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("urls[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestSanitizeTitle(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -1235,41 +1267,18 @@ func TestCascadeDedup_LazyExpiry(t *testing.T) {
 
 func TestParseTrajectoryDetails_UserInputMediaURI(t *testing.T) {
 	p := &Proxy{}
-	resp := &upstreamTrajectoryResp{
-		Trajectory: struct {
-			TrajectoryID  string           `json:"trajectoryId"`
-			CascadeID     string           `json:"cascadeId"`
-			WorkspaceUris []string         `json:"workspaceUris"`
-			Steps         []TrajectoryStep `json:"steps"`
-			Annotations   *struct {
-				Title            string `json:"title"`
-				LastUserViewTime string `json:"lastUserViewTime"`
-			} `json:"annotations"`
-			Summary  string `json:"summary"`
-			Metadata *struct {
-				ParentConversationID string `json:"parentConversationId"`
-				SubagentSpec         *struct {
-					TypeName string `json:"typeName"`
-					Role     string `json:"role"`
-				} `json:"subagentSpec"`
-			} `json:"metadata"`
-			ExecutorMetadatas []struct {
-				CascadeConfig json.RawMessage `json:"cascadeConfig"`
-			} `json:"executorMetadatas"`
-		}{
-			CascadeID: "test-cascade-media",
-			Steps: []TrajectoryStep{
-				{
-					Type: "CORTEX_STEP_TYPE_USER_INPUT",
-					UserInput: &TrajectoryUserInput{
-						UserResponse: "这是附带图片的测试消息",
-						Media: []TrajectoryMediaItem{
-							{
-								MimeType:  "image/png",
-								Thumbnail: "thumb-base64-data",
-								URI:       "/Users/test/.gemini/antigravity/brain/test-cascade-media/.user_uploaded/original.png",
-							},
-						},
+	resp := &upstreamTrajectoryResp{}
+	resp.Trajectory.CascadeID = "test-cascade-media"
+	resp.Trajectory.Steps = []TrajectoryStep{
+		{
+			Type: "CORTEX_STEP_TYPE_USER_INPUT",
+			UserInput: &TrajectoryUserInput{
+				UserResponse: "这是附带图片的测试消息",
+				Media: []TrajectoryMediaItem{
+					{
+						MimeType:  "image/png",
+						Thumbnail: "thumb-base64-data",
+						URI:       "/Users/test/.gemini/antigravity/brain/test-cascade-media/.user_uploaded/original.png",
 					},
 				},
 			},
@@ -1572,6 +1581,116 @@ func TestParseTrajectoryDetails_WorkspaceDocsExcludedFromArtifacts(t *testing.T)
 
 	if len(agentMsg.Artifacts) != 0 {
 		t.Fatalf("expected 0 artifacts for regular workspace docs, got %d: %+v", len(agentMsg.Artifacts), agentMsg.Artifacts)
+	}
+}
+
+// TestParseTrajectoryDetails_UserFacingHTMLArtifactIncluded verifies that interactive HTML artifacts
+// created in the brain directory with UserFacing=true are extracted as artifact preview cards (supporting
+// both CodeAction and write_file ToolCall payloads), while regular workspace HTML files and non-user-facing
+// HTML artifacts remain excluded.
+func TestParseTrajectoryDetails_UserFacingHTMLArtifactIncluded(t *testing.T) {
+	rawJSON := `{
+		"status": "CASCADE_RUN_STATUS_IDLE",
+		"trajectory": {
+			"cascadeId": "test-html-artifact",
+			"trajectoryId": "traj-html-1",
+			"steps": [
+				{
+					"type": "CORTEX_STEP_TYPE_USER_INPUT",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"userInput": { "userResponse": "generate relay dashboard" }
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_CODE_ACTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"codeAction": {
+						"isArtifactFile": true,
+						"artifactMetadata": {
+							"summary": "Multigravity 全球中继节点实时监控总面板",
+							"requestFeedback": false,
+							"userFacing": true
+						},
+						"actionResult": {
+							"edit": {
+								"absoluteUri": "file:///path/to/.gemini/antigravity/brain/test-html-artifact/relay_node_dashboard_20261127_0701.html",
+								"createFile": true
+							}
+						}
+					},
+					"metadata": {
+						"toolCall": {
+							"name": "write_file",
+							"argumentsJson": "{\"Path\":\"/path/to/.gemini/antigravity/brain/test-html-artifact/relay_node_dashboard_20261127_0701.html\",\"ArtifactMetadata\":{\"Summary\":\"Multigravity 全球中继节点实时监控总面板\",\"UserFacing\":true,\"RequestFeedback\":false}}"
+						}
+					}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_CODE_ACTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"codeAction": {
+						"isArtifactFile": false,
+						"actionResult": {
+							"edit": {
+								"absoluteUri": "file:///Users/hal9000/Projects/antigravity-mobile/web/index.html"
+							}
+						}
+					}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_CODE_ACTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"codeAction": {
+						"isArtifactFile": true,
+						"artifactMetadata": {
+							"summary": "Hidden internal HTML",
+							"userFacing": false
+						},
+						"actionResult": {
+							"edit": {
+								"absoluteUri": "file:///path/to/.gemini/antigravity/brain/test-html-artifact/internal_preview.html"
+							}
+						}
+					}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"plannerResponse": {
+						"response": "已完成本轮巡检。"
+					}
+				}
+			]
+		}
+	}`
+
+	var rawResp upstreamTrajectoryResp
+	if err := json.Unmarshal([]byte(rawJSON), &rawResp); err != nil {
+		t.Fatalf("failed to unmarshal test JSON: %v", err)
+	}
+
+	p := &Proxy{}
+	details := p.ParseTrajectoryDetails(&rawResp)
+
+	var agentMsg *CascadeMessageItem
+	for i := range details.AllMessages {
+		if details.AllMessages[i].Type == "agent" {
+			agentMsg = &details.AllMessages[i]
+			break
+		}
+	}
+
+	if agentMsg == nil {
+		t.Fatalf("expected agent message, none found")
+	}
+	if len(agentMsg.Artifacts) != 1 {
+		t.Fatalf("expected exactly 1 HTML artifact (deduplicated, workspace/hidden excluded), got %d: %+v", len(agentMsg.Artifacts), agentMsg.Artifacts)
+	}
+	art := agentMsg.Artifacts[0]
+	if art.URI != "file:///path/to/.gemini/antigravity/brain/test-html-artifact/relay_node_dashboard_20261127_0701.html" {
+		t.Errorf("unexpected artifact URI: %q", art.URI)
+	}
+	if art.Summary != "Multigravity 全球中继节点实时监控总面板" {
+		t.Errorf("unexpected artifact summary: %q", art.Summary)
 	}
 }
 
@@ -1960,5 +2079,576 @@ func TestBuildTrajectoryMessages_FilterInternalSystemMessage(t *testing.T) {
 		t.Errorf("unexpected agent text: %q", details.AllMessages[2].Text)
 	}
 }
+
+func TestBuildTrajectoryMessages_AnsweredAskQuestionParity(t *testing.T) {
+	rawJSON := `{
+		"status": "CASCADE_RUN_STATUS_RUNNING",
+		"trajectory": {
+			"trajectoryId": "traj-qa-1",
+			"cascadeId": "cascade-qa-1",
+			"steps": [
+				{
+					"type": "CORTEX_STEP_TYPE_USER_INPUT",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"userInput": {"items": [{"text": "开始方案设计"}]}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"plannerResponse": {"response": "确认一下 A2 你选哪种，我们就直接开干！"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-04T09:42:00Z"},
+					"askQuestion": {
+						"questions": [
+							{
+								"question": "外网纯 IPv4 走 FRP 通道时，手机 App 选择哪种进门方式？",
+								"options": [
+									{"id": "1", "text": "(Recommended) 方案 1：专属加密门禁卡"},
+									{"id": "2", "text": "方案 2：每次手输密码"}
+								],
+								"selectedOptionIds": ["1"]
+							}
+						]
+					}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_GENERIC",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {
+						"toolCall": {
+							"name": "update_steps",
+							"argumentsJson": "{\"steps\":[{\"title\":\"升级 MJJOS FRP 动态 Top-K 优选引擎并上线验收\",\"status\":\"in_progress\"}]}"
+						}
+					}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_VIEW_FILE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"viewFile": {"absolutePathUri": "file:///tmp/frp_manager.py", "startLine": 1, "endLine": 85}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"completedInteractions": [
+						{
+							"request": {
+								"askQuestion": {
+									"questions": [
+										{
+											"question": "补充说明？",
+											"options": [{"id": "1", "text": "按默认"}]
+										}
+									]
+								}
+							},
+							"response": {
+								"askQuestion": {
+									"responses": [
+										{
+											"selectedOptionIds": ["1"],
+											"writeInResponse": "请优先保证手机秒连"
+										}
+									]
+								}
+							}
+						}
+					]
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+					"status": "CORTEX_STEP_STATUS_WAITING",
+					"requestedInteraction": {
+						"askQuestion": {
+							"questions": [
+								{
+									"question": "等待回答的问题？",
+									"options": [{"id": "1", "text": "A"}]
+								}
+							]
+						}
+					}
+				}
+			]
+		}
+	}`
+
+	var rawResp upstreamTrajectoryResp
+	if err := json.Unmarshal([]byte(rawJSON), &rawResp); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	p := &Proxy{}
+	details := p.ParseTrajectoryDetails(&rawResp)
+
+	if details.PendingInteraction == nil || details.PendingInteraction.Type != "ask_question" {
+		t.Fatalf("expected waiting ask_question to remain PendingInteraction, got %+v", details.PendingInteraction)
+	}
+
+	var types []string
+	var qaMsgs []CascadeMessageItem
+	for _, m := range details.AllMessages {
+		types = append(types, m.Type)
+		if m.Type == "ask_question" {
+			qaMsgs = append(qaMsgs, m)
+		}
+	}
+	if len(qaMsgs) != 2 {
+		t.Fatalf("expected 2 answered ask_question messages (waiting one excluded), got %d (types=%v)", len(qaMsgs), types)
+	}
+	if qaMsgs[0].AnsweredQuestion == nil || len(qaMsgs[0].AnsweredQuestion.Items) != 1 {
+		t.Fatalf("unexpected first answeredQuestion: %+v", qaMsgs[0].AnsweredQuestion)
+	}
+	q0 := qaMsgs[0].AnsweredQuestion.Items[0]
+	if q0.Question != "外网纯 IPv4 走 FRP 通道时，手机 App 选择哪种进门方式？" {
+		t.Errorf("unexpected question text: %q", q0.Question)
+	}
+	if len(q0.Answers) != 1 || q0.Answers[0] != "(Recommended) 方案 1：专属加密门禁卡" {
+		t.Errorf("unexpected resolved answer: %+v", q0.Answers)
+	}
+	q1 := qaMsgs[1].AnsweredQuestion.Items[0]
+	if len(q1.Answers) != 1 || q1.Answers[0] != "按默认" || q1.WriteIn != "请优先保证手机秒连" {
+		t.Errorf("unexpected completedInteractions fallback answer: %+v", q1)
+	}
+	// Verify ordering: user -> agent -> first ask_question -> tools -> second ask_question -> step_plan
+	if len(types) < 3 || types[0] != "user" || types[1] != "agent" || types[2] != "ask_question" {
+		t.Errorf("expected user -> agent -> ask_question order, got %v", types)
+	}
+}
+
+func TestParseTrajectoryDetails_MessageTimestampsAndAgentDuration(t *testing.T) {
+	rawJSON := `{
+		"status": "CASCADE_RUN_STATUS_IDLE",
+		"trajectory": {
+			"cascadeId": "cid-ts-dur",
+			"steps": [
+				{
+					"type": "CORTEX_STEP_TYPE_USER_INPUT",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:24:52Z"},
+					"userInput": {"userResponse": "analyze video"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:25:10Z", "completedAt": "2026-12-05T08:25:49Z"},
+					"plannerResponse": {"response": "done analyzing"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:25:50Z", "completedAt": "2026-12-05T08:26:01Z"},
+					"plannerResponse": {"response": "follow-up summary"}
+				}
+			]
+		}
+	}`
+
+	var rawResp upstreamTrajectoryResp
+	if err := json.Unmarshal([]byte(rawJSON), &rawResp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	p := &Proxy{}
+	details := p.ParseTrajectoryDetails(&rawResp)
+	if len(details.AllMessages) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(details.AllMessages))
+	}
+	u := details.AllMessages[0]
+	a1 := details.AllMessages[1]
+	a2 := details.AllMessages[2]
+
+	if u.Timestamp != "2026-12-05T08:24:52Z" || u.DurationMs != 0 {
+		t.Errorf("unexpected user timestamp/duration: ts=%q dur=%d", u.Timestamp, u.DurationMs)
+	}
+	if a1.Timestamp != "2026-12-05T08:25:49Z" || a1.CompletedAt != "2026-12-05T08:25:49Z" || a1.DurationMs != 57000 {
+		t.Errorf("unexpected first agent timestamp/duration: ts=%q completed=%q dur=%d", a1.Timestamp, a1.CompletedAt, a1.DurationMs)
+	}
+	if a2.Timestamp != "2026-12-05T08:26:01Z" || a2.DurationMs != 12000 {
+		t.Errorf("unexpected second agent timestamp/duration: ts=%q dur=%d", a2.Timestamp, a2.DurationMs)
+	}
+	if len(details.TurnOutline) != 1 || details.TurnOutline[0].Timestamp != "2026-12-05T08:24:52Z" {
+		t.Errorf("expected turnOutline timestamp populated, got %+v", details.TurnOutline)
+	}
+}
+
+func TestParseTrajectoryDetails_ExcludesApprovalAndAskQuestionWaitFromAgentDuration(t *testing.T) {
+	// User sends at 08:00:00, asks a question that user answers 10 minutes later at 08:10:00,
+	// then approves a run_command 5 minutes later (createdAt 08:10:02, startedAt 08:15:02, completedAt 08:15:05),
+	// then model replies at 08:15:10. AI duration must be 8s (08:15:02 -> 08:15:10), NOT 15m10s!
+	rawJSON := `{
+		"status": "CASCADE_RUN_STATUS_IDLE",
+		"trajectory": {
+			"cascadeId": "cid-ts-approval-wait",
+			"steps": [
+				{
+					"type": "CORTEX_STEP_TYPE_USER_INPUT",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:00:00Z"},
+					"userInput": {"userResponse": "deploy please"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_ASK_QUESTION",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:00:02Z", "completedAt": "2026-12-05T08:10:00Z"},
+					"completedInteractions": [
+						{
+							"request": {
+								"askQuestion": {
+									"questions": [{"question": "target env?", "options": [{"id": "1", "text": "prod"}]}]
+								}
+							},
+							"response": {
+								"askQuestion": {
+									"responses": [{"selectedOptionIds": ["1"]}]
+								}
+							}
+						}
+					]
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {
+						"createdAt": "2026-12-05T08:10:02Z",
+						"startedAt": "2026-12-05T08:15:02Z",
+						"completedAt": "2026-12-05T08:15:05Z"
+					},
+					"requestedInteraction": {"permission": {"actionDescription": "Run deploy"}},
+					"runCommand": {"commandLine": "echo ok"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:15:06Z", "completedAt": "2026-12-05T08:15:10Z"},
+					"plannerResponse": {"response": "deployed cleanly"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_USER_INPUT",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:30:00Z"},
+					"userInput": {"userResponse": "The user has approved this document"}
+				},
+				{
+					"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+					"status": "CORTEX_STEP_STATUS_DONE",
+					"metadata": {"createdAt": "2026-12-05T08:30:01Z", "completedAt": "2026-12-05T08:30:06Z"},
+					"plannerResponse": {"response": "proceeded after approval"}
+				}
+			]
+		}
+	}`
+
+	var rawResp upstreamTrajectoryResp
+	if err := json.Unmarshal([]byte(rawJSON), &rawResp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	p := &Proxy{}
+	details := p.ParseTrajectoryDetails(&rawResp)
+	var agentMsgs []CascadeMessageItem
+	for _, m := range details.AllMessages {
+		if m.Type == "agent" {
+			agentMsgs = append(agentMsgs, m)
+		}
+	}
+	if len(agentMsgs) != 2 {
+		t.Fatalf("expected 2 agent messages, got %d (%+v)", len(agentMsgs), details.AllMessages)
+	}
+	if agentMsgs[0].DurationMs != 8000 {
+		t.Errorf("expected first agent duration 8000ms (excluding ask_question & approval wait), got %dms", agentMsgs[0].DurationMs)
+	}
+	if agentMsgs[1].DurationMs != 6000 {
+		t.Errorf("expected second agent duration 6000ms (excluding 15m artifact approval wait), got %dms", agentMsgs[1].DurationMs)
+	}
+}
+
+func TestStreamFingerprintAndDeltaHash_DetectCompletedAtAndDurationMsUpdate(t *testing.T) {
+	basePayload := StreamUpdatePayload{
+		Type:          "update",
+		Status:        "CASCADE_RUN_STATUS_IDLE",
+		TotalMessages: 1,
+		Messages: []CascadeMessageItem{
+			{
+				ID:        "step-1",
+				Type:      "agent",
+				Role:      "assistant",
+				Text:      "final text",
+				Timestamp: "2026-12-05T08:25:10Z",
+			},
+		},
+	}
+	donePayload := StreamUpdatePayload{
+		Type:          "update",
+		Status:        "CASCADE_RUN_STATUS_IDLE",
+		TotalMessages: 1,
+		Messages: []CascadeMessageItem{
+			{
+				ID:          "step-1",
+				Type:        "agent",
+				Role:        "assistant",
+				Text:        "final text",
+				Timestamp:   "2026-12-05T08:25:49Z",
+				CompletedAt: "2026-12-05T08:25:49Z",
+				DurationMs:  39000,
+			},
+		},
+	}
+	if basePayload.Fingerprint() == donePayload.Fingerprint() {
+		t.Fatal("expected StreamUpdatePayload.Fingerprint() to change when CompletedAt/DurationMs arrive")
+	}
+	if hashMessageItem(&basePayload.Messages[0]) == hashMessageItem(&donePayload.Messages[0]) {
+		t.Fatal("expected hashMessageItem to change when CompletedAt/DurationMs arrive")
+	}
+	var s1, s2 TrajectoryStep
+	s1.Type = "CORTEX_STEP_TYPE_PLANNER_RESPONSE"
+	s1.Metadata.CreatedAt = "2026-12-05T08:25:10Z"
+	s2 = s1
+	s2.Metadata.CompletedAt = "2026-12-05T08:25:49Z"
+	if hashStep(&s1) == hashStep(&s2) {
+		t.Fatal("expected hashStep to change when Metadata.CompletedAt arrives")
+	}
+}
+
+func TestAnnotationTitleEscapingAndDollarSigns(t *testing.T) {
+	home := testutil.TempHome(t)
+	baseDir := filepath.Join(home, ".gemini", "antigravity")
+	cid := "11111111-2222-3333-4444-555555555555"
+	annPath := filepath.Join(baseDir, "annotations", cid+".pbtxt")
+
+	// 1. Seed initial title + extra fields, then rename with $, $1, $100, $PATH, $$
+	writeAnnotationTitle(cid, "OldTitle")
+	if b, err := os.ReadFile(annPath); err != nil {
+		t.Fatalf("read seeded pbtxt: %v", err)
+	} else if err := os.WriteFile(annPath, append(b, []byte("archived: false\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dollarTitle := `Fix $1 and $100 $PATH $$ cost`
+	writeAnnotationTitle(cid, dollarTitle)
+	if got := readAnnotationFields(cid).title; got != dollarTitle {
+		t.Fatalf("readAnnotationFields dollar title = %q, want %q", got, dollarTitle)
+	}
+	if got, _ := parseAnnotationFile(annPath); got != dollarTitle {
+		t.Fatalf("parseAnnotationFile dollar title = %q, want %q", got, dollarTitle)
+	}
+
+	// 2. Rename to title containing quotes & backslashes, then rename a second time
+	quotedTitle := `Fix "auth" \ "token" bug`
+	writeAnnotationTitle(cid, quotedTitle)
+	if got := readAnnotationFields(cid).title; got != quotedTitle {
+		t.Fatalf("readAnnotationFields quoted title = %q, want %q", got, quotedTitle)
+	}
+	if got, _ := parseAnnotationFile(annPath); got != quotedTitle {
+		t.Fatalf("parseAnnotationFile quoted title = %q, want %q", got, quotedTitle)
+	}
+
+	secondTitle := `Clean "v2" $1 title`
+	writeAnnotationTitle(cid, secondTitle)
+	rawBytes, err := os.ReadFile(annPath)
+	if err != nil {
+		t.Fatalf("read renamed pbtxt: %v", err)
+	}
+	rawStr := string(rawBytes)
+	if strings.Contains(rawStr, "auth") || strings.Contains(rawStr, "token") {
+		t.Fatalf("corrupted pbtxt retained leftover quote fragments:\n%s", rawStr)
+	}
+	if !strings.Contains(rawStr, "archived: false") {
+		t.Fatalf("expected sibling archived field preserved:\n%s", rawStr)
+	}
+	if got := readAnnotationFields(cid).title; got != secondTitle {
+		t.Fatalf("readAnnotationFields second title = %q, want %q", got, secondTitle)
+	}
+
+	// 3. Empty title: "" must be replaced in place without duplicating title lines
+	if err := os.WriteFile(annPath, []byte("title: \"\"\narchived: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidateAnnotationCache(cid)
+	writeAnnotationTitle(cid, "Filled Title")
+	rawBytes, _ = os.ReadFile(annPath)
+	if strings.Count(string(rawBytes), "title:") != 1 {
+		t.Fatalf("expected single title field after replacing empty title, got:\n%s", string(rawBytes))
+	}
+
+	// 4. Protobuf text format single-quote escape (\') and octal UTF-8 escapes
+	protoSample := "title: \"Don\\'t panic \\\\ 'ok' \\344\\270\\255\\346\\226\\207\"\narchived: false\n"
+	if err := os.WriteFile(annPath, []byte(protoSample), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalidateAnnotationCache(cid)
+	wantProto := `Don't panic \ 'ok' 中文`
+	if got := readAnnotationFields(cid).title; got != wantProto {
+		t.Fatalf("readAnnotationFields proto escapes = %q, want %q", got, wantProto)
+	}
+	if got, _ := parseAnnotationFile(annPath); got != wantProto {
+		t.Fatalf("parseAnnotationFile proto escapes = %q, want %q", got, wantProto)
+	}
+}
+
+func TestStreamFingerprintDetectsWorkflowAndSubagentUpdates(t *testing.T) {
+	makeBase := func() StreamUpdatePayload {
+		return StreamUpdatePayload{
+			Type:          "update",
+			Status:        "CASCADE_RUN_STATUS_RUNNING",
+			TotalMessages: 1,
+			// format=messages mode (Steps is nil)
+			Subagents: []SubagentItem{
+				{
+					ConversationID: "sub-1",
+					Role:           "Researcher",
+					Status:         "CASCADE_RUN_STATUS_RUNNING",
+					StepCount:      3,
+					RuntimeModel:   "",
+					Title:          "",
+				},
+			},
+			Messages: []CascadeMessageItem{
+				{
+					ID:        "workflow-step-1",
+					Type:      "workflow",
+					Role:      "assistant",
+					Text:      "Audit workflow",
+					Content:   "Audit workflow",
+					Timestamp: "2026-12-08T10:00:00Z",
+					Workflow: &WorkflowItem{
+						Description: "Audit workflow",
+						Status:      "running",
+						Logs:        []string{"boot"},
+						Phases: []WorkflowPhaseItem{
+							{
+								Name:   "scan",
+								Status: "running",
+								Logs:   []string{"started"},
+								Subagents: []SubagentItem{
+									{
+										ConversationID: "wf-sub-1",
+										Role:           "Scanner",
+										Status:         "CASCADE_RUN_STATUS_RUNNING",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	base := makeBase()
+	baseFP := base.Fingerprint()
+
+	// 1. Workflow phase log update on lastMsg
+	wfLog := makeBase()
+	wfLog.Messages[0].Workflow.Phases[0].Logs = append(wfLog.Messages[0].Workflow.Phases[0].Logs, "found 2 files")
+	if wfLog.Fingerprint() == baseFP {
+		t.Fatal("expected Fingerprint() to change when lastMsg Workflow phase logs update")
+	}
+
+	// 2. Workflow status/output/resultJSON/duration update
+	wfDone := makeBase()
+	wfDone.Messages[0].Workflow.Status = "done"
+	wfDone.Messages[0].Workflow.Output = "finished"
+	wfDone.Messages[0].Workflow.ResultJSON = `{"ok":true}`
+	if wfDone.Fingerprint() == baseFP {
+		t.Fatal("expected Fingerprint() to change when Workflow status/output/resultJSON update")
+	}
+
+	// 3. Workflow phase nested subagent RuntimeModel update
+	wfSubModel := makeBase()
+	wfSubModel.Messages[0].Workflow.Phases[0].Subagents[0].RuntimeModel = "gemini-4-neon"
+	if wfSubModel.Fingerprint() == baseFP {
+		t.Fatal("expected Fingerprint() to change when Workflow phase subagent RuntimeModel updates")
+	}
+
+	// 4. Top-level p.Subagents RuntimeModel and Title updates
+	saModel := makeBase()
+	saModel.Subagents[0].RuntimeModel = "claude-sonnet-5-5"
+	if saModel.Fingerprint() == baseFP {
+		t.Fatal("expected Fingerprint() to change when top-level Subagent RuntimeModel updates")
+	}
+	saTitle := makeBase()
+	saTitle.Subagents[0].Title = "Investigate auth bug"
+	if saTitle.Fingerprint() == baseFP {
+		t.Fatal("expected Fingerprint() to change when top-level Subagent Title updates")
+	}
+
+	// 5. Non-last message Workflow & inline Subagent updates
+	multiBase := makeBase()
+	multiBase.TotalMessages = 3
+	multiBase.Messages = append(multiBase.Messages,
+		CascadeMessageItem{
+			ID:   "subagent-step-2",
+			Type: "subagent",
+			Role: "assistant",
+			Text: "Researcher",
+			Subagent: &SubagentItem{
+				ConversationID: "sub-inline-1",
+				Role:           "Researcher",
+				Status:         "CASCADE_RUN_STATUS_RUNNING",
+			},
+		},
+		CascadeMessageItem{
+			ID:   "msg-tail",
+			Type: "agent",
+			Role: "assistant",
+			Text: "Continuing...",
+		},
+	)
+	multiFP := multiBase.Fingerprint()
+
+	multiWfUpdate := makeBase()
+	multiWfUpdate.TotalMessages = 3
+	multiWfUpdate.Messages = append(multiWfUpdate.Messages,
+		CascadeMessageItem{
+			ID:   "subagent-step-2",
+			Type: "subagent",
+			Role: "assistant",
+			Text: "Researcher",
+			Subagent: &SubagentItem{
+				ConversationID: "sub-inline-1",
+				Role:           "Researcher",
+				Status:         "CASCADE_RUN_STATUS_RUNNING",
+			},
+		},
+		CascadeMessageItem{
+			ID:   "msg-tail",
+			Type: "agent",
+			Role: "assistant",
+			Text: "Continuing...",
+		},
+	)
+	multiWfUpdate.Messages[0].Workflow.Logs = append(multiWfUpdate.Messages[0].Workflow.Logs, "phase 2")
+	if multiWfUpdate.Fingerprint() == multiFP {
+		t.Fatal("expected Fingerprint() to change when non-last Workflow message updates")
+	}
+
+	multiSubUpdate := makeBase()
+	multiSubUpdate.TotalMessages = 3
+	multiSubUpdate.Messages = append(multiSubUpdate.Messages,
+		CascadeMessageItem{
+			ID:   "subagent-step-2",
+			Type: "subagent",
+			Role: "assistant",
+			Text: "Researcher",
+			Subagent: &SubagentItem{
+				ConversationID: "sub-inline-1",
+				Role:           "Researcher",
+				Status:         "CASCADE_RUN_STATUS_RUNNING",
+				RuntimeModel:   "gemini-4-neon",
+				Title:          "Completed scan",
+			},
+		},
+		CascadeMessageItem{
+			ID:   "msg-tail",
+			Type: "agent",
+			Role: "assistant",
+			Text: "Continuing...",
+		},
+	)
+	if multiSubUpdate.Fingerprint() == multiFP {
+		t.Fatal("expected Fingerprint() to change when non-last inline Subagent RuntimeModel/Title updates")
+	}
+}
+
 
 

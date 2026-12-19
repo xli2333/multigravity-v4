@@ -159,12 +159,22 @@ func normalizeErrKey(s string) string {
 }
 
 // ClassifyErrorKind classifies an error message into standard diagnostic categories:
-// "context_overflow", "rate_limited", "network_error", "none", or "unknown"
+// "api_key_error", "context_overflow", "rolling_limit_5h", "rate_limited",
+// "auth_expired", "invalid_request", "upstream_overloaded", "network_error", "none", or ""
 func ClassifyErrorKind(errText string) string {
 	if errText == "" {
 		return "none"
 	}
 	s := strings.ToLower(errText)
+	if strings.Contains(s, "api_key_invalid") ||
+		strings.Contains(s, "api key not valid") ||
+		strings.Contains(s, "invalid api key") ||
+		strings.Contains(s, "gemini api key") ||
+		strings.Contains(s, "generativelanguage.googleapis.com") ||
+		strings.Contains(s, "api_key_service_blocked") ||
+		strings.Contains(s, "billing not enabled") {
+		return "api_key_error"
+	}
 	if strings.Contains(s, "context length") ||
 		strings.Contains(s, "maximum context") ||
 		strings.Contains(s, "context window") ||
@@ -175,16 +185,62 @@ func ClassifyErrorKind(errText string) string {
 		strings.Contains(s, "context_overflow") {
 		return "context_overflow"
 	}
+	if strings.Contains(s, "5-hour") ||
+		strings.Contains(s, "5 hour") ||
+		strings.Contains(s, "five-hour") ||
+		strings.Contains(s, "five hour") ||
+		strings.Contains(s, "rolling_limit") ||
+		strings.Contains(s, "rolling usage limit") {
+		return "rolling_limit_5h"
+	}
 	if strings.Contains(s, "429") ||
 		strings.Contains(s, "resource has been exhausted") ||
+		strings.Contains(s, "resource_exhausted") ||
 		strings.Contains(s, "rate limit") ||
-		strings.Contains(s, "quota exceeded") {
+		strings.Contains(s, "quota exceeded") ||
+		strings.Contains(s, "too many requests") {
 		return "rate_limited"
+	}
+	if strings.Contains(s, "unauthenticated") ||
+		strings.Contains(s, "invalid_grant") ||
+		strings.Contains(s, "token expired") ||
+		strings.Contains(s, "authentication failed") ||
+		strings.Contains(s, "sign in again") ||
+		strings.Contains(s, "login required") ||
+		strings.Contains(s, "http 401") ||
+		strings.Contains(s, "status 401") ||
+		strings.Contains(s, "401 unauthorized") {
+		return "auth_expired"
+	}
+	if strings.Contains(s, "invalid_argument") ||
+		strings.Contains(s, "failed_precondition") ||
+		strings.Contains(s, "http 400") ||
+		strings.Contains(s, "status 400") ||
+		strings.Contains(s, "400 bad request") ||
+		strings.Contains(s, "bad request") ||
+		strings.Contains(s, "unsupported model") ||
+		strings.Contains(s, "model not found") ||
+		strings.Contains(s, "thought_signature") ||
+		strings.Contains(s, "invalid image") {
+		return "invalid_request"
+	}
+	if strings.Contains(s, "503") ||
+		strings.Contains(s, "529") ||
+		strings.Contains(s, "overloaded") ||
+		strings.Contains(s, "service unavailable") ||
+		strings.Contains(s, "temporarily unavailable") ||
+		strings.Contains(s, "internal server error") ||
+		strings.Contains(s, "http 500") ||
+		strings.Contains(s, "http 502") ||
+		strings.Contains(s, "http 504") {
+		return "upstream_overloaded"
 	}
 	if strings.Contains(s, "connection refused") ||
 		strings.Contains(s, "timeout") ||
 		strings.Contains(s, "network error") ||
-		strings.Contains(s, "dial tcp") {
+		strings.Contains(s, "dial tcp") ||
+		strings.Contains(s, "eof") ||
+		strings.Contains(s, "connection reset") {
 		return "network_error"
 	}
 	return ""

@@ -143,15 +143,16 @@ struct ShareCardQuestion {
     let images: [UIImage]
     let files: [AttachmentRules.ParsedFile]
     var isVoiceMessage: Bool = false
+    var isScheduledTask: Bool = false
 }
 
 extension ChatMessage {
-    /// 用户消息里的图片附件（优先 imageUrls，缩略图来自 imageDataList；非 HTTP 服务端路径自动通过网关解析）。
+    /// 用户消息里的图片附件（优先 imageUrls，零主线程同步解码 `imageDataList`，使用确定性 ID 避免 SwiftUI 重建）。
     var attachmentImages: [IdentifiableImage] {
         let validImageUrls = imageUrls.filter { FileIconResolver.isImage(for: $0) }
         if !validImageUrls.isEmpty {
             let gwBase = AppSettings.shared.serverURL
-            return validImageUrls.enumerated().compactMap { idx, urlString in
+            var list: [IdentifiableImage] = validImageUrls.enumerated().compactMap { idx, urlString in
                 let resolvedStr: String
                 if let gwBase, !urlString.lowercased().hasPrefix("http://"), !urlString.lowercased().hasPrefix("https://") {
                     resolvedStr = APIClient.shared.resolveMediaURL(urlString, baseURL: gwBase)
@@ -159,20 +160,47 @@ extension ChatMessage {
                     resolvedStr = urlString
                 }
                 guard let url = URL(string: resolvedStr) else { return nil }
-                let thumb = idx < imageDataList.count ? UIImage(data: imageDataList[idx]) : nil
-                return IdentifiableImage(image: thumb, url: url)
+                let data = idx < imageDataList.count ? imageDataList[idx] : nil
+                let cachedThumb = data.flatMap { MarkdownImageCache.shared.cachedInlineImage(for: $0) }
+                return IdentifiableImage(
+                    id: "msg:\(id):url:\(idx):\(urlString)",
+                    image: cachedThumb,
+                    url: url,
+                    imageData: data
+                )
             }
+            if imageDataList.count > validImageUrls.count {
+                for idx in validImageUrls.count..<imageDataList.count {
+                    let data = imageDataList[idx]
+                    let cachedImg = MarkdownImageCache.shared.cachedInlineImage(for: data)
+                    list.append(
+                        IdentifiableImage(
+                            id: "msg:\(id):data:\(idx):\(IdentifiableImage.fingerprint(for: data))",
+                            image: cachedImg,
+                            url: nil,
+                            imageData: data
+                        )
+                    )
+                }
+            }
+            return list
         }
-        return imageDataList.compactMap { data in
-            guard let image = UIImage(data: data) else { return nil }
-            return IdentifiableImage(image: image)
+        return imageDataList.enumerated().map { idx, data in
+            let cachedImg = MarkdownImageCache.shared.cachedInlineImage(for: data)
+            return IdentifiableImage(
+                id: "msg:\(id):data:\(idx):\(IdentifiableImage.fingerprint(for: data))",
+                image: cachedImg,
+                url: nil,
+                imageData: data
+            )
         }
     }
 
     /// 是否有可展示的提问内容（文字、图片或文件）。
     var hasQuestionContent: Bool {
         let parsed = AttachmentRules.parseBlock(content)
-        return !parsed.body.isEmpty || !parsed.files.isEmpty || !attachmentImages.isEmpty
+        let hasImages = !imageDataList.isEmpty || imageUrls.contains(where: { FileIconResolver.isImage(for: $0) })
+        return !parsed.body.isEmpty || !parsed.files.isEmpty || hasImages
     }
 }
 
@@ -183,6 +211,7 @@ struct MessageShareCardView: View {
 
     let content: String
     let isUserMessage: Bool
+    var isScheduledTask: Bool = false
     let question: ShareCardQuestion?
     let images: [UIImage]
     let theme: ShareCardTheme
@@ -234,14 +263,29 @@ struct MessageShareCardView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    SlashCommandTextRenderer.render(
-                        text: content,
-                        iconColor: UIColor.label.withAlphaComponent(0.8)
-                    )
-                    .font(.system(size: 15.5))
-                    .foregroundColor(theme.primaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if isScheduledTask {
+                            HStack(spacing: 6) {
+                                Image(systemName: "alarm")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                                Text("定时任务")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.indigo, in: Capsule())
+                        }
+                        SlashCommandTextRenderer.render(
+                            text: content,
+                            iconColor: UIColor.label.withAlphaComponent(0.8)
+                        )
+                        .font(.system(size: 15.5))
+                        .foregroundColor(theme.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             } else {
                 MarkdownContentView(content: content)
@@ -272,6 +316,18 @@ struct MessageShareCardView: View {
                         .fill(Color.white)
                         .frame(width: 15, height: 15)
                     Text("语音交互")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.indigo, in: Capsule())
+            } else if question.isScheduledTask {
+                HStack(spacing: 6) {
+                    Image(systemName: "alarm")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text("定时任务")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
                 }
@@ -407,6 +463,7 @@ struct MessageShareCardView: View {
 
     private static let dateFormatter: DateFormatter = {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm"
         return f
     }()
@@ -422,6 +479,7 @@ struct MessageShareCardSheet: View {
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.currentCascadeId) private var currentCascadeId
 
     @State private var theme: ShareCardTheme = .default
     @State private var includeQuestion = true
@@ -458,7 +516,11 @@ struct MessageShareCardSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         guard let image = renderedImage else { return }
-                        Task { await ImageActions.saveWithFeedback(image) }
+                        Task {
+                            if case .saved = await ImageActions.saveWithFeedback(image) {
+                                AppReviewManager.shared.recordHighValueDelight(.shareCardExported, deferUntilDismiss: true)
+                            }
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.down")
                     }
@@ -468,7 +530,11 @@ struct MessageShareCardSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         guard let image = renderedImage else { return }
-                        ImageActions.share(image)
+                        ImageActions.share(image) { completed in
+                            if completed {
+                                AppReviewManager.shared.recordHighValueDelight(.shareCardExported, deferUntilDismiss: true)
+                            }
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }
@@ -520,7 +586,7 @@ struct MessageShareCardSheet: View {
 
     /// 底部左右两枚原生毛玻璃胶囊：左 = 皮肤选择（含全部桌面端预设），右 = 是否包含上一条提问。
     private var bottomBar: some View {
-        GlassEffectContainer(spacing: 12) {
+        GlassEffectContainerCompat(spacing: 12) {
             HStack {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -531,6 +597,7 @@ struct MessageShareCardSheet: View {
                         Text(theme.label)
                             .font(.system(size: 14, weight: .semibold))
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                         Image(systemName: "chevron.up.chevron.down")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundColor(.secondary)
@@ -539,9 +606,9 @@ struct MessageShareCardSheet: View {
                     .frame(height: 44)
                 }
                 .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
+                .mgyGlassCapsule()
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 if canIncludeQuestion {
                     Button {
@@ -550,11 +617,13 @@ struct MessageShareCardSheet: View {
                     } label: {
                         Label("包含提问", systemImage: includeQuestion ? "checkmark.circle.fill" : "circle")
                             .font(.system(size: 15, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
                             .padding(.horizontal, 16)
                             .frame(height: 44)
                     }
                     .buttonStyle(.plain)
-                    .glassEffect(includeQuestion ? .regular.tint(.accentColor.opacity(0.35)).interactive() : .regular.interactive(), in: .capsule)
+                    .mgyGlassCapsule(tint: includeQuestion ? .accentColor.opacity(0.35) : nil)
                 }
             }
             .padding(.horizontal, 16)
@@ -570,7 +639,7 @@ struct MessageShareCardSheet: View {
         defer { isRendering = false }
 
         // 先把正文里的网络图片拉进共享缓存，避免离屏渲染出现空白占位。
-        await Self.preloadMarkdownImages(in: message.content)
+        await Self.preloadMarkdownImages(in: message.content, cascadeId: currentCascadeId)
         var loadedImages: [UIImage] = []
         for item in extraImages {
             if let image = await ImageActions.loadImage(item) { loadedImages.append(image) }
@@ -588,13 +657,14 @@ struct MessageShareCardSheet: View {
             let filteredFiles = isVoice
                 ? parsed.files.filter { !["wav", "m4a", "aac", "mp3", "caf", "opus"].contains($0.ext.lowercased()) }
                 : parsed.files
-            questionContent = ShareCardQuestion(text: parsed.body, images: questionImages, files: filteredFiles, isVoiceMessage: isVoice)
+            questionContent = ShareCardQuestion(text: parsed.body, images: questionImages, files: filteredFiles, isVoiceMessage: isVoice, isScheduledTask: !isVoice && (previous.isScheduledTask == true))
         }
         if Task.isCancelled { return }
 
         let card = MessageShareCardView(
             content: isUserMessage ? AttachmentRules.parseBlock(message.content).body : message.content,
             isUserMessage: isUserMessage,
+            isScheduledTask: isUserMessage && (message.isScheduledTask == true),
             question: questionContent,
             images: loadedImages,
             theme: theme,
@@ -602,10 +672,15 @@ struct MessageShareCardSheet: View {
             date: ShareCardContext.parseStartedAt(context.startedAtISO)
         )
 
+        let isRTL = AppSettings.shared.isRTLLanguage
+        let rtlLocale = AppSettings.shared.rtlWesternDigitsLocale
         let renderer = ImageRenderer(
             content: card
+                .environment(\.currentCascadeId, currentCascadeId)
                 .environment(\.shareCardThemeID, theme.preset.storageKey)
                 .environment(\.shareCardUseNord, theme.preset.id == "nord")
+                .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
+                .applyingRTLWesternDigitsLocale(rtlLocale)
         )
         renderer.isOpaque = true
         var scale = max(displayScale, 2)
@@ -630,24 +705,25 @@ struct MessageShareCardSheet: View {
         if let image { renderedImage = image }
     }
 
-    private static func preloadMarkdownImages(in content: String) async {
+    private static func preloadMarkdownImages(in content: String, cascadeId: String? = nil) async {
         let blocks = MarkdownBlockCache.shared.blocks(for: content)
         var urls: [URL] = []
         for block in blocks {
-            if case .image(_, _, let raw) = block, let url = resolveImageURL(raw) {
+            if case .image(_, _, let raw) = block, let url = resolveImageURL(raw, cascadeId: cascadeId) {
                 urls.append(url)
             }
         }
         await withTaskGroup(of: Void.self) { group in
             for url in urls {
-                group.addTask { _ = await ImageActions.loadImage(url: url) }
+                let previewURL = APIClient.shared.previewMediaURL(url, mode: .full)
+                group.addTask { _ = await ImageActions.loadImage(url: previewURL) }
             }
         }
     }
 
-    private static func resolveImageURL(_ raw: String) -> URL? {
+    private static func resolveImageURL(_ raw: String, cascadeId: String? = nil) -> URL? {
         if let base = AppSettings.shared.gatewayURL {
-            let resolved = APIClient.shared.resolveMediaURL(raw, baseURL: base)
+            let resolved = APIClient.shared.resolveMediaURL(raw, baseURL: base, cascadeId: cascadeId)
             if let url = URL(string: resolved) { return url }
         }
         return URL(string: raw)

@@ -2,7 +2,93 @@ import SwiftUI
 import PhotosUI
 import AVFoundation
 
+/// 隔离管理全屏长文编辑浮层的挂载、动画与焦点状态（供 ChatView 生命周期与返回手势共享）。
+@MainActor
+@Observable
+final class ChatExpandedComposerState {
+    var isMounted: Bool = false
+    var isVisualPresented: Bool = false
+    var isExpandedHostActive: Bool = false
+
+    var isExpanded: Bool {
+        isMounted && isVisualPresented
+    }
+
+    func present(onWillPresent: (() -> Void)? = nil) {
+        onWillPresent?()
+        isMounted = true
+        isVisualPresented = true
+        isExpandedHostActive = true
+    }
+
+    func claimExpandedHostImmediately() {
+        guard isMounted, isVisualPresented, !isExpandedHostActive else { return }
+        isExpandedHostActive = true
+    }
+
+    func dismiss(animated: Bool = true) {
+        guard isMounted || isVisualPresented || isExpandedHostActive else { return }
+        isExpandedHostActive = false
+        isVisualPresented = false
+        isMounted = false
+    }
+}
+
+struct ChatHideWhenComposerExpanded<Content: View>: View {
+    let expandedComposerState: ChatExpandedComposerState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let hidden = expandedComposerState.isExpanded
+        content()
+            .opacity(hidden ? 0 : 1)
+            .allowsHitTesting(!hidden)
+    }
+}
+
+struct ChatSwipeBackHost: View {
+    let expandedComposerState: ChatExpandedComposerState
+    let modelPickerState: ModelSlidePickerState
+    let permissionPickerState: PermissionSlidePickerState
+    let workflowPickerState: WorkflowSlidePickerState
+    let commitPickerState: CommitSlidePickerState
+    let isSplitDetail: Bool
+    let onPushTransitionComplete: () -> Void
+    let onRequestSafePop: () -> Void
+
+    var body: some View {
+        SwipeBackEnabler(
+            isDisabled: expandedComposerState.isExpanded
+                || modelPickerState.isPresented
+                || permissionPickerState.isPresented
+                || workflowPickerState.isPresented
+                || commitPickerState.isPresented,
+            isSplitDetail: isSplitDetail,
+            onPushTransitionComplete: onPushTransitionComplete,
+            onRequestSafePop: onRequestSafePop
+        )
+    }
+}
+
 extension ChatView {
+    @ViewBuilder
+    var expandedComposerOverlayHost: some View {
+        EmptyView()
+    }
+
+    private func handleSendSuggestedReply(_ chosen: String) {
+        guard !viewModel.isSending else { return }
+        guard viewModel.settings.serverURL != nil else { return }
+        dismissKeyboardOnSend()
+        scrollHUD.enterFollowingBottom(clearEntrySettle: true)
+        viewModel.suggestedResponses = []
+        viewModel.suggestedResponseSource = ""
+        viewModel.dismissedPredictedSuggestion = nil
+        Task {
+            _ = await viewModel.sendMessage(text: chosen)
+        }
+    }
+
     /// 悬浮在输入栏顶部横线上方、覆盖在会话界面底部的斜杠命令/技能选择气泡弹窗
     /// 独立为子 View 以隔离 viewModel.inputText 的 @Observable 订阅，避免每次按键重绘整个 ChatView.body 与历史消息列表
     @ViewBuilder
@@ -27,22 +113,25 @@ extension ChatView {
     }
 
     var inputBar: some View {
-        let hasAuxCommandChip = viewModel.selectedSlashCommand != nil
-            && viewModel.selectedSlashCommand?.name != "goal"
-            && viewModel.selectedSlashCommand?.name != "swarm"
+        let auxCommands = viewModel.selectedSlashCommands.filter {
+            $0.name != "goal" && $0.name != "swarm"
+        }
         let hasInlineProceedCard = viewModel.canProceed && viewModel.messages.contains(where: { !$0.artifacts.isEmpty })
         let showFallbackProceedChip = viewModel.canProceed && !hasInlineProceedCard
+        let draftVideoFiles = viewModel.selectedFiles.filter(\.isVideo)
+        let draftDocumentFiles = viewModel.selectedFiles.filter { !$0.isVideo }
+        let hasUnifiedMedia = !viewModel.selectedImageData.isEmpty || !draftVideoFiles.isEmpty
 
         return VStack(alignment: .leading, spacing: 6) {
             // Contextual status / recovery / non-mode slash command chips (only shown when active)
-            if hasAuxCommandChip || viewModel.isLatestMessageError || showFallbackProceedChip {
+            if !auxCommands.isEmpty || viewModel.isLatestMessageError || showFallbackProceedChip {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
-                        if hasAuxCommandChip, let command = viewModel.selectedSlashCommand {
+                        ForEach(auxCommands) { command in
                             SlashCommandChipView(command: command) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.easeInOut(duration: 0.15)) {
-                                    viewModel.clearSlashCommand()
+                                    viewModel.removeSlashCommand(command)
                                 }
                             }
                             .transition(.scale(scale: 0.92).combined(with: .opacity))
@@ -90,8 +179,8 @@ extension ChatView {
                 }
             }
 
-            // Image previews strip
-            if !viewModel.selectedImageData.isEmpty {
+            // Image & Video previews strip (tap image to view & PencilKit quick-markup/crop)
+            if hasUnifiedMedia {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 10) {
                         ForEach(Array(viewModel.selectedImageData.enumerated()), id: \.offset) { index, data in
@@ -105,13 +194,21 @@ extension ChatView {
                                         Image(uiImage: uiImage)
                                             .resizable()
                                             .scaledToFill()
-                                            .frame(width: 50, height: 50)
+                                            .frame(width: 54, height: 54)
                                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                                             .overlay(
                                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                                                     .stroke(AGPalette.border(colorScheme), lineWidth: 1)
                                             )
+                                            .overlay(alignment: .bottomLeading) {
+                                                Image(systemName: "pencil.tip")
+                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .foregroundColor(.white)
+                                                    .padding(3)
+                                                    .background(Circle().fill(Color.black.opacity(0.55)))
+                                                    .padding(3)
+                                            }
                                     }
                                     .buttonStyle(.plain)
 
@@ -130,6 +227,23 @@ extension ChatView {
                                 .padding(.trailing, 4)
                             }
                         }
+
+                        ForEach(draftVideoFiles) { videoFile in
+                            DraftVideoThumbnailTile(
+                                file: videoFile,
+                                draftKey: viewModel.draftKey,
+                                size: 54,
+                                cornerRadius: 10,
+                                onPreview: { videoItem in
+                                    isInputFocused = false
+                                    previewVideoItem = videoItem
+                                },
+                                onRemove: { viewModel.removeFile(videoFile.id) },
+                                onRetry: { viewModel.retryFileUpload(videoFile.id) }
+                            )
+                            .padding(.top, 4)
+                            .padding(.trailing, 4)
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 2)
@@ -137,11 +251,11 @@ extension ChatView {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            // File chips strip
-            if !viewModel.selectedFiles.isEmpty {
+            // Document file chips strip
+            if !draftDocumentFiles.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(viewModel.selectedFiles) { file in
+                        ForEach(draftDocumentFiles) { file in
                             DraftFileChipView(
                                 file: file,
                                 onRemove: { viewModel.removeFile(file.id) },
@@ -165,14 +279,13 @@ extension ChatView {
                 }
             }
 
-            if !viewModel.suggestedResponses.isEmpty && !isInputFocused && !viewModel.isActivelyRunning && !viewModel.showMentionPicker {
-                SuggestedResponsesBar(suggestions: viewModel.suggestedResponses) { chosen in
-                    Task {
-                        viewModel.suggestedResponses = []
-                        _ = await viewModel.sendMessage(text: chosen)
-                    }
-                }
-            }
+            // Antigravity 2.42 Native Next-Prompt & AI Suggested Replies
+            ChatSuggestedReplyChipsHost(
+                viewModel: viewModel,
+                isInputFocused: $isInputFocused,
+                maxChipWidth: max(220, (inputBarRowWidth > 0 ? inputBarRowWidth : 360) - 28),
+                onSendSuggestion: handleSendSuggestedReply
+            )
 
             if !viewModel.selectedContextItems.isEmpty {
                 ContextMentionsChipBar(
@@ -212,8 +325,14 @@ extension ChatView {
                     }
                 },
                 onOpenAttachmentSheet: {
-                    isInputFocused = false
-                    showAttachmentSheet = true
+                    if AppSettings.shared.useGlassAttachmentPopover {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            showAttachmentSheet.toggle()
+                        }
+                    } else {
+                        isInputFocused = false
+                        showAttachmentSheet = true
+                    }
                 },
                 onOpenBtw: {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -235,13 +354,11 @@ extension ChatView {
                                 model: activeModel,
                                 baseURL: gwUrl
                             )
-                            btwInitialQuote = nil
-                            showBtwSheet = true
+                            btwSheetPresentation = BtwSheetPresentation()
                         }
                     } else {
                         isInputFocused = false
-                        btwInitialQuote = nil
-                        showBtwSheet = true
+                        btwSheetPresentation = BtwSheetPresentation()
                     }
                 },
                 onTapSwarm: {
@@ -268,7 +385,17 @@ extension ChatView {
             )
             .padding(.horizontal, 10)
             .padding(.top, 4)
-            .padding(.bottom, 8)
+            .padding(.bottom, max(8, chatBottomPadding))
+        }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width.rounded()
+        } action: { newWidth in
+            guard !isPoppingBack, newWidth > 0, abs(inputBarRowWidth - newWidth) > 1 else { return }
+            DispatchQueue.main.async {
+                if !isPoppingBack, abs(inputBarRowWidth - newWidth) > 1 {
+                    inputBarRowWidth = newWidth
+                }
+            }
         }
         .readableChatWidth(horizontalSizeClass == .regular)
         .background(AGPalette.pageBackground(colorScheme))
@@ -278,6 +405,17 @@ extension ChatView {
                 .frame(height: 0.75),
             alignment: .top
         )
+        .fullScreenCover(item: $previewDraftGallery) { gallery in
+            DraftImageGalleryCover(
+                gallery: gallery,
+                onReplaceImage: { index, editedImage in
+                    if let data = compressAndResizeImage(editedImage) {
+                        viewModel.replaceDraftImage(at: index, with: data)
+                    }
+                }
+            )
+            .presentationBackground(.clear)
+        }
     }
     // hasSendableDraft / isSendDisabled 仅在 ChatInputTextAndSendRow 内部计算：
     // 不要在 ChatView 上重新声明并在 body 中读取，否则会把 inputText 订阅带回 ChatView.body，打字时整页重绘。
@@ -317,6 +455,7 @@ private struct ChatFloatingSlashPopupHost: View {
             let maxList = max(maxTotal - 46, 154)
             SlashCommandPickerView(
                 commands: SlashCommandFilter.filter(viewModel.slashCommands, query: slashQuery),
+                selectedNames: Set(viewModel.selectedSlashCommands.map(\.name)),
                 isLoading: viewModel.isLoadingSlashCommands,
                 maxListHeight: maxList,
                 onSelect: { cmd in
@@ -352,7 +491,7 @@ private struct ChatFloatingSlashPopupHost: View {
 private struct ChatInputTextAndSendRow: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var viewModel: ChatViewModel
-    @ObservedObject var voiceCall: VoiceCallManager
+    let voiceCall: VoiceCallManager
     let dictationManager: AudioDictationManager
     let modelPickerState: ModelSlidePickerState
     let modelChipForegroundColor: Color
@@ -376,7 +515,7 @@ private struct ChatInputTextAndSendRow: View {
         !viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || !viewModel.selectedImageData.isEmpty
             || !viewModel.selectedFiles.isEmpty
-            || viewModel.selectedSlashCommand != nil
+            || !viewModel.selectedSlashCommands.isEmpty
             || !viewModel.selectedContextItems.isEmpty
     }
 
@@ -387,11 +526,11 @@ private struct ChatInputTextAndSendRow: View {
     }
 
     private var isSwarmHighlighted: Bool {
-        viewModel.isSwarmActive || viewModel.selectedSlashCommand?.name == "swarm"
+        viewModel.isSwarmActive || viewModel.selectedSlashCommands.contains(where: { $0.name == "swarm" })
     }
 
     private var isGoalHighlighted: Bool {
-        viewModel.selectedSlashCommand?.name == "goal"
+        viewModel.selectedSlashCommands.contains(where: { $0.name == "goal" })
     }
 
     var body: some View {
@@ -867,36 +1006,223 @@ private struct DictationActiveBar: View {
     }
 }
 
-private struct SuggestedResponsesBar: View {
+private struct ChatSuggestedReplyChipsHost: View {
     @Environment(\.colorScheme) private var colorScheme
-    let suggestions: [String]
-    let onSelect: (String) -> Void
+    @Bindable var viewModel: ChatViewModel
+    @Binding var isInputFocused: Bool
+    let maxChipWidth: CGFloat
+    let onSendSuggestion: (String) -> Void
+
+    private var visibleSuggestions: [String] {
+        guard !viewModel.suggestedResponses.isEmpty,
+              viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              viewModel.selectedFiles.isEmpty,
+              viewModel.selectedImageData.isEmpty,
+              viewModel.selectedSlashCommands.isEmpty,
+              viewModel.selectedContextItems.isEmpty,
+              !viewModel.isActivelyRunning,
+              viewModel.pendingInteraction == nil,
+              !viewModel.canProceed,
+              !viewModel.isLatestMessageError,
+              !viewModel.showMentionPicker else {
+            return []
+        }
+        return viewModel.suggestedResponses.filter { text in
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && text != viewModel.dismissedPredictedSuggestion
+        }
+    }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(suggestions, id: \.self) { text in
-                    Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onSelect(text)
-                    } label: {
-                        Text(text)
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(AGPalette.accentText(colorScheme))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5.5)
-                            .background(AGPalette.accentSoft(colorScheme))
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule().stroke(AGPalette.accentFill(colorScheme).opacity(0.28), lineWidth: 0.9)
-                            )
+        if !visibleSuggestions.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(visibleSuggestions, id: \.self) { text in
+                        SuggestedReplyChipView(
+                            text: text,
+                            isPredicted: viewModel.isPredictedSuggestion,
+                            maxWidth: maxChipWidth,
+                            onTapFill: {
+                                viewModel.dismissedPredictedSuggestion = text
+                                viewModel.inputText = text
+                                isInputFocused = true
+                            },
+                            onHoldSend: {
+                                onSendSuggestion(text)
+                            },
+                            onDismiss: {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    viewModel.dismissedPredictedSuggestion = text
+                                    if viewModel.suggestedResponses.count > 1 {
+                                        viewModel.suggestedResponses.removeAll { $0 == text }
+                                    }
+                                }
+                            }
+                        )
                     }
-                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 4)
+            }
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+    }
+}
+
+private struct SuggestedReplyChipView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let text: String
+    let isPredicted: Bool
+    let maxWidth: CGFloat
+    let onTapFill: () -> Void
+    let onHoldSend: () -> Void
+    let onDismiss: () -> Void
+
+    @State private var isPressing = false
+    @State private var holdEngaged = false
+    @State private var didTriggerHoldSend = false
+    @State private var holdProgress: CGFloat = 0
+    @State private var holdGraceTask: Task<Void, Never>? = nil
+
+    private static let totalHoldDuration: Double = 1.2
+    private static let visualGraceDelay: Double = 0.18
+    private static let fillAnimationDuration: Double = 1.02
+
+    private func resetHoldVisuals(animated: Bool) {
+        holdGraceTask?.cancel()
+        holdGraceTask = nil
+        isPressing = false
+        if animated {
+            withAnimation(.easeOut(duration: 0.18)) { holdProgress = 0 }
+        } else {
+            holdProgress = 0
+        }
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 5) {
+            if isPredicted {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.95)
+                    .padding(.top, 2)
+            }
+            Text(text)
+                .font(.system(size: 12.5, weight: .medium))
+                .lineSpacing(2)
+                .multilineTextAlignment(.leading)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .foregroundColor(AGPalette.accentText(colorScheme))
+        .padding(.leading, 11)
+        .padding(.trailing, 14)
+        .padding(.vertical, 6.5)
+        .frame(maxWidth: maxWidth, minHeight: 30, alignment: .leading)
+        .background {
+            ZStack(alignment: .leading) {
+                AGPalette.accentSoft(colorScheme)
+                GeometryReader { geo in
+                    let fillWidth = max(0, geo.size.width * holdProgress)
+                    ZStack(alignment: .bottomLeading) {
+                        AGPalette.accentFill(colorScheme).opacity(0.22)
+                            .frame(width: fillWidth, height: geo.size.height)
+                        Rectangle()
+                            .fill(AGPalette.accentFill(colorScheme))
+                            .frame(width: fillWidth, height: 2.5)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(
+                    AGPalette.accentFill(colorScheme).opacity(holdEngaged ? 0.78 : 0.32),
+                    lineWidth: holdEngaged ? 1.25 : 0.9
+                )
+        )
+        .scaleEffect(holdEngaged ? 0.98 : 1.0)
+        .animation(.easeOut(duration: 0.14), value: holdEngaged)
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture {
+            guard !didTriggerHoldSend && !holdEngaged else { return }
+            resetHoldVisuals(animated: false)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onTapFill()
+        }
+        .onLongPressGesture(minimumDuration: Self.totalHoldDuration, maximumDistance: 12) {
+            holdGraceTask?.cancel()
+            holdGraceTask = nil
+            didTriggerHoldSend = true
+            isPressing = false
+            holdEngaged = false
+            holdProgress = 1.0
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            onHoldSend()
+        } onPressingChanged: { pressing in
+            if pressing {
+                didTriggerHoldSend = false
+                holdEngaged = false
+                isPressing = true
+                holdProgress = 0
+                holdGraceTask?.cancel()
+                holdGraceTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: UInt64(Self.visualGraceDelay * 1_000_000_000))
+                    guard !Task.isCancelled, isPressing, !didTriggerHoldSend else { return }
+                    holdEngaged = true
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.65)
+                    withAnimation(.linear(duration: Self.fillAnimationDuration)) {
+                        holdProgress = 1.0
+                    }
+                }
+            } else {
+                let wasCompleted = didTriggerHoldSend
+                let wasEngaged = holdEngaged
+                resetHoldVisuals(animated: !wasCompleted)
+                if wasCompleted {
+                    holdEngaged = false
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 120_000_000)
+                        didTriggerHoldSend = false
+                    }
+                } else if wasEngaged {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 80_000_000)
+                        if !isPressing { holdEngaged = false }
+                    }
                 }
             }
-            .padding(.horizontal, 14)
         }
-        .transition(.opacity.combined(with: .move(edge: .bottom)))
+        .onDisappear {
+            holdGraceTask?.cancel()
+            holdGraceTask = nil
+        }
+        .overlay(alignment: .topTrailing) {
+            Button {
+                resetHoldVisuals(animated: false)
+                holdEngaged = false
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onDismiss()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(AGPalette.pageBackground(colorScheme))
+                        .frame(width: 15, height: 15)
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(.white, AGPalette.accentFill(colorScheme).opacity(0.85))
+                }
+                .frame(width: 22, height: 22)
+                .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .offset(x: 8, y: -8)
+            .accessibilityLabel("关闭建议")
+        }
+        .padding(.trailing, 4)
     }
 }
 
@@ -904,38 +1230,138 @@ private struct ContextMentionsChipBar: View {
     @Environment(\.colorScheme) private var colorScheme
     let items: [ContextMentionItem]
     let onRemove: (String) -> Void
+    @State private var expandedQuoteItem: ContextMentionItem? = nil
+
+    private var quoteItems: [ContextMentionItem] {
+        items.filter(\.isQuote)
+    }
+
+    private var mentionItems: [ContextMentionItem] {
+        items.filter { !$0.isQuote }
+    }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(items) { item in
-                    HStack(spacing: 4) {
-                        AGLinearIcon(
-                            item.type == "directory" ? .folder : (item.type == "conversation" ? .chat : .fileText),
-                            size: 11,
-                            color: AGPalette.accentText(colorScheme),
-                            lineWidth: 1.95
-                        )
-                        Text("@\(item.label)")
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(AGPalette.textPrimary(colorScheme))
-                            .lineLimit(1)
-                        Button {
-                            onRemove(item.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundColor(AGPalette.textTertiary(colorScheme))
+        VStack(alignment: .leading, spacing: 6) {
+            if !quoteItems.isEmpty {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(quoteItems) { item in
+                        HStack(alignment: .center, spacing: 8) {
+                            Button {
+                                expandedQuoteItem = item
+                            } label: {
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: "quote.opening")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundColor(AGPalette.accentText(colorScheme))
+                                        .padding(.top, 2.5)
+                                    Text(item.quoteCompactPreview)
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(AGPalette.textPrimary(colorScheme).opacity(0.88))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                onRemove(item.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 15.5))
+                                    .foregroundColor(AGPalette.textTertiary(colorScheme))
+                                    .padding(2)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(String(localized: "移除引用"))
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 16)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 6.5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(AGPalette.accentSoft(colorScheme))
+                        .overlay(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(AGPalette.accentFill(colorScheme))
+                                .frame(width: 3)
+                                .padding(.leading, 7)
+                                .padding(.vertical, 5)
+                        }
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .stroke(AGPalette.accentFill(colorScheme).opacity(0.24), lineWidth: 0.75)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(AGPalette.accentSoft(colorScheme))
-                    .clipShape(Capsule())
+                }
+                .padding(.horizontal, 14)
+            }
+
+            if !mentionItems.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(mentionItems) { item in
+                            HStack(spacing: 4) {
+                                AGLinearIcon(
+                                    item.type == "directory" ? .folder : (item.type == "conversation" ? .chat : .fileText),
+                                    size: 11,
+                                    color: AGPalette.accentText(colorScheme),
+                                    lineWidth: 1.95
+                                )
+                                Text("@\(item.label)")
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .foregroundColor(AGPalette.textPrimary(colorScheme))
+                                    .lineLimit(1)
+                                Button {
+                                    onRemove(item.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(AGPalette.textTertiary(colorScheme))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(AGPalette.accentSoft(colorScheme))
+                            .clipShape(Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14)
                 }
             }
-            .padding(.horizontal, 14)
+        }
+        .sheet(item: $expandedQuoteItem) { quoteItem in
+            NavigationStack {
+                ScrollView {
+                    Text(quoteItem.quoteText)
+                        .font(.system(size: 15))
+                        .foregroundColor(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(16)
+                }
+                .navigationTitle(String(localized: "引用内容"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button(String(localized: "移除"), role: .destructive) {
+                            onRemove(quoteItem.id)
+                            expandedQuoteItem = nil
+                        }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(String(localized: "关闭")) {
+                            expandedQuoteItem = nil
+                        }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
     }
 }

@@ -10,6 +10,7 @@ public enum GatewayFeature {
     public static let slash = "slash"
     public static let subagents = "subagents"
     public static let mcp = "mcp"
+    public static let voiceCall = "voice_call"
 }
 
 /// 升级自检结果（/gateway/status 的 compat 字段）。
@@ -22,13 +23,25 @@ public struct GatewayCompat: Codable, Sendable, Equatable {
     public var coreOk: Bool
     public var unavailable: [String]
     public var missingRpcs: [String]
+    public var cloudConversations: Bool
+    public var cloudBackend: String?
 
-    public init(version: String? = nil, checked: Bool = false, coreOk: Bool = true, unavailable: [String] = [], missingRpcs: [String] = []) {
+    public init(
+        version: String? = nil,
+        checked: Bool = false,
+        coreOk: Bool = true,
+        unavailable: [String] = [],
+        missingRpcs: [String] = [],
+        cloudConversations: Bool = false,
+        cloudBackend: String? = nil
+    ) {
         self.version = version
         self.checked = checked
         self.coreOk = coreOk
         self.unavailable = unavailable
         self.missingRpcs = missingRpcs
+        self.cloudConversations = cloudConversations
+        self.cloudBackend = cloudBackend
     }
 
     public init(from decoder: Decoder) throws {
@@ -38,6 +51,8 @@ public struct GatewayCompat: Codable, Sendable, Equatable {
         coreOk = try c.decodeIfPresent(Bool.self, forKey: .coreOk) ?? true
         unavailable = try c.decodeIfPresent([String].self, forKey: .unavailable) ?? []
         missingRpcs = try c.decodeIfPresent([String].self, forKey: .missingRpcs) ?? []
+        cloudConversations = try c.decodeIfPresent(Bool.self, forKey: .cloudConversations) ?? false
+        cloudBackend = try c.decodeIfPresent(String.self, forKey: .cloudBackend)
     }
 
     public func isAvailable(_ featureId: String) -> Bool {
@@ -55,8 +70,27 @@ public struct GatewayCompat: Codable, Sendable, Equatable {
 
     /// 从 /gateway/status 响应体取 compat；缺失或格式不对返回放行的默认值。
     public static func fromStatusData(_ data: Data) -> GatewayCompat {
-        struct Envelope: Decodable { let compat: GatewayCompat? }
-        return (try? JSONDecoder().decode(Envelope.self, from: data))?.compat ?? GatewayCompat()
+        struct Envelope: Decodable {
+            let compat: GatewayCompat?
+            let cloudConversations: Bool?
+            let cloudBackend: String?
+            enum CodingKeys: String, CodingKey {
+                case compat
+                case cloudConversations = "cloud_conversations"
+                case cloudBackend = "cloud_backend"
+            }
+        }
+        guard let env = try? JSONDecoder().decode(Envelope.self, from: data) else {
+            return GatewayCompat()
+        }
+        var out = env.compat ?? GatewayCompat()
+        if let cloud = env.cloudConversations {
+            out.cloudConversations = cloud
+        }
+        if let backend = env.cloudBackend, !backend.isEmpty {
+            out.cloudBackend = backend
+        }
+        return out
     }
 }
 
@@ -72,4 +106,15 @@ public final class GatewayCompatStore {
         if compat != value { compat = value }
     }
     public func isAvailable(_ featureId: String) -> Bool { compat.isAvailable(featureId) }
+
+    public func markUnavailable(_ featureId: String) {
+        var next = compat
+        next.checked = true
+        if !next.unavailable.contains(featureId) {
+            next.unavailable.append(featureId)
+        }
+        if compat != next {
+            compat = next
+        }
+    }
 }

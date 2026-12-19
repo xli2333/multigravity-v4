@@ -2,7 +2,11 @@ import SwiftUI
 
 public struct SwarmSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.layoutDirection) private var layoutDirection
+    @Namespace private var tabIndicatorNamespace
     @State private var settings = AppSettings.shared
+    @State private var aiAssist = AIAssistManager.shared
 
     public let cascadeId: String
     public let onSelectConversation: ((String) -> Void)?
@@ -10,7 +14,11 @@ public struct SwarmSheet: View {
     @State private var selectedTab: Tab = .overview
     @State private var snapshot: SwarmSnapshot? = nil
     @State private var isLoading: Bool = false
+    @State private var isLoadingEarlier: Bool = false
+    @State private var lastETag: String? = nil
     @State private var errorMessage: String? = nil
+    @State private var consecutivePollFailures: Int = 0
+    private let swarmPageSize = 80
 
     // Overview feedback & interactive state
     @State private var feedbackText: String = ""
@@ -90,6 +98,7 @@ public struct SwarmSheet: View {
             }
         }
         .background(SwarmTheme.bg.ignoresSafeArea())
+        .environment(\.currentCascadeId, cascadeId)
         .overlay(alignment: .bottom) {
             if let toast = toastMessage {
                 Text(toast)
@@ -105,12 +114,18 @@ public struct SwarmSheet: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .onChange(of: aiAssist.prefs.swarmTranslateEnabled) { _, _ in
+            lastETag = nil
+            Task { await loadSnapshot(silent: false) }
+        }
         .task {
+            Task { await aiAssist.fetchStatus() }
             await loadSnapshot(silent: false)
-            // Live auto-refresh every 3 seconds while sheet is open
+            // Live auto-refresh every 3 seconds while sheet is open and app is foreground active
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 if Task.isCancelled { break }
+                if scenePhase != .active { continue }
                 await loadSnapshot(silent: true)
             }
         }
@@ -120,7 +135,7 @@ public struct SwarmSheet: View {
 
     private var swarmHeader: some View {
         HStack(alignment: .center, spacing: 10) {
-            Text(snapshot?.title.isEmpty == false ? snapshot!.title : String(localized: "蜂群协同 (Swarm)"))
+            Text(snapshot?.title.isEmpty == false ? snapshot!.title : String(localized: "蜂群协作"))
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundColor(SwarmTheme.ink)
                 .lineLimit(2)
@@ -133,12 +148,13 @@ public struct SwarmSheet: View {
                 Task { await loadSnapshot(silent: false) }
             }) {
                 HStack(spacing: 5) {
+                    let isReconnecting = consecutivePollFailures >= 2
                     Circle()
-                        .fill(isLoading ? SwarmTheme.warnAmber : SwarmTheme.liveGreen)
+                        .fill((isLoading || isReconnecting) ? SwarmTheme.warnAmber : SwarmTheme.liveGreen)
                         .frame(width: 7, height: 7)
-                    Text("Live")
+                    Text(isReconnecting ? String(localized: "重连中") : String(localized: "Live"))
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(SwarmTheme.muted)
+                        .foregroundColor(isReconnecting ? SwarmTheme.warnAmber : SwarmTheme.muted)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -156,7 +172,7 @@ public struct SwarmSheet: View {
         let boardCount = snapshot?.messages.filter { !$0.text.hasPrefix("[channel]") }.count ?? 0
         let memberCount = snapshot?.members.filter { !$0.roleWorker && !SwarmHelpers.isRoleWorker(name: $0.name, role: $0.role) }.count ?? 0
 
-        return HStack(spacing: 20) {
+        return HStack(spacing: 0) {
             ForEach(Tab.allCases) { tab in
                 let isSelected = (selectedTab == tab)
                 let countText: String? = {
@@ -169,37 +185,44 @@ public struct SwarmSheet: View {
 
                 Button(action: {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    withAnimation(.easeInOut(duration: 0.18)) {
                         selectedTab = tab
                     }
                 }) {
-                    VStack(spacing: 10) {
-                        HStack(spacing: 4) {
-                            Text(tab.localizedTitle)
-                                .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                                .foregroundColor(isSelected ? SwarmTheme.ink : SwarmTheme.muted)
+                    HStack(spacing: 4) {
+                        Text(tab.localizedTitle)
+                            .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
+                            .foregroundColor(isSelected ? SwarmTheme.ink : SwarmTheme.muted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
 
-                            if let countText {
-                                Text(countText)
-                                    .font(.system(size: 12.5, weight: .regular, design: .monospaced))
-                                    .foregroundColor(isSelected ? SwarmTheme.muted : SwarmTheme.faint)
-                            }
+                        if let countText {
+                            Text(countText)
+                                .font(.system(size: 12.5, weight: .regular, design: .monospaced))
+                                .foregroundColor(isSelected ? SwarmTheme.muted : SwarmTheme.faint)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .layoutPriority(1)
                         }
-
-                        Rectangle()
-                            .fill(isSelected ? SwarmTheme.accent : Color.clear)
-                            .frame(height: 2)
-                            .clipShape(Capsule())
                     }
-                    .padding(.horizontal, 2)
+                    .padding(.horizontal, 4)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                    .overlay(alignment: .bottom) {
+                        if isSelected {
+                            Capsule()
+                                .fill(SwarmTheme.accent)
+                                .frame(height: 2)
+                                .matchedGeometryEffect(id: "swarmActiveTabIndicator", in: tabIndicatorNamespace)
+                        }
+                    }
+                    .frame(minWidth: 0, maxWidth: .infinity)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
-
-            Spacer()
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
+        .padding(.horizontal, 4)
     }
 
     // MARK: - Overview Tab (Goal, Running, Progress Ring, Threads, The Team + Feedback)
@@ -238,10 +261,14 @@ public struct SwarmSheet: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        Text(stallText)
-                            .font(.system(size: 12))
-                            .foregroundColor(SwarmTheme.muted)
-                            .padding(.leading, 15)
+                        SwarmTranslatableText(
+                            text: stallText,
+                            sourceModule: "ios.swarm_overview",
+                            font: .system(size: 12),
+                            color: SwarmTheme.muted,
+                            lineLimit: nil
+                        )
+                        .padding(.leading, 15)
                     }
                     .padding(12)
                     .background(SwarmTheme.warnAmber.opacity(0.10))
@@ -327,7 +354,7 @@ public struct SwarmSheet: View {
                             Button(action: {
                                 withAnimation(.easeInOut(duration: 0.18)) { showAllRunningTasks = true }
                             }) {
-                                Text("+\(extraRun) more")
+                                Text("还有 \(extraRun) 项")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(SwarmTheme.muted)
                                     .padding(.top, 4)
@@ -360,7 +387,7 @@ public struct SwarmSheet: View {
                                 )
 
                                 HStack(spacing: 4) {
-                                    Text("\(synth.doneCount) of \(synth.totalTasksCount)")
+                                    Text("\(synth.doneCount)/\(synth.totalTasksCount)")
                                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                                         .foregroundColor(SwarmTheme.ink)
                                     Text("tasks done")
@@ -372,15 +399,15 @@ public struct SwarmSheet: View {
 
                                 HStack(spacing: 8) {
                                     if synth.stuckCount > 0 {
-                                        progressStatusChip(text: "\(synth.stuckCount) stuck", color: SwarmTheme.errorRed)
+                                        progressStatusChip(text: String(localized: "\(synth.stuckCount) stuck", locale: AppUILanguage.westernDigitLocale), color: SwarmTheme.errorRed)
                                     } else if let waitFirst = synth.waitingChips.first {
                                         progressStatusChip(text: waitFirst, color: SwarmTheme.warnAmber)
                                     }
                                     if synth.reviewCount > 0 {
-                                        progressStatusChip(text: "\(synth.reviewCount) in review", color: SwarmTheme.accent)
+                                        progressStatusChip(text: String(localized: "\(synth.reviewCount) in review", locale: AppUILanguage.westernDigitLocale), color: SwarmTheme.accent)
                                     }
                                     if synth.openThreadsCount > 0 {
-                                        Text("\(synth.openThreadsCount) \(synth.openThreadsCount == 1 ? "thread" : "threads") open")
+                                        Text(synth.openThreadsCount == 1 ? String(localized: "1 thread open") : String(localized: "\(synth.openThreadsCount) threads open", locale: AppUILanguage.westernDigitLocale))
                                             .font(.system(size: 12))
                                             .foregroundColor(SwarmTheme.muted)
                                             .lineLimit(1)
@@ -432,7 +459,7 @@ public struct SwarmSheet: View {
                                     Divider()
                                         .overlay(SwarmTheme.border.opacity(0.6))
                                         .padding(.vertical, 2)
-                                    Text("UP NEXT · \(queuedItems.count)")
+                                    Text("待处理 · \(queuedItems.count)")
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .tracking(0.5)
                                         .foregroundColor(SwarmTheme.muted)
@@ -480,7 +507,7 @@ public struct SwarmSheet: View {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .font(.system(size: 12.5))
                                 .foregroundColor(SwarmTheme.warnAmber)
-                            Text("Attention (\(attentions.count))")
+                            Text("需关注 (\(attentions.count))")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(SwarmTheme.ink)
                         }
@@ -612,10 +639,13 @@ public struct SwarmSheet: View {
                         .foregroundColor(SwarmTheme.warnAmber)
                         .lineLimit(1)
                 } else if !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 12))
-                        .foregroundColor(task.liveActivity != nil ? SwarmTheme.muted : SwarmTheme.faint)
-                        .lineLimit(1)
+                    SwarmTranslatableText(
+                        text: subtitle,
+                        sourceModule: "ios.swarm_overview",
+                        font: .system(size: 12),
+                        color: task.liveActivity != nil ? SwarmTheme.muted : SwarmTheme.faint,
+                        lineLimit: 1
+                    )
                 }
             }
         }
@@ -684,6 +714,7 @@ public struct SwarmSheet: View {
                             .font(.system(size: 12, design: .monospaced))
                             .foregroundColor(SwarmTheme.muted)
                         Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                            .flipsForRightToLeftLayoutDirection(!isOpen)
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(SwarmTheme.faint)
                     }
@@ -707,10 +738,13 @@ public struct SwarmSheet: View {
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundColor(SwarmTheme.ink.opacity(0.82))
                     }
-                    Text(thread.now)
-                        .font(.system(size: 12))
-                        .foregroundColor(SwarmTheme.muted)
-                        .lineLimit(1)
+                    SwarmTranslatableText(
+                        text: thread.now,
+                        sourceModule: "ios.swarm_overview",
+                        font: .system(size: 12),
+                        color: SwarmTheme.muted,
+                        lineLimit: 1
+                    )
                 }
                 .padding(.leading, 16)
                 .padding(.top, 4)
@@ -796,10 +830,13 @@ public struct SwarmSheet: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(SwarmTheme.ink)
                         if let now = coord?.now, !now.isEmpty {
-                            Text(now)
-                                .font(.system(size: 12.5))
-                                .foregroundColor(SwarmTheme.muted)
-                                .lineLimit(1)
+                            SwarmTranslatableText(
+                                text: now,
+                                sourceModule: "ios.swarm_overview",
+                                font: .system(size: 12.5),
+                                color: SwarmTheme.muted,
+                                lineLimit: 1
+                            )
                         }
                     }
 
@@ -1060,20 +1097,14 @@ public struct SwarmSheet: View {
                     Spacer()
                 }
             } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(filtered) { msg in
-                            boardMessageRow(msg)
-                            Divider()
-                                .overlay(SwarmTheme.border.opacity(0.6))
-                                .padding(.leading, 56)
-                        }
-                    }
-                    .padding(.bottom, 16)
-                }
-                .refreshable {
-                    await loadSnapshot(silent: false)
-                }
+                SwarmBoardScrollContent(
+                    filtered: filtered,
+                    hasMoreBefore: snap.hasMoreBefore,
+                    isLoadingEarlier: isLoadingEarlier,
+                    onLoadEarlier: { Task { await loadEarlierMessages() } },
+                    onRefresh: { await loadSnapshot(silent: false) },
+                    rowBuilder: { msg in boardMessageRow(msg) }
+                )
             }
         }
     }
@@ -1104,7 +1135,7 @@ public struct SwarmSheet: View {
         let targets = SwarmHelpers.targets(of: msg)
         let bodyText = targets.isEmpty ? msg.text : SwarmHelpers.stripLeadingMentions(msg.text)
         let isExpanded = expandedSeqs.contains(msg.seq)
-        let needsClamp = bodyText.count > 160 || bodyText.filter({ $0 == "\n" }).count >= 4
+        let needsClamp = SwarmHelpers.needsBoardClamp(bodyText)
 
         return HStack(alignment: .top, spacing: 11) {
             SwarmPixelBeeView(
@@ -1121,7 +1152,7 @@ public struct SwarmSheet: View {
                         .foregroundColor(SwarmTheme.ink)
 
                     if !targets.isEmpty {
-                        Text("→")
+                        Text(layoutDirection == .rightToLeft ? "←" : "→")
                             .font(.system(size: 12))
                             .foregroundColor(SwarmTheme.faint)
                         Text(targets.map { "@\($0)" }.joined(separator: " "))
@@ -1138,10 +1169,14 @@ public struct SwarmSheet: View {
                         .lineLimit(1)
                 }
 
-                Text(SwarmHelpers.inlineAttributed(bodyText, baseSize: 13))
-                    .lineSpacing(2.5)
-                    .lineLimit((needsClamp && !isExpanded) ? 4 : nil)
-                    .fixedSize(horizontal: false, vertical: true)
+                SwarmMarkdownBodyView(
+                    markdown: bodyText,
+                    collapsed: needsClamp && !isExpanded,
+                    maxCollapsedHeight: 112,
+                    fadeColor: SwarmTheme.bg,
+                    scaleMultiplier: 0.88,
+                    blockSpacing: 6
+                )
 
                 if needsClamp {
                     Button(action: {
@@ -1186,12 +1221,22 @@ public struct SwarmSheet: View {
             let st = $0.status.lowercased()
             return st == "working" || st == "error" || st == "stuck"
         }
+        let lastSeqByAgent: [String: Int] = {
+            var map: [String: Int] = [:]
+            map.reserveCapacity(liveWorkers.count)
+            for msg in snap.messages {
+                if msg.seq > (map[msg.agent] ?? 0) {
+                    map[msg.agent] = msg.seq
+                }
+            }
+            return map
+        }()
         let standbyWorkers = liveWorkers.filter {
             let st = $0.status.lowercased()
             return st != "working" && st != "error" && st != "stuck"
         }.sorted { a, b in
-            let seqA = snap.messages.last(where: { $0.agent == a.name })?.seq ?? 0
-            let seqB = snap.messages.last(where: { $0.agent == b.name })?.seq ?? 0
+            let seqA = lastSeqByAgent[a.name] ?? 0
+            let seqB = lastSeqByAgent[b.name] ?? 0
             if seqA != seqB { return seqA > seqB }
             return a.name < b.name
         }
@@ -1244,8 +1289,8 @@ public struct SwarmSheet: View {
 
                         // ACTIVE group
                         if !activeWorkers.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                memberSectionHeader(title: "ACTIVE", count: activeWorkers.count)
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                memberSectionHeader(title: String(localized: "ACTIVE"), count: activeWorkers.count)
                                 ForEach(activeWorkers) { m in
                                     memberRow(m, snap: snap, highlightedCard: true)
                                 }
@@ -1255,8 +1300,8 @@ public struct SwarmSheet: View {
 
                         // STANDING BY group
                         if !standbyWorkers.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                memberSectionHeader(title: "STANDING BY", count: standbyWorkers.count)
+                            LazyVStack(alignment: .leading, spacing: 6) {
+                                memberSectionHeader(title: String(localized: "STANDING BY"), count: standbyWorkers.count)
                                 ForEach(standbyWorkers) { m in
                                     memberRow(m, snap: snap, highlightedCard: false)
                                 }
@@ -1281,6 +1326,7 @@ public struct SwarmSheet: View {
                                             .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                             .foregroundColor(SwarmTheme.faint)
                                         Image(systemName: showRetiredMembers ? "chevron.down" : "chevron.right")
+                                            .flipsForRightToLeftLayoutDirection(!showRetiredMembers)
                                             .font(.system(size: 10, weight: .semibold))
                                             .foregroundColor(SwarmTheme.faint)
                                         Spacer()
@@ -1345,7 +1391,6 @@ public struct SwarmSheet: View {
             }
             if let post = lastPost {
                 return SwarmHelpers.stripLeadingMentions(post.text)
-                    .replacingOccurrences(of: "\n", with: " ")
             }
             return member.lastActivity ?? ""
         }()
@@ -1360,76 +1405,99 @@ public struct SwarmSheet: View {
                 )
 
                 VStack(alignment: .leading, spacing: 3) {
-                    // Header line: @name + status/role + right model · #seq
+                    // Header line: @name + status/role + Current badge
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text("@\(member.name)")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(member.killed ? SwarmTheme.faint : SwarmTheme.ink)
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(2)
 
                         if isCoord {
-                            Text(isWorking ? "Coordinator · Working" : "Coordinator")
+                            Text(isWorking ? String(localized: "Coordinator · Working") : String(localized: "Coordinator"))
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(isWorking ? SwarmTheme.accent : SwarmTheme.muted)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         } else if member.killed {
                             Text("Retired")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(SwarmTheme.faint)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else if isWorking {
                             Text("Working")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(SwarmTheme.accent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                         } else if isError {
                             Text("Error")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(SwarmTheme.errorRed)
-                        } else {
-                            Text(roleHint)
-                                .font(.system(size: 12))
-                                .foregroundColor(SwarmTheme.faint)
                                 .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        } else {
+                            SwarmTranslatableText(
+                                text: roleHint,
+                                sourceModule: "ios.swarm_member",
+                                font: .system(size: 12),
+                                color: SwarmTheme.faint,
+                                lineLimit: 1
+                            )
                         }
 
                         if member.isCurrent {
                             Text("当前")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(SwarmTheme.infoBlue)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(SwarmTheme.infoBlue.opacity(0.12))
                                 .clipShape(Capsule())
                         }
 
-                        Spacer(minLength: 4)
-
-                        let metaText: String = {
-                            var parts: [String] = []
-                            if !shortModel.isEmpty { parts.append(shortModel) }
-                            if let seq = lastPost?.seq { parts.append("#\(seq)") }
-                            return parts.joined(separator: " · ")
-                        }()
-                        if !metaText.isEmpty {
-                            Text(metaText)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(SwarmTheme.faint)
-                                .lineLimit(1)
-                        }
+                        Spacer(minLength: 0)
                     }
 
-                    // For active workers, show brief ownership line above activity (matching screenshot 2)
-                    if (isWorking || isError) && !isCoord {
-                        Text(roleHint)
-                            .font(.system(size: 12))
+                    // Model & latest board post sequence on its own compact metadata line
+                    let metaText: String = {
+                        var parts: [String] = []
+                        if !shortModel.isEmpty { parts.append(shortModel) }
+                        if let seq = lastPost?.seq { parts.append("#\(seq)") }
+                        return parts.joined(separator: " · ")
+                    }()
+                    if !metaText.isEmpty {
+                        Text(metaText)
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundColor(SwarmTheme.faint)
                             .lineLimit(1)
                     }
 
+                    // For active workers, show brief ownership line above activity (matching screenshot 2)
+                    if (isWorking || isError) && !isCoord {
+                        SwarmTranslatableText(
+                            text: roleHint,
+                            sourceModule: "ios.swarm_member",
+                            font: .system(size: 12),
+                            color: SwarmTheme.faint,
+                            lineLimit: 1
+                        )
+                    }
+
                     if !bodyPreview.isEmpty {
-                        Text(bodyPreview)
-                            .font(.system(size: 12.5))
-                            .foregroundColor((isWorking || isCoord) ? SwarmTheme.ink.opacity(0.88) : SwarmTheme.muted)
-                            .lineLimit(2)
+                        SwarmTranslatableText(
+                            text: bodyPreview,
+                            sourceModule: "ios.swarm_member",
+                            font: .system(size: 12.5),
+                            color: (isWorking || isCoord) ? SwarmTheme.ink.opacity(0.88) : SwarmTheme.muted,
+                            lineLimit: 2,
+                            compactMarkdownFontSize: 12.5
+                        )
                     }
                 }
             }
@@ -1445,7 +1513,9 @@ public struct SwarmSheet: View {
                             }
                             Text("催促 / 唤醒")
                                 .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundColor(SwarmTheme.accent)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -1461,10 +1531,14 @@ public struct SwarmSheet: View {
                             onSelectConversation?(member.conversationId)
                         }) {
                             HStack(spacing: 4) {
-                                Image(systemName: "arrow.up.right.square").font(.system(size: 10.5))
+                                Image(systemName: "arrow.up.right.square")
+                                    .flipsForRightToLeftLayoutDirection(true)
+                                    .font(.system(size: 10.5))
                                 Text("进入子会话")
                                     .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundColor(SwarmTheme.infoBlue)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
@@ -1582,16 +1656,57 @@ public struct SwarmSheet: View {
             errorMessage = nil
         }
         do {
-            let snap = try await APIClient.shared.fetchSwarmSnapshot(cascadeId: cascadeId, baseURL: url)
-            self.snapshot = snap
+            if silent, let existing = self.snapshot, let latestSeq = existing.messages.last?.seq, latestSeq > 0 {
+                if let delta = try await APIClient.shared.fetchSwarmSnapshotIfModified(
+                    cascadeId: cascadeId,
+                    afterSeq: latestSeq,
+                    etag: lastETag,
+                    baseURL: url
+                ) {
+                    self.lastETag = delta.etag ?? self.lastETag
+                    self.snapshot = existing.mergingMessages(from: delta, isOlderPage: false)
+                }
+            } else {
+                let snap = try await APIClient.shared.fetchSwarmSnapshot(
+                    cascadeId: cascadeId,
+                    limit: swarmPageSize,
+                    baseURL: url
+                )
+                self.lastETag = snap.etag
+                self.snapshot = snap
+            }
             self.errorMessage = nil
+            self.consecutivePollFailures = 0
         } catch {
+            self.consecutivePollFailures += 1
             if !silent || self.snapshot == nil {
                 self.errorMessage = error.localizedDescription
             }
         }
         if !silent {
             isLoading = false
+        }
+    }
+
+    private func loadEarlierMessages() async {
+        guard !isLoadingEarlier,
+              let url = settings.serverURL,
+              let existing = self.snapshot,
+              existing.hasMoreBefore else { return }
+        let oldest = existing.oldestSeq > 0 ? existing.oldestSeq : (existing.messages.first?.seq ?? 0)
+        guard oldest > 0 else { return }
+        isLoadingEarlier = true
+        defer { isLoadingEarlier = false }
+        do {
+            let older = try await APIClient.shared.fetchSwarmSnapshot(
+                cascadeId: cascadeId,
+                beforeSeq: oldest,
+                limit: swarmPageSize,
+                baseURL: url
+            )
+            self.snapshot = existing.mergingMessages(from: older, isOlderPage: true)
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 
@@ -1642,6 +1757,199 @@ public struct SwarmSheet: View {
                 showToast(String(localized: "催促失败: \(error.localizedDescription)"))
             }
             nudgingMembers.remove(member)
+        }
+    }
+}
+
+// MARK: - Board Feed Scroll Container with Floating Scroll-to-Bottom Arrow
+
+private struct SwarmBoardScrollContent<RowContent: View>: View {
+    let filtered: [SwarmBoardMessage]
+    let hasMoreBefore: Bool
+    let isLoadingEarlier: Bool
+    let onLoadEarlier: () -> Void
+    let onRefresh: () async -> Void
+    @ViewBuilder let rowBuilder: (SwarmBoardMessage) -> RowContent
+
+    @State private var showScrollToBottom: Bool = false
+    @State private var scrollToBottomTask: Task<Void, Never>? = nil
+    @State private var isBottomAnchorVisible: Bool = true
+
+    private let bottomAnchorID = "SWARM_BOARD_BOTTOM"
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                applyBoardScrollTracking(
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            if hasMoreBefore {
+                                HStack {
+                                    Spacer()
+                                    Button(action: onLoadEarlier) {
+                                        HStack(spacing: 6) {
+                                            if isLoadingEarlier {
+                                                ProgressView().scaleEffect(0.75)
+                                            }
+                                            Text(isLoadingEarlier ? String(localized: "正在加载更早消息...") : String(localized: "加载更早消息"))
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundColor(SwarmTheme.accent)
+                                        }
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(SwarmTheme.cardBg)
+                                        .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(isLoadingEarlier)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 10)
+                            }
+                            ForEach(filtered) { msg in
+                                rowBuilder(msg)
+                                Divider()
+                                    .overlay(SwarmTheme.border.opacity(0.6))
+                                    .padding(.leading, 56)
+                            }
+                            Color.clear
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 1)
+                                .id(bottomAnchorID)
+                                .onAppear {
+                                    isBottomAnchorVisible = true
+                                    if #unavailable(iOS 18.0) {
+                                        if showScrollToBottom {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                showScrollToBottom = false
+                                            }
+                                        }
+                                    }
+                                }
+                                .onDisappear {
+                                    isBottomAnchorVisible = false
+                                    if #unavailable(iOS 18.0) {
+                                        if !filtered.isEmpty && !showScrollToBottom {
+                                            withAnimation(.easeInOut(duration: 0.18)) {
+                                                showScrollToBottom = true
+                                            }
+                                        }
+                                    }
+                                }
+                        }
+                        .padding(.bottom, 16)
+                    }
+                    .refreshable {
+                        await onRefresh()
+                    }
+                )
+
+                if showScrollToBottom {
+                    Button(action: {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        scrollToBottom(proxy: proxy)
+                    }) {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15.5, weight: .semibold))
+                            .foregroundColor(SwarmTheme.ink.opacity(0.84))
+                            .frame(width: 40, height: 40)
+                            .background(.ultraThinMaterial)
+                            .clipShape(Circle())
+                            .overlay(
+                                Circle()
+                                    .stroke(SwarmTheme.border.opacity(0.75), lineWidth: 0.6)
+                            )
+                            .shadow(color: Color.black.opacity(0.14), radius: 5, x: 0, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "直达底部"))
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                }
+            }
+            .onDisappear {
+                scrollToBottomTask?.cancel()
+                scrollToBottomTask = nil
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func applyBoardScrollTracking<Content: View>(_ content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollPhaseChange { _, newPhase in
+                    if newPhase == .interacting {
+                        scrollToBottomTask?.cancel()
+                        scrollToBottomTask = nil
+                    }
+                }
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let totalHeight = geo.contentSize.height + geo.contentInsets.top + geo.contentInsets.bottom
+                    let viewportHeight = geo.containerSize.height
+                    guard viewportHeight > 0, totalHeight > viewportHeight + 40 else { return false }
+                    let distanceFromBottom = (geo.contentSize.height + geo.contentInsets.bottom) - (geo.contentOffset.y + viewportHeight)
+                    return distanceFromBottom > 80
+                } action: { _, shouldShow in
+                    guard showScrollToBottom != shouldShow else { return }
+                    DispatchQueue.main.async {
+                        if showScrollToBottom != shouldShow {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showScrollToBottom = shouldShow
+                            }
+                        }
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 4)
+                        .onChanged { _ in
+                            scrollToBottomTask?.cancel()
+                            scrollToBottomTask = nil
+                        }
+                )
+                .onAppear {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                        let shouldShow = !filtered.isEmpty && !isBottomAnchorVisible
+                        if showScrollToBottom != shouldShow {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                showScrollToBottom = shouldShow
+                            }
+                        }
+                    }
+                }
+                .onChange(of: filtered.count) { _, count in
+                    if count == 0 && showScrollToBottom {
+                        showScrollToBottom = false
+                    } else if count > 0 && !isBottomAnchorVisible && !showScrollToBottom {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showScrollToBottom = true
+                        }
+                    }
+                }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        scrollToBottomTask?.cancel()
+        let lastId = filtered.last?.id
+        withAnimation(.easeOut(duration: 0.25)) {
+            proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+        }
+        // LazyVStack estimates heights of off-screen rows; do one quiet settle pass if still short of bottom.
+        scrollToBottomTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            guard !Task.isCancelled else { return }
+            if showScrollToBottom {
+                if let lastId {
+                    proxy.scrollTo(lastId, anchor: .bottom)
+                }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+                }
+            }
         }
     }
 }

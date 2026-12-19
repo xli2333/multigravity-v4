@@ -11,7 +11,30 @@ public final class CommitSlidePickerState {
     public var hoveredIndex: Int? = nil
     public var hasEnteredMenu: Bool = false
 
-    public let options = ["Commit and Push", "Commit Only"]
+    public var options: [String] {
+        switch AppUILanguage.current {
+        case .zhHans: return ["提交并推送", "仅本地提交"]
+        case .zhHant: return ["提交並推送", "僅本機提交"]
+        case .ja: return ["コミットしてプッシュ", "ローカルコミットのみ"]
+        case .tr: return ["Commit ve Push", "Yalnızca Commit"]
+        case .vi: return ["Commit và Push", "Chỉ Commit"]
+        case .ko: return ["커밋 후 푸시", "로컬 커밋만"]
+        case .ptBR: return ["Commit e Push", "Somente Commit"]
+        case .ru: return ["Коммит и Push", "Только коммит"]
+        case .es: return ["Commit y Push", "Solo Commit"]
+        case .de: return ["Commit & Push", "Nur Commit"]
+        case .fr: return ["Commit et Push", "Commit seul"]
+        case .id: return ["Commit & Push", "Commit Saja"]
+        case .th: return ["Commit และ Push", "Commit เท่านั้น"]
+        case .it: return ["Commit e Push", "Solo Commit"]
+        case .pl: return ["Commit i Push", "Tylko Commit"]
+        case .ar: return ["Commit وPush", "Commit فقط"]
+        case .uk: return ["Коміт і Push", "Лише коміт"]
+        case .he: return ["Commit ו-Push", "Commit בלבד"]
+        case .ms: return ["Commit dan Push", "Commit Sahaja"]
+        case .en: return ["Commit and Push", "Commit Only"]
+        }
+    }
     private let selectionHaptic = UISelectionFeedbackGenerator()
 
     public enum Layout {
@@ -60,9 +83,10 @@ public final class CommitSlidePickerState {
             Layout.horizontalMargin,
             containerSize.width - size.width - Layout.horizontalMargin
         )
+        let rawMinX = AppSettings.shared.isRTLLanguage ? (anchorRect.maxX - size.width) : anchorRect.minX
         let minX = containerSize.width > 0
-            ? min(max(Layout.horizontalMargin, anchorRect.minX), maxLeftX)
-            : max(Layout.horizontalMargin, anchorRect.minX)
+            ? min(max(Layout.horizontalMargin, rawMinX), maxLeftX)
+            : max(Layout.horizontalMargin, rawMinX)
         let minY = max(Layout.topSafeMargin, anchorRect.minY - Layout.gapBetweenButtonAndMenu - size.height)
         return CGRect(x: minX, y: minY, width: size.width, height: size.height)
     }
@@ -121,6 +145,7 @@ public final class CommitSlidePickerState {
 }
 
 public struct CommitSlidePickerOverlay: View {
+    @Environment(\.layoutDirection) private var layoutDirection
     @Bindable var state: CommitSlidePickerState
     let onSelect: (String) -> Void
 
@@ -183,22 +208,18 @@ public struct CommitSlidePickerOverlay: View {
                         .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
                 )
                 .shadow(color: Color.black.opacity(0.14), radius: 10, x: 0, y: 4)
+                .environment(\.layoutDirection, layoutDirection)
                 .offset(x: rect.minX, y: rect.minY)
                 .transition(.asymmetric(
-                    insertion: .scale(scale: 0.94, anchor: .bottomLeading).combined(with: .opacity),
+                    insertion: .scale(scale: 0.94, anchor: layoutDirection == .rightToLeft ? .bottomTrailing : .bottomLeading).combined(with: .opacity),
                     removal: .opacity
                 ))
             }
+            .environment(\.layoutDirection, .leftToRight)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .zIndex(500)
         }
     }
-}
-
-private enum CommitChipGesturePhase: Equatable {
-    case inactive
-    case pressing
-    case active(CGPoint?)
 }
 
 public struct CommitChipButton: View {
@@ -209,7 +230,7 @@ public struct CommitChipButton: View {
     let onSelectAction: (String) -> Void
     var onWillOpen: (() -> Void)? = nil
 
-    @GestureState private var gesturePhase: CommitChipGesturePhase = .inactive
+    @State private var isPressing: Bool = false
 
     public init(
         label: String,
@@ -228,20 +249,7 @@ public struct CommitChipButton: View {
     }
 
     public var body: some View {
-        let longPressThenDrag = LongPressGesture(minimumDuration: 0.20, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("chatRoot")))
-            .updating($gesturePhase) { value, state, _ in
-                switch value {
-                case .first(true):
-                    state = .pressing
-                case .second(true, let drag):
-                    state = .active(drag?.location)
-                default:
-                    state = .inactive
-                }
-            }
-
-        let baseButton = Text(label)
+        Text(label)
             .font(.system(size: 13, weight: .medium))
             .foregroundColor(.primary)
             .padding(.horizontal, 14)
@@ -252,46 +260,53 @@ public struct CommitChipButton: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
             )
-            .scaleEffect(gesturePhase == .pressing ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: gesturePhase == .pressing)
+            .scaleEffect(isPressing ? 0.96 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: isPressing)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .named("chatRoot"))
+                let r = proxy.frame(in: .named("chatRoot"))
+                return CGRect(x: r.origin.x.rounded(), y: r.origin.y.rounded(), width: r.size.width.rounded(), height: r.size.height.rounded())
             } action: { newRect in
-                pickerState.anchorRect = newRect
-            }
-            .onTapGesture {
-                if pickerState.isPresented {
-                    pickerState.dismiss()
-                } else {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onTap()
+                guard pickerState.anchorRect != newRect else { return }
+                DispatchQueue.main.async {
+                    if pickerState.anchorRect != newRect {
+                        pickerState.anchorRect = newRect
+                    }
                 }
             }
-
-        if canCommit {
-            baseButton
-                .gesture(longPressThenDrag)
-                .onChange(of: gesturePhase) { oldPhase, newPhase in
-                    switch newPhase {
-                    case .active(let point):
+            .overlay {
+                ChipLongPressSlideGestureOverlay(
+                    isLongPressEnabled: canCommit,
+                    minimumPressDuration: 0.22,
+                    anchorRectProvider: { pickerState.anchorRect },
+                    onPressingChanged: { pressing in
+                        isPressing = pressing
+                    },
+                    onTap: {
+                        if pickerState.isPresented {
+                            pickerState.dismiss()
+                        } else {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onTap()
+                        }
+                    },
+                    onLongPressBegan: { point in
                         if !pickerState.isPresented {
                             onWillOpen?()
                             pickerState.open()
                         }
-                        if let point {
-                            pickerState.updateDrag(at: point)
-                        }
-                    case .inactive:
-                        if case .active = oldPhase {
-                            pickerState.endDrag(onSelect: onSelectAction)
-                        }
-                    case .pressing:
-                        break
+                        pickerState.updateDrag(at: point)
+                    },
+                    onLongPressChanged: { point in
+                        pickerState.updateDrag(at: point)
+                    },
+                    onLongPressEnded: {
+                        pickerState.endDrag(onSelect: onSelectAction)
+                    },
+                    onLongPressCancelled: {
+                        pickerState.dismiss()
                     }
-                }
-        } else {
-            baseButton
-        }
+                )
+            }
     }
 }

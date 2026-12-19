@@ -130,7 +130,7 @@ public final class WatchSyncManager: NSObject {
     }
 
     private func makeSummary(from item: ConversationItem) -> WatchConversationSummary {
-        let activityState = ActivityManager.shared.findActiveActivity(for: item.id)?.content.state
+        let activityState = ActivityManager.shared.activeContentState(for: item.id)
         let cached = CacheManager.shared.loadSession(for: item.id)
 
         let mappedStatus: WatchTaskStatus = {
@@ -209,7 +209,7 @@ public final class WatchSyncManager: NSObject {
     }
 
     private func makeSummary(fromWidgetItem item: AgentWidgetConversationItem) -> WatchConversationSummary {
-        let activityState = ActivityManager.shared.findActiveActivity(for: item.id)?.content.state
+        let activityState = ActivityManager.shared.activeContentState(for: item.id)
         let mappedStatus: WatchTaskStatus = {
             switch item.status {
             case .action: return .action
@@ -503,6 +503,18 @@ public final class WatchSyncManager: NSObject {
                         stepIndex: msg.effectiveStepIndex
                     )
                 )
+            case .answeredQuestion:
+                let (summary, _) = WatchTextSanitizer.compactMessage(msg.content, maxChars: 90)
+                guard !summary.isEmpty else { continue }
+                events.append(
+                    WatchTimelineEvent(
+                        id: msg.id,
+                        role: "user",
+                        summary: summary,
+                        badge: String(localized: "已回答"),
+                        stepIndex: msg.effectiveStepIndex
+                    )
+                )
             }
         }
 
@@ -581,7 +593,7 @@ public final class WatchSyncManager: NSObject {
             }
             do {
                 try await APIClient.shared.cancelTask(cascadeId: cid, killBackgroundTasks: true, baseURL: baseURL)
-                if ActivityManager.shared.findActiveActivity(for: cid) != nil {
+                if ActivityManager.shared.hasActiveActivity(for: cid) {
                     ActivityManager.shared.endActivity(for: cid, finalStatus: "CANCELLED")
                 }
                 let updatedDetail = (try? await APIClient.shared.fetchMessages(cascadeId: cid, limit: 6, baseURL: baseURL))
@@ -680,7 +692,7 @@ public final class WatchSyncManager: NSObject {
                 }
 
                 PushNotificationManager.shared.clearDeliveredNotifications(for: cid, approvalOnly: true)
-                if ActivityManager.shared.findActiveActivity(for: cid) != nil {
+                if ActivityManager.shared.hasActiveActivity(for: cid) {
                     ActivityManager.shared.updateActivity(
                         cascadeId: cid,
                         title: snap.title,
@@ -715,7 +727,7 @@ public final class WatchSyncManager: NSObject {
                     baseURL: baseURL
                 )
                 PushNotificationManager.shared.clearDeliveredNotifications(for: cid, approvalOnly: true)
-                if ActivityManager.shared.findActiveActivity(for: cid) != nil {
+                if ActivityManager.shared.hasActiveActivity(for: cid) {
                     ActivityManager.shared.updateActivity(
                         cascadeId: cid,
                         title: snap.title,

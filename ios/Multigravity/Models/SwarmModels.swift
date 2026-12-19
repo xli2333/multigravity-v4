@@ -325,11 +325,42 @@ public struct SwarmSnapshot: Codable, Sendable, Equatable {
     public let brief: SwarmBrief
     public let members: [SwarmMemberInfo]
     public let messages: [SwarmBoardMessage]
+    public let totalMessages: Int
+    public let hasMoreBefore: Bool
+    public let oldestSeq: Int
     public let view: SwarmView?
     public let plan: SwarmPlan?
 
     enum CodingKeys: String, CodingKey {
-        case cascadeId, coordinatorId, title, etag, brief, members, messages, view, plan
+        case cascadeId, coordinatorId, title, etag, brief, members, messages, totalMessages, hasMoreBefore, oldestSeq, view, plan
+    }
+
+    public init(
+        cascadeId: String,
+        coordinatorId: String,
+        title: String,
+        etag: String?,
+        brief: SwarmBrief,
+        members: [SwarmMemberInfo],
+        messages: [SwarmBoardMessage],
+        totalMessages: Int = 0,
+        hasMoreBefore: Bool = false,
+        oldestSeq: Int = 0,
+        view: SwarmView?,
+        plan: SwarmPlan?
+    ) {
+        self.cascadeId = cascadeId
+        self.coordinatorId = coordinatorId
+        self.title = title
+        self.etag = etag
+        self.brief = brief
+        self.members = members
+        self.messages = messages
+        self.totalMessages = totalMessages
+        self.hasMoreBefore = hasMoreBefore
+        self.oldestSeq = oldestSeq
+        self.view = view
+        self.plan = plan
     }
 
     public init(from decoder: Decoder) throws {
@@ -341,8 +372,41 @@ public struct SwarmSnapshot: Codable, Sendable, Equatable {
         self.brief = try c.decodeIfPresent(SwarmBrief.self, forKey: .brief) ?? SwarmBrief()
         self.members = try c.decodeIfPresent([SwarmMemberInfo].self, forKey: .members) ?? []
         self.messages = try c.decodeIfPresent([SwarmBoardMessage].self, forKey: .messages) ?? []
+        self.totalMessages = try c.decodeIfPresent(Int.self, forKey: .totalMessages) ?? self.messages.count
+        self.hasMoreBefore = try c.decodeIfPresent(Bool.self, forKey: .hasMoreBefore) ?? false
+        self.oldestSeq = try c.decodeIfPresent(Int.self, forKey: .oldestSeq) ?? (self.messages.first?.seq ?? 0)
         self.view = try c.decodeIfPresent(SwarmView.self, forKey: .view)
         self.plan = try c.decodeIfPresent(SwarmPlan.self, forKey: .plan)
+    }
+
+    /// Merges incremental forward/backward paged messages onto an existing snapshot while keeping seq ordering unique.
+    public func mergingMessages(from incoming: SwarmSnapshot, isOlderPage: Bool) -> SwarmSnapshot {
+        var bySeq: [Int: SwarmBoardMessage] = [:]
+        for m in self.messages { bySeq[m.seq] = m }
+        for m in incoming.messages { bySeq[m.seq] = m }
+        var merged = bySeq.values.sorted { $0.seq < $1.seq }
+        var trimmedHead = false
+        let maxRetainedMessages = 600
+        if merged.count > maxRetainedMessages {
+            merged = Array(merged.suffix(maxRetainedMessages))
+            trimmedHead = true
+        }
+        let nextHasMore = trimmedHead || (isOlderPage ? incoming.hasMoreBefore : self.hasMoreBefore)
+        let nextOldest = merged.first?.seq ?? (isOlderPage ? incoming.oldestSeq : self.oldestSeq)
+        return SwarmSnapshot(
+            cascadeId: incoming.cascadeId.isEmpty ? self.cascadeId : incoming.cascadeId,
+            coordinatorId: incoming.coordinatorId.isEmpty ? self.coordinatorId : incoming.coordinatorId,
+            title: incoming.title.isEmpty ? self.title : incoming.title,
+            etag: incoming.etag ?? self.etag,
+            brief: incoming.brief,
+            members: incoming.members.isEmpty ? self.members : incoming.members,
+            messages: merged,
+            totalMessages: max(incoming.totalMessages, merged.count),
+            hasMoreBefore: nextHasMore,
+            oldestSeq: nextOldest,
+            view: incoming.view ?? self.view,
+            plan: incoming.plan ?? self.plan
+        )
     }
 }
 
@@ -362,18 +426,32 @@ public struct SwarmNudgeRequest: Codable, Sendable {
 
 public struct CascadePluginItem: Codable, Sendable, Identifiable, Equatable {
     public let id: String
+    public let catalogId: String?
     public let name: String
     public let description: String
     public let version: String?
     public let enabled: Bool
     public let installed: Bool
+    public let blockedByOrgPolicy: Bool
+    public let needsReview: Bool
+    public let hasHooks: Bool
+    public let hooksJson: String?
     public let kind: String?
     public let icon: String?
     public let authStatus: String?
+    public let authAction: String?
+    public let authPlugin: String?
+    public let authProvider: String?
+    public let authMcpServer: String?
+    public let authReason: String?
     public let accounts: [String]
+    public let updateAvailableVersion: String?
+    public let updateCatalogId: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, description, version, enabled, installed, kind, icon, authStatus, accounts
+        case id, catalogId, name, description, version, enabled, installed, blockedByOrgPolicy, needsReview, hasHooks, hooksJson
+        case kind, icon, authStatus, authAction, authPlugin, authProvider, authMcpServer, authReason, accounts
+        case updateAvailableVersion, updateCatalogId
     }
 
     public init(from decoder: Decoder) throws {
@@ -381,35 +459,113 @@ public struct CascadePluginItem: Codable, Sendable, Identifiable, Equatable {
         let rawId = (try c.decodeIfPresent(String.self, forKey: .id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawName = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = !rawId.isEmpty ? rawId : (!rawName.isEmpty ? rawName : UUID().uuidString)
+        self.catalogId = try c.decodeIfPresent(String.self, forKey: .catalogId)
         self.name = !rawName.isEmpty ? rawName : self.id
         self.description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
         self.version = try c.decodeIfPresent(String.self, forKey: .version)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         self.installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        self.blockedByOrgPolicy = try c.decodeIfPresent(Bool.self, forKey: .blockedByOrgPolicy) ?? false
+        self.needsReview = try c.decodeIfPresent(Bool.self, forKey: .needsReview) ?? false
+        self.hasHooks = try c.decodeIfPresent(Bool.self, forKey: .hasHooks) ?? false
+        self.hooksJson = try c.decodeIfPresent(String.self, forKey: .hooksJson)
         self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
         self.icon = try c.decodeIfPresent(String.self, forKey: .icon)
         self.authStatus = try c.decodeIfPresent(String.self, forKey: .authStatus)
+        self.authAction = try c.decodeIfPresent(String.self, forKey: .authAction)
+        self.authPlugin = try c.decodeIfPresent(String.self, forKey: .authPlugin)
+        self.authProvider = try c.decodeIfPresent(String.self, forKey: .authProvider)
+        self.authMcpServer = try c.decodeIfPresent(String.self, forKey: .authMcpServer)
+        self.authReason = try c.decodeIfPresent(String.self, forKey: .authReason)
         self.accounts = try c.decodeIfPresent([String].self, forKey: .accounts) ?? []
+        self.updateAvailableVersion = try c.decodeIfPresent(String.self, forKey: .updateAvailableVersion)
+        self.updateCatalogId = try c.decodeIfPresent(String.self, forKey: .updateCatalogId)
     }
+}
+
+public struct PluginUpdateItem: Codable, Sendable, Identifiable, Equatable {
+    public let id: String
+    public let pluginId: String
+    public let catalogId: String?
+    public let name: String
+    public let description: String
+    public let installedVersion: String?
+    public let availableVersion: String?
+    public let kind: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, pluginId, catalogId, name, description, installedVersion, availableVersion, kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawId = (try c.decodeIfPresent(String.self, forKey: .id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawPluginId = (try c.decodeIfPresent(String.self, forKey: .pluginId) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawCatalogId = try c.decodeIfPresent(String.self, forKey: .catalogId)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.id = !rawId.isEmpty ? rawId : (!rawPluginId.isEmpty ? rawPluginId : UUID().uuidString)
+        self.pluginId = !rawPluginId.isEmpty ? rawPluginId : self.id
+        self.catalogId = (rawCatalogId?.isEmpty == false) ? rawCatalogId : nil
+        let rawName = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = !rawName.isEmpty ? rawName : self.pluginId
+        self.description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        self.installedVersion = try c.decodeIfPresent(String.self, forKey: .installedVersion)
+        self.availableVersion = try c.decodeIfPresent(String.self, forKey: .availableVersion)
+        self.kind = try c.decodeIfPresent(String.self, forKey: .kind)
+    }
+
+    public var upgradeTargetId: String {
+        if let cat = catalogId, !cat.isEmpty { return cat }
+        return !id.isEmpty ? id : pluginId
+    }
+}
+
+public struct DismissPluginUpdatesRequest: Encodable, Sendable {
+    public let ids: [String]
+}
+
+public struct DismissPluginUpdatesResponse: Decodable, Sendable {
+    public let ok: Bool?
 }
 
 public struct PluginAuthProviderItem: Codable, Sendable, Identifiable, Equatable {
     public let id: String
     public let name: String
     public let signedIn: Bool
+    public let plugin: String
+    public let provider: String
+    public let identity: String?
+    public let needsAuth: Bool
+    public let needsAuthReason: String?
+    public let accounts: [PluginAuthAccountInfo]
 
     enum CodingKeys: String, CodingKey {
-        case id, name, signedIn
+        case id, name, signedIn, plugin, provider, identity, needsAuth, needsAuthReason, accounts
     }
 
     private enum FallbackKeys: String, CodingKey {
-        case displayName, plugin, pluginId, pluginName, provider, connected
+        case displayName, pluginId, pluginName, connected
     }
 
-    public init(id: String, name: String, signedIn: Bool) {
+    public init(
+        id: String,
+        name: String,
+        signedIn: Bool,
+        plugin: String = "",
+        provider: String = "",
+        identity: String? = nil,
+        needsAuth: Bool = false,
+        needsAuthReason: String? = nil,
+        accounts: [PluginAuthAccountInfo] = []
+    ) {
         self.id = id
         self.name = name
         self.signedIn = signedIn
+        self.plugin = plugin
+        self.provider = provider
+        self.identity = identity
+        self.needsAuth = needsAuth
+        self.needsAuthReason = needsAuthReason
+        self.accounts = accounts
     }
 
     public init(from decoder: Decoder) throws {
@@ -419,12 +575,19 @@ public struct PluginAuthProviderItem: Codable, Sendable, Identifiable, Equatable
         let rawId = (try c.decodeIfPresent(String.self, forKey: .id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawName = (try c.decodeIfPresent(String.self, forKey: .name) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let displayName = (try extra.decodeIfPresent(String.self, forKey: .displayName) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let plugin = (try extra.decodeIfPresent(String.self, forKey: .plugin) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let plugin = (try c.decodeIfPresent(String.self, forKey: .plugin) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let pluginId = (try extra.decodeIfPresent(String.self, forKey: .pluginId) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let pluginName = (try extra.decodeIfPresent(String.self, forKey: .pluginName) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let provider = (try extra.decodeIfPresent(String.self, forKey: .provider) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let provider = (try c.decodeIfPresent(String.self, forKey: .provider) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         let effectivePlugin = !plugin.isEmpty ? plugin : pluginId
+        self.plugin = effectivePlugin
+        self.provider = provider
+        self.identity = try c.decodeIfPresent(String.self, forKey: .identity)
+        self.needsAuth = try c.decodeIfPresent(Bool.self, forKey: .needsAuth) ?? false
+        self.needsAuthReason = try c.decodeIfPresent(String.self, forKey: .needsAuthReason)
+        self.accounts = try c.decodeIfPresent([PluginAuthAccountInfo].self, forKey: .accounts) ?? []
+
         let resolvedId: String
         if !rawId.isEmpty {
             resolvedId = rawId
@@ -464,9 +627,81 @@ public struct PluginAuthProviderItem: Codable, Sendable, Identifiable, Equatable
     }
 }
 
+public struct PluginPermissionGrantItem: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { "\(scope):\(projectId ?? ""):\(grant)" }
+    public let grant: String
+    public let pluginId: String?
+    public let plugin: String?
+    public let description: String?
+    public let action: String?
+    public let actionLabel: String?
+    public let resourceName: String?
+    public let anyResource: Bool
+    public let scope: String
+    public let projectId: String?
+    public let projectName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case grant, pluginId, plugin, description, action, actionLabel, resourceName, anyResource, scope, projectId, projectName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.grant = try c.decodeIfPresent(String.self, forKey: .grant) ?? ""
+        self.pluginId = try c.decodeIfPresent(String.self, forKey: .pluginId)
+        self.plugin = try c.decodeIfPresent(String.self, forKey: .plugin)
+        self.description = try c.decodeIfPresent(String.self, forKey: .description)
+        self.action = try c.decodeIfPresent(String.self, forKey: .action)
+        self.actionLabel = try c.decodeIfPresent(String.self, forKey: .actionLabel)
+        self.resourceName = try c.decodeIfPresent(String.self, forKey: .resourceName)
+        self.anyResource = try c.decodeIfPresent(Bool.self, forKey: .anyResource) ?? false
+        self.scope = try c.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
+    }
+
+    public var displayTitle: String {
+        if let desc = description, !desc.isEmpty { return desc }
+        let p = (plugin?.isEmpty == false ? plugin : pluginId) ?? ""
+        let a = (actionLabel?.isEmpty == false ? actionLabel : action) ?? ""
+        if !p.isEmpty && !a.isEmpty { return "\(p) · \(a)" }
+        return !p.isEmpty ? p : grant
+    }
+
+    public var scopeLabel: String {
+        switch scope {
+        case "PLUGIN_PERMISSION_GRANT_SCOPE_GLOBAL":
+            return String(localized: "全局")
+        case "PLUGIN_PERMISSION_GRANT_SCOPE_PROJECT":
+            if let name = projectName, !name.isEmpty { return name }
+            return String(localized: "项目")
+        case "PLUGIN_PERMISSION_GRANT_SCOPE_DEFAULT":
+            return String(localized: "默认")
+        default:
+            return String(localized: "已授权")
+        }
+    }
+}
+
+public struct RevokePluginPermissionGrantRequest: Encodable, Sendable {
+    public let grant: String
+    public let scope: String
+    public let projectId: String?
+}
+
+public struct RevokePluginPermissionGrantResponse: Decodable, Sendable {
+    public let ok: Bool?
+}
+
 public struct CascadePluginsResponse: Codable, Sendable {
     public let plugins: [CascadePluginItem]
     public let providers: [PluginAuthProviderItem]
+    public let permissionGrants: [PluginPermissionGrantItem]
+    public let updates: [PluginUpdateItem]
+
+    enum CodingKeys: String, CodingKey {
+        case plugins, providers, permissionGrants, updates
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -485,6 +720,8 @@ public struct CascadePluginsResponse: Codable, Sendable {
             seenIds.insert(candidate)
             return candidate == item.id ? item : PluginAuthProviderItem(id: candidate, name: item.name, signedIn: item.signedIn)
         }
+        self.permissionGrants = try c.decodeIfPresent([PluginPermissionGrantItem].self, forKey: .permissionGrants) ?? []
+        self.updates = try c.decodeIfPresent([PluginUpdateItem].self, forKey: .updates) ?? []
     }
 }
 
@@ -492,6 +729,14 @@ public struct PluginInstallRequest: Codable, Sendable {
     public let pluginId: String
     public let cascadeId: String?
     public let autoResume: Bool
+    public let isUpgrade: Bool?
+
+    public init(pluginId: String, cascadeId: String? = nil, autoResume: Bool = true, isUpgrade: Bool? = nil) {
+        self.pluginId = pluginId
+        self.cascadeId = cascadeId
+        self.autoResume = autoResume
+        self.isUpgrade = isUpgrade
+    }
 }
 
 public struct PluginInstallResponse: Codable, Sendable {
@@ -521,9 +766,12 @@ public struct AutomationSidecarItem: Codable, Sendable, Identifiable, Equatable 
     public let lastError: String?
     public let startTimeMs: String?
     public let enabled: Bool
+    public let starting: Bool
+    public let reuseConversation: Bool
     public let workspaceUri: String?
     public let workspaceUris: [String]?
     public let projectId: String?
+    public let projectName: String?
     public let accessGrants: [String]?
 
     public var isRunning: Bool {
@@ -532,8 +780,8 @@ public struct AutomationSidecarItem: Codable, Sendable, Identifiable, Equatable 
 
     enum CodingKeys: String, CodingKey {
         case id, name, description, status, cronExpression, timeZone, model, prompt
-        case lastRunAt, nextRunAt, lastError, startTimeMs, enabled
-        case workspaceUri, workspaceUris, projectId, accessGrants
+        case lastRunAt, nextRunAt, lastError, startTimeMs, enabled, starting, reuseConversation
+        case workspaceUri, workspaceUris, projectId, projectName, accessGrants
     }
 
     public init(from decoder: Decoder) throws {
@@ -553,9 +801,12 @@ public struct AutomationSidecarItem: Codable, Sendable, Identifiable, Equatable 
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
         self.startTimeMs = try c.decodeIfPresent(String.self, forKey: .startTimeMs)
         self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.starting = try c.decodeIfPresent(Bool.self, forKey: .starting) ?? false
+        self.reuseConversation = try c.decodeIfPresent(Bool.self, forKey: .reuseConversation) ?? false
         self.workspaceUri = try c.decodeIfPresent(String.self, forKey: .workspaceUri)
         self.workspaceUris = try c.decodeIfPresent([String].self, forKey: .workspaceUris)
         self.projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        self.projectName = try c.decodeIfPresent(String.self, forKey: .projectName)
         self.accessGrants = try c.decodeIfPresent([String].self, forKey: .accessGrants)
     }
 }
@@ -565,9 +816,17 @@ public struct AutomationEventItem: Codable, Sendable, Identifiable, Equatable {
     public let scheduleId: String
     public let sidecarId: String?
     public let conversationId: String?
+    public let conversationExists: Bool?
+    public let conversationTitle: String?
+    public let runStatus: String?
     public let timestamp: String
     public let status: String
     public let message: String?
+
+    public var effectiveRunStatus: String {
+        if let rs = runStatus, !rs.isEmpty { return rs }
+        return status.lowercased() == "error" ? "failed" : "ok"
+    }
 
     public func matches(sidecar: AutomationSidecarItem) -> Bool {
         if let sid = sidecarId, !sid.isEmpty {
@@ -582,6 +841,9 @@ public struct AutomationEventItem: Codable, Sendable, Identifiable, Equatable {
         self.scheduleId = try c.decodeIfPresent(String.self, forKey: .scheduleId) ?? ""
         self.sidecarId = try c.decodeIfPresent(String.self, forKey: .sidecarId)
         self.conversationId = try c.decodeIfPresent(String.self, forKey: .conversationId)
+        self.conversationExists = try c.decodeIfPresent(Bool.self, forKey: .conversationExists)
+        self.conversationTitle = try c.decodeIfPresent(String.self, forKey: .conversationTitle)
+        self.runStatus = try c.decodeIfPresent(String.self, forKey: .runStatus)
         self.timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? ""
         self.status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
         self.message = try c.decodeIfPresent(String.self, forKey: .message)

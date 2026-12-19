@@ -397,9 +397,102 @@ public extension ModelProviderKind {
     }
 }
 
+/// 模型选择器行内余量的只读缓存：由首页额度拉取同步当前账号额度，零额外请求。
+@MainActor
+@Observable
+public final class ModelPickerQuotaCache {
+    public static let shared = ModelPickerQuotaCache()
+    public var account: CockpitAccountQuota? = nil
+
+    private init() {}
+
+    private static let claudeOrchestratorTokens = ["claude", "opus", "sonnet", "haiku", "anthropic"]
+
+    private static func usesClaudeQuotaPool(for row: ModelPickerRow) -> Bool {
+        if let explicit = row.variantsOrdered
+            .compactMap({ $0.quotaPool?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+            .first(where: { !$0.isEmpty }) {
+            if explicit == "claude" { return true }
+            if explicit == "gemini" { return false }
+        }
+        let titleLower = row.title.lowercased()
+        if claudeOrchestratorTokens.contains(where: { titleLower.contains($0) }) {
+            return true
+        }
+        for variant in row.variantsOrdered {
+            let idLower = variant.id.lowercased()
+            let rawLower = variant.rawName.lowercased()
+            if ModelDefaultsLogic.isClaude(idLower)
+                || claudeOrchestratorTokens.contains(where: { idLower.contains($0) || rawLower.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func geminiBucket(for row: ModelPickerRow, in acc: CockpitAccountQuota, weekly: Bool) -> CockpitQuotaBucket? {
+        let isArgon = row.title.lowercased().contains("argon")
+            || row.variantsOrdered.contains { $0.id.lowercased().contains("argon") || $0.rawName.lowercased().contains("argon") }
+        if isArgon, let argon = acc.gemini4Argon {
+            return argon
+        }
+        return weekly ? acc.geminiWeekly : (acc.gemini5h ?? acc.geminiWeekly)
+    }
+
+    public func remainingPercent(for row: ModelPickerRow, weekly: Bool) -> Double? {
+        guard let acc = account else { return nil }
+        let bucket: CockpitQuotaBucket?
+        switch row.providerKind {
+        case .claude:
+            bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
+        case .gemini:
+            bucket = Self.geminiBucket(for: row, in: acc, weekly: weekly)
+        case .orchestrator:
+            if Self.usesClaudeQuotaPool(for: row) {
+                bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
+            } else {
+                bucket = Self.geminiBucket(for: row, in: acc, weekly: weekly)
+            }
+        case .other:
+            bucket = nil
+        }
+        guard let pct = bucket?.remainingPercent, pct.isFinite else { return nil }
+        return min(100, max(0, pct))
+    }
+
+    public func remainingPercent(forModelID modelID: String, providerKind: ModelProviderKind, weekly: Bool) -> Double? {
+        guard let acc = account else { return nil }
+        let lower = modelID.lowercased()
+        let bucket: CockpitQuotaBucket?
+        switch providerKind {
+        case .claude:
+            bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
+        case .gemini:
+            if lower.contains("argon"), let argon = acc.gemini4Argon {
+                bucket = argon
+            } else {
+                bucket = weekly ? acc.geminiWeekly : (acc.gemini5h ?? acc.geminiWeekly)
+            }
+        case .orchestrator:
+            if Self.claudeOrchestratorTokens.contains(where: { lower.contains($0) }) {
+                bucket = weekly ? acc.claudeWeekly : (acc.claude5h ?? acc.claudeWeekly)
+            } else if lower.contains("argon"), let argon = acc.gemini4Argon {
+                bucket = argon
+            } else {
+                bucket = weekly ? acc.geminiWeekly : (acc.gemini5h ?? acc.geminiWeekly)
+            }
+        case .other:
+            bucket = nil
+        }
+        guard let pct = bucket?.remainingPercent, pct.isFinite else { return nil }
+        return min(100, max(0, pct))
+    }
+}
+
 public struct ModelSlidePickerOverlay: View {
     @Environment(\.colorScheme) private var colorScheme
     @Bindable var state: ModelSlidePickerState
+    var isRunning: Bool = false
     let onSelectModel: (String) -> Void
 
     @State private var cardShakeOffsetX: CGFloat = 0
@@ -425,6 +518,22 @@ public struct ModelSlidePickerOverlay: View {
                     }
 
                 let rect = state.cardRect
+                if isRunning {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock.arrow.circlepath")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text("运行中 · 切换下轮生效")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(AGPalette.cardBackground(colorScheme)))
+                    .overlay(Capsule().stroke(Color.orange.opacity(0.32), lineWidth: 0.8))
+                    .position(x: rect.midX, y: max(18, rect.minY - 16))
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
                 unifiedPickerCard(size: rect.size)
                     .offset(x: cardShakeOffsetX)
                     .position(x: rect.midX, y: rect.midY)
@@ -1422,9 +1531,12 @@ public struct ModelSwitchChipButton: View {
     let borderColor: Color
     let providerKind: ModelProviderKind
     let activeModelID: String
+    var isAnimating: Bool = false
     @Bindable var pickerState: ModelSlidePickerState
     let onToggle: () -> Void
     let onSelectModel: (String) -> Void
+    var onChipInteracted: (() -> Void)? = nil
+    var onLongPressUsed: (() -> Void)? = nil
 
     @GestureState private var gesturePhase: ModelChipGesturePhase = .inactive
 
@@ -1435,9 +1547,12 @@ public struct ModelSwitchChipButton: View {
         borderColor: Color,
         providerKind: ModelProviderKind,
         activeModelID: String,
+        isAnimating: Bool = false,
         pickerState: ModelSlidePickerState,
         onToggle: @escaping () -> Void,
-        onSelectModel: @escaping (String) -> Void
+        onSelectModel: @escaping (String) -> Void,
+        onChipInteracted: (() -> Void)? = nil,
+        onLongPressUsed: (() -> Void)? = nil
     ) {
         self.displayName = displayName
         self.foregroundColor = foregroundColor
@@ -1445,9 +1560,12 @@ public struct ModelSwitchChipButton: View {
         self.borderColor = borderColor
         self.providerKind = providerKind
         self.activeModelID = activeModelID
+        self.isAnimating = isAnimating
         self.pickerState = pickerState
         self.onToggle = onToggle
         self.onSelectModel = onSelectModel
+        self.onChipInteracted = onChipInteracted
+        self.onLongPressUsed = onLongPressUsed
     }
 
     public var body: some View {
@@ -1485,11 +1603,18 @@ public struct ModelSwitchChipButton: View {
         .animation(.easeOut(duration: 0.12), value: gesturePhase == .pressing)
         .contentShape(Capsule())
         .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .named("chatRoot"))
+            let r = proxy.frame(in: .named("chatRoot"))
+            return CGRect(x: r.origin.x.rounded(), y: r.origin.y.rounded(), width: r.size.width.rounded(), height: r.size.height.rounded())
         } action: { newRect in
-            pickerState.anchorRect = newRect
+            guard pickerState.anchorRect != newRect else { return }
+            DispatchQueue.main.async {
+                if pickerState.anchorRect != newRect {
+                    pickerState.anchorRect = newRect
+                }
+            }
         }
         .onTapGesture {
+            onChipInteracted?()
             if pickerState.isPresented {
                 pickerState.dismiss()
             } else {
@@ -1500,6 +1625,7 @@ public struct ModelSwitchChipButton: View {
         .onChange(of: gesturePhase) { oldPhase, newPhase in
             switch newPhase {
             case .active(let point):
+                onLongPressUsed?()
                 if !pickerState.isPresented {
                     pickerState.open(activeModel: activeModelID, interactive: false)
                 }

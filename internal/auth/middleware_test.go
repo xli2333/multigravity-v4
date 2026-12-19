@@ -106,13 +106,25 @@ func TestAuthMiddleware_And_Handler(t *testing.T) {
 		t.Fatalf("expected 401 for query token on standard HTTP endpoint, got %d", rr3.Code)
 	}
 
-	// 5b. Access with Query Param on WebSocket Upgrade -> 200 OK (permitted for browser WS)
-	reqWS := httptest.NewRequest(http.MethodGet, "/codeium.cascade.test?auth_token="+pairResp.DeviceToken, nil)
+	// 5b. Spoofed Upgrade: websocket header on non-WS endpoint must be rejected (401),
+	// while genuine WebSocket routes (/gateway/events, /gateway/sidecar-ui/* with Upgrade) succeed.
+	reqSpoofWS := httptest.NewRequest(http.MethodGet, "/codeium.cascade.test?auth_token="+pairResp.DeviceToken, nil)
+	reqSpoofWS.Header.Set("Upgrade", "websocket")
+	rrSpoofWS := httptest.NewRecorder()
+	wrappedRouter.ServeHTTP(rrSpoofWS, reqSpoofWS)
+	if rrSpoofWS.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for query token with spoofed Upgrade header on non-WS route, got %d", rrSpoofWS.Code)
+	}
+
+	mux.HandleFunc("/gateway/events", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	reqWS := httptest.NewRequest(http.MethodGet, "/gateway/events?auth_token="+pairResp.DeviceToken, nil)
 	reqWS.Header.Set("Upgrade", "websocket")
 	rrWS := httptest.NewRecorder()
 	wrappedRouter.ServeHTTP(rrWS, reqWS)
 	if rrWS.Code != http.StatusOK {
-		t.Fatalf("expected 200 for query token on WebSocket upgrade, got %d", rrWS.Code)
+		t.Fatalf("expected 200 for query token on genuine WebSocket route, got %d", rrWS.Code)
 	}
 
 	// 5c. Access with Query Param on /connect-websocket -> 200 OK
@@ -202,6 +214,14 @@ func TestIsWhitelistedPath(t *testing.T) {
 		{"/pwa", true},
 		{"/web/index.html", true},
 		{"/icons/icon.png", true},
+		{"/main.js", true},
+		{"/jetbox.css", true},
+		{"/compiled_tailwind.css", true},
+		{"/prism_bundle.js", true},
+		{"/diff_worker.js", true},
+		{"/audio_processor.js", true},
+		{"/icon.png", true},
+		{"/symbols-icons/file.svg", true},
 		{"/gateway/status", false},
 		{"/healthz", true},
 		{"/readyz", true},
@@ -567,6 +587,48 @@ func TestMaxBytesMiddleware(t *testing.T) {
 	}
 }
 
+func TestMaxBytesMiddlewareFunc(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	handler := MaxBytesMiddlewareFunc(func(r *http.Request) int64 {
+		if r.URL.Path == "/api/v1/attachments" {
+			return 250
+		}
+		return 100
+	}, next)
+
+	// 200 bytes rejected on regular route (>100)
+	req1 := httptest.NewRequest(http.MethodPost, "/api/other", strings.NewReader(strings.Repeat("A", 200)))
+	rr1 := httptest.NewRecorder()
+	handler.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("regular route status = %d, want 413", rr1.Code)
+	}
+
+	// 200 bytes allowed on attachment route (<=250)
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", strings.NewReader(strings.Repeat("A", 200)))
+	rr2 := httptest.NewRecorder()
+	handler.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Errorf("attachment route status = %d, want 200", rr2.Code)
+	}
+
+	// 300 bytes rejected on attachment route (>250)
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", strings.NewReader(strings.Repeat("A", 300)))
+	rr3 := httptest.NewRecorder()
+	handler.ServeHTTP(rr3, req3)
+	if rr3.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized attachment route status = %d, want 413", rr3.Code)
+	}
+}
+
 
 
 
@@ -875,5 +937,463 @@ func TestCookieWSOriginCheckBlocksSiblingSubdomainCSWSH(t *testing.T) {
 	router.ServeHTTP(okRR, okWS)
 	if okRR.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for same-origin cookie WS, got %d", okRR.Code)
+	}
+}
+
+func TestIsWhitelistedPath_DesktopBundleStaticAsset(t *testing.T) {
+	if !IsWhitelistedPath("/gateway/desktop-bundle.js") {
+		t.Fatal("expected /gateway/desktop-bundle.js to be whitelisted for E2EE relay Desktop Web loading")
+	}
+	if IsWhitelistedPath("/gateway/status") {
+		t.Fatal("expected /gateway/status to remain authenticated")
+	}
+	if IsWhitelistedPath("/api/v1/devices/a/b/c") {
+		t.Fatal("expected multi-segment /api/v1/devices/a/b/c NOT to be whitelisted")
+	}
+}
+
+func TestIsWhitelistedRequest_MethodAndPathEnforcement(t *testing.T) {
+	cases := []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		// Static web assets & public probes: GET/HEAD only
+		{http.MethodGet, "/", true},
+		{http.MethodHead, "/", true},
+		{http.MethodPost, "/", false},
+		{http.MethodGet, "/c/abc-123", true},
+		{http.MethodHead, "/c/abc-123", true},
+		{http.MethodGet, "/settings", true},
+		{http.MethodHead, "/settings", true},
+		{http.MethodPost, "/settings", false},
+		{http.MethodGet, "/customizations/plugins/my-plugin", true},
+		{http.MethodPost, "/customizations/plugins/my-plugin", false},
+		{http.MethodGet, "/sidecars/sc-1", true},
+		{http.MethodPost, "/sidecars/sc-1", false},
+		{http.MethodPost, "/c/GetAllCascadeTrajectories", false},
+		{http.MethodPost, "/c/StartCascade", false},
+		{http.MethodPost, "/js/ReadProjects", false},
+		{http.MethodPost, "/web/SearchConversations", false},
+		{http.MethodPost, "/i18n/GetAllCascadeTrajectories", false},
+		{http.MethodPost, "/mgy-i18n/GetAllCascadeTrajectories", false},
+		{http.MethodGet, "/mgy-i18n/en.json", true},
+		{http.MethodGet, "/i18n/en.json", true},
+		{http.MethodGet, "/gateway/desktop-bundle.js", true},
+		{http.MethodHead, "/gateway/desktop-bundle.js", true},
+		{http.MethodPost, "/gateway/desktop-bundle.js", false},
+		{http.MethodGet, "/healthz", true},
+		{http.MethodHead, "/healthz", true},
+		{http.MethodPost, "/healthz", false},
+		{http.MethodGet, "/readyz", true},
+		{http.MethodPost, "/readyz", false},
+		{http.MethodGet, "/api/v1/version", true},
+		{http.MethodPost, "/api/v1/version", false},
+
+		// E2EE transport routes
+		{http.MethodPost, "/api/v1/e2ee/rpc", true},
+		{http.MethodOptions, "/api/v1/e2ee/rpc", true},
+		{http.MethodGet, "/api/v1/e2ee/rpc", false},
+		{http.MethodPost, "/api/v1/e2ee/pair", true},
+		{http.MethodOptions, "/api/v1/e2ee/pair", true},
+		{http.MethodGet, "/api/v1/e2ee/pair", false},
+		{http.MethodGet, "/api/v1/e2ee/ws", true},
+		{http.MethodPost, "/api/v1/e2ee/ws", false},
+
+		// Auth routes
+		{http.MethodPost, "/api/v1/auth/pair", true},
+		{http.MethodGet, "/api/v1/auth/pair", false},
+		{http.MethodPost, "/api/v1/auth/unpair", true},
+		{http.MethodGet, "/api/v1/auth/unpair", false},
+		{http.MethodPost, "/api/v1/auth/logout", true},
+		{http.MethodGet, "/api/v1/auth/logout", false},
+		{http.MethodPost, "/api/v1/auth/session", true},
+		{http.MethodGet, "/api/v1/auth/session", false},
+		{http.MethodPost, "/api/v1/auth/ws-ticket", true},
+		{http.MethodGet, "/api/v1/auth/ws-ticket", false},
+		{http.MethodGet, "/api/v1/auth/endpoints", true},
+		{http.MethodHead, "/api/v1/auth/endpoints", true},
+		{http.MethodPost, "/api/v1/auth/endpoints", false},
+
+		// Device management routes (single-segment tightening + GET/DELETE only)
+		{http.MethodGet, "/api/v1/devices", true},
+		{http.MethodDelete, "/api/v1/devices", true},
+		{http.MethodPost, "/api/v1/devices", false},
+		{http.MethodGet, "/api/v1/devices/", true},
+		{http.MethodDelete, "/api/v1/devices/", true},
+		{http.MethodPost, "/api/v1/devices/", false},
+		{http.MethodDelete, "/api/v1/devices/dev-123", true},
+		{http.MethodDelete, "/api/v1/devices/all", true},
+		{http.MethodGet, "/api/v1/devices/dev-123", false},
+		{http.MethodPost, "/api/v1/devices/GetAllCascadeTrajectories", false},
+		{http.MethodDelete, "/api/v1/devices/a/b", false},
+		{http.MethodPost, "/api/v1/devices/a/b/c", false},
+
+		// Hub registration & pairing routes: POST only
+		{http.MethodPost, "/api/v1/hub/register", true},
+		{http.MethodGet, "/api/v1/hub/register", false},
+		{http.MethodPost, "/api/v1/hub/pair-request", true},
+		{http.MethodGet, "/api/v1/hub/pair-request", false},
+		{http.MethodPost, "/api/v1/hub/pair-confirm", true},
+		{http.MethodGet, "/api/v1/hub/pair-confirm", false},
+		{http.MethodPost, "/api/v1/hub/verify", true},
+		{http.MethodGet, "/api/v1/hub/verify", false},
+	}
+
+	for _, tc := range cases {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		if got := IsWhitelistedRequest(req); got != tc.want {
+			t.Errorf("IsWhitelistedRequest(%s %s) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+	if IsWhitelistedRequest(nil) {
+		t.Error("IsWhitelistedRequest(nil) must return false")
+	}
+}
+
+func TestAuthMiddleware_EffectiveDisabledAttachesAdminLocalContext(t *testing.T) {
+	t.Setenv("AUTH_DISABLED", "1")
+	store, err := NewAuthStore(filepath.Join(t.TempDir(), "auth_store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+
+	var gotDev *PairedDevice
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dev, ok := DeviceFromContext(r.Context())
+		if !ok || dev == nil {
+			http.Error(w, "missing device context", http.StatusInternalServerError)
+			return
+		}
+		gotDev = dev
+		w.WriteHeader(http.StatusOK)
+	})
+	router := AuthMiddlewareWithPolicy(store, next, AuthPolicy{ListenLoopback: true, TunnelEnabled: false})
+
+	// Genuine loopback request gets synthetic admin-local device in context
+	req := httptest.NewRequest(http.MethodGet, "/gateway/status", nil)
+	req.RemoteAddr = "127.0.0.1:54321"
+	req.Host = "127.0.0.1:58900"
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 under effective AUTH_DISABLED loopback, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if gotDev == nil || gotDev.DeviceID != "admin-local" {
+		t.Fatalf("expected synthetic admin-local device in context, got %+v", gotDev)
+	}
+
+	// Proxied request from loopback still requires auth
+	proxReq := httptest.NewRequest(http.MethodGet, "/gateway/status", nil)
+	proxReq.RemoteAddr = "127.0.0.1:54321"
+	proxReq.Host = "127.0.0.1:58900"
+	proxReq.Header.Set("X-Forwarded-For", "203.0.113.10")
+	proxRR := httptest.NewRecorder()
+	router.ServeHTTP(proxRR, proxReq)
+	if proxRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for proxied request under AUTH_DISABLED, got %d", proxRR.Code)
+	}
+}
+
+func TestExtractTokenWithSourceAndCookieWSQueryBypassBlocked(t *testing.T) {
+	store, err := NewAuthStore(filepath.Join(t.TempDir(), "auth_store.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+
+	devToken := "tok_real_device_cookie_ws_12345"
+	if err := store.AddDevice(PairedDevice{
+		DeviceID:   "dev-ws-cswsh",
+		DeviceName: "Web",
+		Platform:   "web",
+		TokenHash:  HashToken(devToken),
+		CreatedAt:  time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Verify ExtractTokenWithSource precedence
+	reqAll := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token=qtok", nil)
+	reqAll.Header.Set("Authorization", "Bearer btok")
+	reqAll.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: "ctok"})
+	if tok, src := ExtractTokenWithSource(reqAll); tok != "btok" || src != TokenSourceBearer {
+		t.Fatalf("Bearer precedence: got (%q, %v), want (btok, TokenSourceBearer)", tok, src)
+	}
+
+	reqCookieAndQuery := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token=junk", nil)
+	reqCookieAndQuery.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: devToken})
+	if tok, src := ExtractTokenWithSource(reqCookieAndQuery); tok != devToken || src != TokenSourceCookie {
+		t.Fatalf("Cookie precedence: got (%q, %v), want (%q, TokenSourceCookie)", tok, src, devToken)
+	}
+
+	reqQueryOnly := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token="+devToken, nil)
+	if tok, src := ExtractTokenWithSource(reqQueryOnly); tok != devToken || src != TokenSourceQuery {
+		t.Fatalf("Query fallback: got (%q, %v), want (%q, TokenSourceQuery)", tok, src, devToken)
+	}
+
+	reqQueryNonWS := httptest.NewRequest(http.MethodGet, "/gateway/status?token="+devToken, nil)
+	if tok, src := ExtractTokenWithSource(reqQueryNonWS); tok != "" || src != TokenSourceNone {
+		t.Fatalf("Query rejected on non-WS: got (%q, %v), want empty", tok, src)
+	}
+
+	router := AuthMiddlewareWithPolicy(store, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), AuthPolicy{TunnelEnabled: true})
+
+	// 2. Attack vector (Finding #14): sibling subdomain sends victim's valid Cookie + dummy ?token=junk
+	//    or ?auth_token=junk -> MUST still be rejected with 403 Forbidden!
+	for _, q := range []string{"token=junk", "auth_token=junk", "token=" + devToken} {
+		evilWS := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?"+q, nil)
+		evilWS.RemoteAddr = "127.0.0.1:40000"
+		evilWS.Host = "victim89.jiuge.space"
+		evilWS.Header.Set("CF-Ray", "testray")
+		evilWS.Header.Set("CF-Connecting-IP", "198.51.100.20")
+		evilWS.Header.Set("Upgrade", "websocket")
+		evilWS.Header.Set("Origin", "https://evil1234.jiuge.space")
+		evilWS.Header.Set("Sec-Fetch-Site", "same-site")
+		evilWS.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: devToken})
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, evilWS)
+		if rr.Code != http.StatusForbidden {
+			t.Fatalf("CSWSH bypass with cookie + ?%s: expected 403 Forbidden, got %d", q, rr.Code)
+		}
+	}
+
+	// 3. Cross-origin cookie WS with no Origin header + ?token=junk -> MUST be 403 Forbidden
+	noOriginWS := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token=junk", nil)
+	noOriginWS.RemoteAddr = "127.0.0.1:40000"
+	noOriginWS.Host = "victim89.jiuge.space"
+	noOriginWS.Header.Set("CF-Ray", "testray")
+	noOriginWS.Header.Set("Upgrade", "websocket")
+	noOriginWS.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: devToken})
+	noOriginRR := httptest.NewRecorder()
+	router.ServeHTTP(noOriginRR, noOriginWS)
+	if noOriginRR.Code != http.StatusForbidden {
+		t.Fatalf("cookie WS missing Origin + ?token=junk: expected 403, got %d", noOriginRR.Code)
+	}
+
+	// 4. Legitimate non-cookie query token WS (e.g. legacy native client without Cookie) still works
+	nativeQueryWS := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token="+devToken, nil)
+	nativeQueryWS.RemoteAddr = "127.0.0.1:40000"
+	nativeQueryWS.Host = "victim89.jiuge.space"
+	nativeQueryWS.Header.Set("CF-Ray", "testray")
+	nativeQueryWS.Header.Set("Upgrade", "websocket")
+	nativeQueryRR := httptest.NewRecorder()
+	router.ServeHTTP(nativeQueryRR, nativeQueryWS)
+	if nativeQueryRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 for non-cookie query token WS, got %d", nativeQueryRR.Code)
+	}
+
+	// 5. Explicit Authorization: Bearer takes precedence over Cookie and bypasses cookie CSRF/CSWSH check
+	bearerWS := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream", nil)
+	bearerWS.RemoteAddr = "127.0.0.1:40000"
+	bearerWS.Host = "victim89.jiuge.space"
+	bearerWS.Header.Set("CF-Ray", "testray")
+	bearerWS.Header.Set("Upgrade", "websocket")
+	bearerWS.Header.Set("Authorization", "Bearer "+devToken)
+	bearerWS.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: "stale-cookie"})
+	bearerRR := httptest.NewRecorder()
+	router.ServeHTTP(bearerRR, bearerWS)
+	if bearerRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Bearer-authenticated WS even when Cookie present, got %d", bearerRR.Code)
+	}
+
+	// 6. Same-origin cookie WS with extra query param still succeeds
+	sameWS := httptest.NewRequest(http.MethodGet, "/gateway/terminal/stream?token=ignored", nil)
+	sameWS.RemoteAddr = "127.0.0.1:40000"
+	sameWS.Host = "victim89.jiuge.space"
+	sameWS.Header.Set("CF-Ray", "testray")
+	sameWS.Header.Set("Upgrade", "websocket")
+	sameWS.Header.Set("Origin", "https://victim89.jiuge.space")
+	sameWS.Header.Set("Sec-Fetch-Site", "same-origin")
+	sameWS.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: devToken})
+	sameRR := httptest.NewRecorder()
+	router.ServeHTTP(sameRR, sameWS)
+	if sameRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin cookie WS, got %d", sameRR.Code)
+	}
+}
+
+func extractCSPDirective(csp, directive string) string {
+	for _, part := range strings.Split(csp, ";") {
+		p := strings.TrimSpace(part)
+		if p == directive || strings.HasPrefix(p, directive+" ") {
+			return p
+		}
+	}
+	return ""
+}
+
+func TestSecurityHeadersMiddleware_RouteScopedCSP(t *testing.T) {
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Simulate inner handlers overriding CSP on raw files / artifacts
+		if r.URL.Path == "/api/v1/files/raw" || r.URL.Path == "/api/v1/files/zip-entry" || strings.HasPrefix(r.URL.Path, "/static/artifacts/") {
+			w.Header().Del("Content-Security-Policy")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	handler := SecurityHeadersMiddleware(next)
+
+	macUA := "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	iphoneUA := "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+	androidUA := "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+	// 1. Strict PWA routes must have script-src 'self' with NO 'unsafe-inline' and NO 'unsafe-eval'
+	strictCases := []struct {
+		name   string
+		target string
+		ua     string
+		cookie string
+	}{
+		{"root_default", "/", "", ""},
+		{"index_html_default", "/index.html", "", ""},
+		{"pair_route", "/pair", macUA, ""},
+		{"pwa_route_desktop_ua", "/pwa", macUA, ""},
+		{"root_iphone_ua", "/", iphoneUA, ""},
+		{"root_android_ua", "/", androidUA, ""},
+		{"root_desktop_ua_view_pwa", "/?view=pwa", macUA, ""},
+		{"root_desktop_ua_pwa_cookie", "/", macUA, "pwa"},
+		{"conversation_mobile_ua", "/c/abc-123", iphoneUA, ""},
+		{"api_version", "/api/v1/version", macUA, ""},
+		{"pwa_static_js", "/js/boot.js", macUA, ""},
+	}
+
+	for _, tc := range strictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.ua != "" {
+				req.Header.Set("User-Agent", tc.ua)
+			}
+			if tc.cookie != "" {
+				req.AddCookie(&http.Cookie{Name: "agy_view_mode", Value: tc.cookie})
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			csp := rr.Header().Get("Content-Security-Policy")
+			if csp != StrictPWACSP {
+				t.Fatalf("CSP = %q, want StrictPWACSP", csp)
+			}
+			scriptSrc := extractCSPDirective(csp, "script-src")
+			if scriptSrc != "script-src 'self'" {
+				t.Errorf("script-src = %q, want %q", scriptSrc, "script-src 'self'")
+			}
+			if strings.Contains(scriptSrc, "unsafe-inline") || strings.Contains(scriptSrc, "unsafe-eval") {
+				t.Errorf("strict route script-src must not allow unsafe-inline or unsafe-eval: %q", scriptSrc)
+			}
+			if styleSrc := extractCSPDirective(csp, "style-src"); !strings.Contains(styleSrc, "'unsafe-inline'") {
+				t.Errorf("style-src must keep 'unsafe-inline' for KaTeX/Mermaid/dynamic CSS vars: %q", styleSrc)
+			}
+			connectSrc := extractCSPDirective(csp, "connect-src")
+			for _, scheme := range []string{"'self'", "https:", "wss:", "http:", "ws:"} {
+				if !strings.Contains(connectSrc, scheme) {
+					t.Errorf("connect-src missing %s for LAN/relay compatibility: %q", scheme, connectSrc)
+				}
+			}
+			if mediaSrc := extractCSPDirective(csp, "media-src"); !strings.Contains(mediaSrc, "blob:") {
+				t.Errorf("media-src missing blob: %q", mediaSrc)
+			}
+			if frameSrc := extractCSPDirective(csp, "frame-src"); !strings.Contains(frameSrc, "'self'") || !strings.Contains(frameSrc, "blob:") {
+				t.Errorf("frame-src must allow 'self' and blob: %q", frameSrc)
+			}
+			if got := rr.Header().Get("X-Frame-Options"); got != "DENY" {
+				t.Errorf("X-Frame-Options = %q, want DENY", got)
+			}
+		})
+	}
+
+	// 2. Desktop Workbench routes must retain Monaco-compatible CSP
+	desktopCases := []struct {
+		name   string
+		target string
+		ua     string
+		cookie string
+	}{
+		{"desktop_explicit", "/desktop", "", ""},
+		{"desktop_mobile_ua", "/desktop", iphoneUA, ""},
+		{"root_view_desktop", "/?view=desktop", iphoneUA, ""},
+		{"root_desktop_cookie", "/", iphoneUA, "desktop"},
+		{"root_mac_ua", "/", macUA, ""},
+		{"desktop_main_js", "/main.js", "", ""},
+		{"desktop_diff_worker", "/diff_worker.js", "", ""},
+		{"desktop_bundle_js", "/gateway/desktop-bundle.js", "", ""},
+	}
+
+	for _, tc := range desktopCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.ua != "" {
+				req.Header.Set("User-Agent", tc.ua)
+			}
+			if tc.cookie != "" {
+				req.AddCookie(&http.Cookie{Name: "agy_view_mode", Value: tc.cookie})
+			}
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			csp := rr.Header().Get("Content-Security-Policy")
+			if csp != DesktopWorkbenchCSP {
+				t.Fatalf("CSP = %q, want DesktopWorkbenchCSP", csp)
+			}
+			scriptSrc := extractCSPDirective(csp, "script-src")
+			if !strings.Contains(scriptSrc, "'unsafe-inline'") || !strings.Contains(scriptSrc, "'unsafe-eval'") {
+				t.Errorf("Desktop Workbench route must preserve Monaco-compatible script-src: %q", scriptSrc)
+			}
+		})
+	}
+
+	// 3. Isolated embed sandbox host gets opaque sandbox CSP + SAMEORIGIN
+	t.Run("embed_sandbox_host", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/js/embed_sandbox.html?v=1", nil)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		if got := rr.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+			t.Errorf("X-Frame-Options = %q, want SAMEORIGIN", got)
+		}
+		csp := rr.Header().Get("Content-Security-Policy")
+		if csp != EmbedSandboxCSP {
+			t.Fatalf("CSP = %q, want EmbedSandboxCSP", csp)
+		}
+		if !strings.Contains(csp, "sandbox allow-scripts;") || !strings.Contains(csp, "connect-src 'none'") || !strings.Contains(csp, "frame-ancestors 'self'") {
+			t.Errorf("unexpected embed sandbox CSP: %q", csp)
+		}
+		scriptSrc := extractCSPDirective(csp, "script-src")
+		if !strings.Contains(scriptSrc, "'wasm-unsafe-eval'") {
+			t.Errorf("EmbedSandboxCSP script-src must allow 'wasm-unsafe-eval' for Wasm MCP Apps: %q", scriptSrc)
+		}
+		if strings.Contains(scriptSrc, "'unsafe-eval'") {
+			t.Errorf("EmbedSandboxCSP script-src must NOT enable JS 'unsafe-eval': %q", scriptSrc)
+		}
+	})
+
+	// 4. Sidecar UI retains SAMEORIGIN + sidecarSameOriginCSP
+	t.Run("sidecar_ui_preserved", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/gateway/sidecar-ui/plugin-a/", nil)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		if got := rr.Header().Get("X-Frame-Options"); got != "SAMEORIGIN" {
+			t.Errorf("X-Frame-Options = %q, want SAMEORIGIN", got)
+		}
+		if csp := rr.Header().Get("Content-Security-Policy"); csp != sidecarSameOriginCSP {
+			t.Errorf("sidecar CSP = %q, want sidecarSameOriginCSP", csp)
+		}
+	})
+
+	// 5. Inner handler custom CSP overrides for raw files / zip-entry / artifacts remain intact
+	for _, p := range []string{"/api/v1/files/raw", "/api/v1/files/zip-entry", "/static/artifacts/cid/report.html"} {
+		t.Run("inner_override_"+p, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, p, nil)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			if got := rr.Header().Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+				t.Errorf("path %s CSP = %q, want inner override", p, got)
+			}
+		})
 	}
 }

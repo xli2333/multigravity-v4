@@ -9,12 +9,17 @@ public struct SubagentDetailSheet: View {
     public let onAskBtw: ((String) -> Void)?
     
     @State private var isStopping: Bool = false
+    @State private var showStopConfirm: Bool = false
     @State private var guidanceText: String = ""
     @State private var isSendingGuidance: Bool = false
     @State private var guidanceFeedback: String? = nil
     @State private var browserState: BrowserSubagentResponse? = nil
+    @State private var decodedBrowserSnapshot: UIImage? = nil
     @State private var isBrowserActionBusy: Bool = false
     @State private var browserFeedback: String? = nil
+    @State private var showBrowserViewer: Bool = false
+    @State private var didCopySessionId: Bool = false
+    @State private var copyResetTask: Task<Void, Never>? = nil
 
     private var isBrowserSubagent: Bool {
         let roleLower = (subagent.role ?? "").lowercased()
@@ -53,13 +58,16 @@ public struct SubagentDetailSheet: View {
                                 .foregroundColor(.primary)
                             
                             HStack(spacing: 6) {
-                                if let tier = subagent.modelTier, !tier.isEmpty {
-                                    Text(tier.uppercased())
+                                if let badge = subagent.modelBadgeText, !badge.isEmpty {
+                                    let lower = (subagent.runtimeModel ?? subagent.modelTier ?? "").lowercased()
+                                    let isHighTier = lower.contains("pro") || lower.contains("neon") || lower.contains("opus") || lower.contains("carbon")
+                                    Text(badge)
                                         .font(.system(size: 10.5, weight: .bold, design: .monospaced))
                                         .foregroundColor(.white)
+                                        .lineLimit(1)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
-                                        .background(tier.lowercased() == "pro" ? Color.purple : Color.blue)
+                                        .background(isHighTier ? Color.indigo : Color.blue)
                                         .clipShape(Capsule())
                                 }
                                 
@@ -90,7 +98,7 @@ public struct SubagentDetailSheet: View {
                     if let prompt = subagent.prompt, !prompt.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             HStack {
-                                Text("分配指令 (Initial Prompt)")
+                                Text("分配指令")
                                     .font(.system(size: 11.5, weight: .bold))
                                     .foregroundColor(.secondary)
                                 Spacer()
@@ -99,7 +107,7 @@ public struct SubagentDetailSheet: View {
                                         dismiss()
                                         onAskBtw(prompt)
                                     } label: {
-                                        Label("旁路快问", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                                        Label("旁路提问", systemImage: "questionmark.bubble")
                                             .font(.system(size: 11.5, weight: .semibold))
                                     }
                                     .buttonStyle(.bordered)
@@ -135,16 +143,55 @@ public struct SubagentDetailSheet: View {
                                     .font(.system(size: 12, design: .monospaced))
                                     .foregroundColor(.primary)
                             }
+                            if let rt = subagent.runtimeModel?.trimmingCharacters(in: .whitespacesAndNewlines), !rt.isEmpty {
+                                Divider()
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("实际模型")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    let suffix = subagent.requestedTierDisplay.map { " (\(String(localized: "请求")): \($0))" } ?? ""
+                                    Text("\(rt)\(suffix)")
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .foregroundColor(.primary)
+                                        .multilineTextAlignment(.trailing)
+                                }
+                            }
                             Divider()
-                            HStack {
-                                Text("会话 ID")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(.secondary)
-                                Spacer()
-                                Text(subagent.conversationId.isEmpty ? String(localized: "未生成") : subagent.conversationId)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(.primary)
-                                    .lineLimit(1)
+                            let trimmedConvId = subagent.conversationId.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if trimmedConvId.isEmpty {
+                                HStack {
+                                    Text("会话 ID")
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.secondary)
+                                    Spacer()
+                                    Text("未生成")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                Button {
+                                    copySubagentSessionId(trimmedConvId)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Text("会话 ID")
+                                            .font(.system(size: 12))
+                                            .foregroundColor(.secondary)
+                                        Spacer(minLength: 8)
+                                        Text(trimmedConvId)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundColor(.primary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Image(systemName: didCopySessionId ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(didCopySessionId ? .green : .secondary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(String(localized: "复制会话 ID"))
                             }
                         }
                         .padding(10)
@@ -214,9 +261,7 @@ public struct SubagentDetailSheet: View {
                                     .lineLimit(2)
                             }
 
-                            if let b64 = browserState?.imageBase64,
-                               let imgData = Data(base64Encoded: b64),
-                               let uiImg = UIImage(data: imgData) {
+                            if let uiImg = decodedBrowserSnapshot {
                                 Image(uiImage: uiImg)
                                     .resizable()
                                     .scaledToFit()
@@ -250,6 +295,20 @@ public struct SubagentDetailSheet: View {
                                 .disabled(isBrowserActionBusy)
                             }
 
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                showBrowserViewer = true
+                            } label: {
+                                Label("实时接管浏览器", systemImage: "hand.tap.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.indigo)
+                            .sheet(isPresented: $showBrowserViewer) {
+                                BrowserViewerSheet(cascadeId: subagent.conversationId)
+                            }
+
                             if let bfb = browserFeedback {
                                 Text(bfb)
                                     .font(.system(size: 11.5))
@@ -264,11 +323,16 @@ public struct SubagentDetailSheet: View {
                     // Stop Subagent Button (if running)
                     if subagent.isRunning && onStopSubagent != nil {
                         Button(action: {
-                            Task {
-                                isStopping = true
-                                await onStopSubagent?(subagent)
-                                isStopping = false
-                                dismiss()
+                            if AppSettings.shared.confirmBeforeStop {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                showStopConfirm = true
+                            } else {
+                                Task {
+                                    isStopping = true
+                                    await onStopSubagent?(subagent)
+                                    isStopping = false
+                                    dismiss()
+                                }
                             }
                         }) {
                             HStack {
@@ -299,9 +363,54 @@ public struct SubagentDetailSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .alert("关停子代理？", isPresented: $showStopConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认停止", role: .destructive) {
+                Task {
+                    isStopping = true
+                    await onStopSubagent?(subagent)
+                    isStopping = false
+                    dismiss()
+                }
+            }
+        } message: {
+            Text("它正在进行的工作会被中断，已完成的内容会保留。")
+        }
         .task {
             if isBrowserSubagent && !subagent.conversationId.isEmpty {
                 await loadBrowserSnapshot()
+            }
+        }
+        .task(id: browserState?.imageBase64) {
+            guard let b64 = browserState?.imageBase64, !b64.isEmpty else {
+                decodedBrowserSnapshot = nil
+                return
+            }
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let imgData = Data(base64Encoded: b64), let raw = UIImage(data: imgData) else {
+                    return nil
+                }
+                return raw.preparingForDisplay() ?? raw
+            }.value
+            guard !Task.isCancelled else { return }
+            decodedBrowserSnapshot = decoded
+        }
+    }
+
+    private func copySubagentSessionId(_ id: String) {
+        UIPasteboard.general.string = id
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        copyResetTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.18)) {
+            didCopySessionId = true
+        }
+        copyResetTask = Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    didCopySessionId = false
+                }
             }
         }
     }

@@ -38,6 +38,7 @@ public struct InteractionCardView: View {
     
     // Expandable card state (default: adaptive height up to ~half chat area, expandable to full chat area without overlapping nav bar)
     @State private var isExpanded: Bool = false
+    @State private var isToolArgsExpanded: Bool = false
     @State private var scrollContentHeight: CGFloat = 0
     @State private var headerHeight: CGFloat = 28
     
@@ -470,16 +471,78 @@ public struct InteractionCardView: View {
             .background(Color(uiColor: .tertiarySystemFill).opacity(0.8))
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         } else if let target = interaction.target, !target.isEmpty {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(target)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .lineLimit(isExpanded ? 8 : 3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            let trimmedArgs = (interaction.toolArguments ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let hideRedundantMcpTarget = interaction.type == "mcp" && !trimmedArgs.isEmpty
+            if !hideRedundantMcpTarget {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(target)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .lineLimit(isExpanded ? 8 : 3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color(uiColor: .tertiarySystemFill))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var toolArgumentsView: some View {
+        let trimmedArgs = (interaction.toolArguments ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArgs.isEmpty && (interaction.type == "mcp" || interaction.type == "elicitation") {
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                        isToolArgsExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "curlybraces")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(AGPalette.violetText(colorScheme))
+                        Text(String(localized: "调用参数"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(AGPalette.textPrimary(colorScheme))
+                        Spacer(minLength: 4)
+                        Text(isToolArgsExpanded ? String(localized: "收起") : String(localized: "展开"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(AGPalette.textSecondary(colorScheme))
+                        Image(systemName: isToolArgsExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(AGPalette.textTertiary(colorScheme))
+                    }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(Color(uiColor: .tertiarySystemFill))
+                    .background(AGPalette.recessedWell(colorScheme))
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                if isToolArgsExpanded {
+                    ScrollView([.vertical, .horizontal], showsIndicators: true) {
+                        Text(trimmedArgs)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(AGPalette.textPrimary(colorScheme))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: isExpanded ? 240 : 130)
+                    .padding(10)
+                    .background(AGPalette.recessedWell(colorScheme))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+                    )
+                }
             }
         }
     }
@@ -735,6 +798,8 @@ public struct InteractionCardView: View {
 
                         targetBoxView
 
+                        toolArgumentsView
+
                         if hasMultipleQuestions, let questions = interaction.questions {
                             VStack(alignment: .leading, spacing: 14) {
                                 ForEach(Array(questions.enumerated()), id: \.offset) { qIdx, q in
@@ -783,6 +848,9 @@ public struct InteractionCardView: View {
                 if height > 0, abs(self.headerHeight - height) > 0.5 {
                     self.headerHeight = height
                 }
+            }
+            .onChange(of: interaction.id) { _, _ in
+                isToolArgsExpanded = false
             }
             .onChange(of: focusedMultiQuestionIndex) { _, newFocus in
                 if newFocus == nil {

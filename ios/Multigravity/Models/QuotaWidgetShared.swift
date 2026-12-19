@@ -1,13 +1,22 @@
 import AppIntents
+import Compression
 import CryptoKit
 import Foundation
 import os
+import Security
 import WidgetKit
 
 // MARK: - Shared Constants
 
 nonisolated public enum QuotaWidgetConstants {
-    public static let appGroupID = "group.com.ghsaimo.antigravity"
+    public static let appGroupID: String = {
+        if let configured = Bundle.main.object(forInfoDictionaryKey: "MGYAppGroupIdentifier") as? String,
+           !configured.isEmpty,
+           !configured.contains("$(") {
+            return configured
+        }
+        return "group.com.ghsaimo.antigravity"
+    }()
     public static let widgetKind = "QuotaStatusWidget"
     public static let agentWidgetKind = "AgentStatusWidget"
     public static let overviewWidgetKind = "WorkOverviewWidget"
@@ -16,10 +25,69 @@ nonisolated public enum QuotaWidgetConstants {
     public static let snapshotFileName = "quota_widget_snapshot.json"
     public static let conversationsSnapshotFileName = "agent_conversations_widget_snapshot.json"
     public static let configFileName = "quota_widget_config.json"
+    public static let liveActivitySummaryVisibilityKey = "antigravity.live_activity_summary_visibility"
+    public static let liveActivitySummaryVisibilityFileName = "live_activity_summary_visibility.txt"
+    public static let liveActivityShowStopButtonKey = "antigravity.live_activity_show_stop_button"
+    public static let liveActivityShowStopButtonFileName = "live_activity_show_stop_button.txt"
+    public static let liveActivityShowApprovalButtonsKey = "antigravity.live_activity_show_approval_buttons"
+    public static let liveActivityShowApprovalButtonsFileName = "live_activity_show_approval_buttons.txt"
+    public static let appThemeModeKey = "antigravity.app_theme_mode"
+    public static let appThemeModeFileName = "app_theme_mode.txt"
 
     public static func cascadeDeepLinkURL(id: String) -> URL {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
         return URL(string: "antigravity://cascade/\(encoded)") ?? conversationsDeepLinkURL
+    }
+}
+
+// MARK: - Live Activity & Dynamic Island Summary Visibility (Device-local)
+
+nonisolated public enum LiveActivitySummaryVisibility: String, CaseIterable, Identifiable, Sendable {
+    case always = "always"
+    case lockScreenHidden = "lock_screen_hidden"
+    case never = "never"
+
+    public var id: String { rawValue }
+
+    /// Parses stored preference values, smoothly migrating legacy Build 62 `"when_unlocked"` to `.lockScreenHidden`.
+    public static func fromStored(_ raw: String?) -> LiveActivitySummaryVisibility? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        if let direct = LiveActivitySummaryVisibility(rawValue: trimmed) {
+            return direct
+        }
+        if trimmed == "when_unlocked" {
+            return .lockScreenHidden
+        }
+        return nil
+    }
+
+    public var hidesLockScreenDetails: Bool {
+        self == .lockScreenHidden || self == .never
+    }
+
+    public var hidesDynamicIslandDetails: Bool {
+        self == .never
+    }
+}
+
+// MARK: - Live Activity Appearance Preference (Mirrors App themeMode: system / light / dark)
+
+nonisolated public enum LiveActivityAppearancePreference: String, CaseIterable, Sendable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    public static func fromStored(_ raw: String?) -> LiveActivityAppearancePreference? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if trimmed == "nord" {
+            return .dark
+        }
+        return LiveActivityAppearancePreference(rawValue: trimmed)
     }
 }
 
@@ -441,6 +509,7 @@ nonisolated public struct AgentWidgetConversationItem: Codable, Hashable, Identi
     public let id: String
     public let title: String
     public let workspaceName: String
+    public let isScheduledTask: Bool
     public let status: AgentWidgetConversationStatus
     public let stepCount: Int
     public let lastModified: Date?
@@ -452,6 +521,7 @@ nonisolated public struct AgentWidgetConversationItem: Codable, Hashable, Identi
         id: String,
         title: String,
         workspaceName: String,
+        isScheduledTask: Bool = false,
         status: AgentWidgetConversationStatus,
         stepCount: Int,
         lastModified: Date?,
@@ -462,12 +532,31 @@ nonisolated public struct AgentWidgetConversationItem: Codable, Hashable, Identi
         self.id = id
         self.title = title
         self.workspaceName = workspaceName
+        self.isScheduledTask = isScheduledTask
         self.status = status
         self.stepCount = stepCount
         self.lastModified = lastModified
         self.isUnread = isUnread
         self.hasRunningTasks = hasRunningTasks
         self.isPinned = isPinned
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, workspaceName, isScheduledTask, status, stepCount, lastModified, isUnread, hasRunningTasks, isPinned
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        workspaceName = try c.decode(String.self, forKey: .workspaceName)
+        isScheduledTask = try c.decodeIfPresent(Bool.self, forKey: .isScheduledTask) ?? false
+        status = try c.decode(AgentWidgetConversationStatus.self, forKey: .status)
+        stepCount = try c.decode(Int.self, forKey: .stepCount)
+        lastModified = try c.decodeIfPresent(Date.self, forKey: .lastModified)
+        isUnread = try c.decode(Bool.self, forKey: .isUnread)
+        hasRunningTasks = try c.decode(Bool.self, forKey: .hasRunningTasks)
+        isPinned = try c.decode(Bool.self, forKey: .isPinned)
     }
 
     public var isWorking: Bool {
@@ -543,6 +632,7 @@ nonisolated public struct AgentConversationsWidgetSnapshot: Codable, Hashable, S
             if lhs.id != rhs.id
                 || lhs.title != rhs.title
                 || lhs.workspaceName != rhs.workspaceName
+                || lhs.isScheduledTask != rhs.isScheduledTask
                 || lhs.status != rhs.status
                 || lhs.isUnread != rhs.isUnread
                 || lhs.hasRunningTasks != rhs.hasRunningTasks {
@@ -628,6 +718,10 @@ nonisolated public struct QuotaWidgetEndpointConfig: Codable, Sendable {
     public let deviceToken: String?
     public let deviceID: String?
     public let e2eeKeyB64: String?
+    public let e2eeRequiredHosts: [String]
+    public let cfAccessOrigin: String?
+    public let cfAccessClientId: String?
+    public let cfAccessClientSecret: String?
     public let preferClaude: Bool
     public let selectedBucketRaw: String?
     public let paceCursorEnabled: Bool
@@ -641,6 +735,10 @@ nonisolated public struct QuotaWidgetEndpointConfig: Codable, Sendable {
         deviceToken: String?,
         deviceID: String? = nil,
         e2eeKeyB64: String? = nil,
+        e2eeRequiredHosts: [String] = [],
+        cfAccessOrigin: String? = nil,
+        cfAccessClientId: String? = nil,
+        cfAccessClientSecret: String? = nil,
         preferClaude: Bool,
         selectedBucketRaw: String? = nil,
         paceCursorEnabled: Bool = true,
@@ -653,6 +751,10 @@ nonisolated public struct QuotaWidgetEndpointConfig: Codable, Sendable {
         self.deviceToken = deviceToken
         self.deviceID = deviceID
         self.e2eeKeyB64 = e2eeKeyB64
+        self.e2eeRequiredHosts = e2eeRequiredHosts
+        self.cfAccessOrigin = cfAccessOrigin
+        self.cfAccessClientId = cfAccessClientId
+        self.cfAccessClientSecret = cfAccessClientSecret
         self.preferClaude = preferClaude
         self.selectedBucketRaw = selectedBucketRaw
         self.paceCursorEnabled = paceCursorEnabled
@@ -663,7 +765,9 @@ nonisolated public struct QuotaWidgetEndpointConfig: Codable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case candidateBaseURLs, deviceToken, deviceID, e2eeKeyB64, preferClaude
+        case candidateBaseURLs, deviceToken, deviceID, e2eeKeyB64, e2eeRequiredHosts
+        case cfAccessOrigin, cfAccessClientId, cfAccessClientSecret
+        case preferClaude
         case selectedBucketRaw, paceCursorEnabled, isEmailMasked
         case isDemoMode, isPaired, updatedAt
     }
@@ -674,6 +778,10 @@ nonisolated public struct QuotaWidgetEndpointConfig: Codable, Sendable {
         deviceToken = try c.decodeIfPresent(String.self, forKey: .deviceToken)
         deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID)
         e2eeKeyB64 = try c.decodeIfPresent(String.self, forKey: .e2eeKeyB64)
+        e2eeRequiredHosts = try c.decodeIfPresent([String].self, forKey: .e2eeRequiredHosts) ?? []
+        cfAccessOrigin = try c.decodeIfPresent(String.self, forKey: .cfAccessOrigin)
+        cfAccessClientId = try c.decodeIfPresent(String.self, forKey: .cfAccessClientId)
+        cfAccessClientSecret = try c.decodeIfPresent(String.self, forKey: .cfAccessClientSecret)
         preferClaude = try c.decodeIfPresent(Bool.self, forKey: .preferClaude) ?? false
         selectedBucketRaw = try c.decodeIfPresent(String.self, forKey: .selectedBucketRaw)
         paceCursorEnabled = try c.decodeIfPresent(Bool.self, forKey: .paceCursorEnabled) ?? true
@@ -761,6 +869,10 @@ nonisolated private struct TrajectoryWireSummary: Decodable, Sendable {
     let notFullyIdle: Bool?
     let backgroundTaskCount: Int?
     let workspaceName: String?
+    let isScheduledTask: Bool?
+    let resolvedStatus: String?
+    let isWorking: Bool?
+    let isUnread: Bool?
 
     var isSubagent: Bool {
         if let parent = parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !parent.isEmpty {
@@ -793,6 +905,7 @@ nonisolated private struct TrajectoryWireWorkspace: Decodable, Sendable {
 
 nonisolated private struct TrajectoryWireAnnotations: Decodable, Sendable {
     let title: String?
+    let lastUserViewTime: String?
     let markedAsUnread: Bool?
     let archived: Bool?
     let pinned: Bool?
@@ -882,7 +995,7 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         // 3. Derived `group.<baseBundleID>` fallback for signers that map bundle ID -> group.<bundleID>
         if var bundleID = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
            !bundleID.isEmpty {
-            let extSuffixes = [".ActivityExtension", ".watchkitapp.widgets", ".watchkitapp", ".widgets"]
+            let extSuffixes = [".ActivityExtension", ".ShareExtension", ".watchkitapp.widgets", ".watchkitapp", ".widgets"]
             for suffix in extSuffixes where bundleID.hasSuffix(suffix) {
                 bundleID = String(bundleID.dropLast(suffix.count))
                 break
@@ -917,6 +1030,10 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         }
     }
 
+    private var sharedDefaultsSuiteName: String {
+        activeAppGroupID ?? QuotaWidgetConstants.appGroupID
+    }
+
     private var containerURL: URL? {
         resolveContainerEntry().url
     }
@@ -931,6 +1048,22 @@ nonisolated public final class QuotaWidgetStore: Sendable {
 
     private var configURL: URL? {
         containerURL?.appendingPathComponent(QuotaWidgetConstants.configFileName)
+    }
+
+    private var liveActivitySummaryVisibilityURL: URL? {
+        containerURL?.appendingPathComponent(QuotaWidgetConstants.liveActivitySummaryVisibilityFileName)
+    }
+
+    private var liveActivityShowStopButtonURL: URL? {
+        containerURL?.appendingPathComponent(QuotaWidgetConstants.liveActivityShowStopButtonFileName)
+    }
+
+    private var liveActivityShowApprovalButtonsURL: URL? {
+        containerURL?.appendingPathComponent(QuotaWidgetConstants.liveActivityShowApprovalButtonsFileName)
+    }
+
+    private var appThemeModeURL: URL? {
+        containerURL?.appendingPathComponent(QuotaWidgetConstants.appThemeModeFileName)
     }
 
     // MARK: Quota Snapshot Persistence
@@ -1021,39 +1154,288 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         }
     }
 
+    // MARK: Live Activity Summary Visibility Persistence (Device-local, survives unpair)
+
+    public func loadLiveActivitySummaryVisibility() -> LiveActivitySummaryVisibility {
+        if let url = liveActivitySummaryVisibilityURL,
+           let raw = try? String(contentsOf: url, encoding: .utf8),
+           let parsed = LiveActivitySummaryVisibility.fromStored(raw) {
+            return parsed
+        }
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName),
+           let raw = sharedDefaults.string(forKey: QuotaWidgetConstants.liveActivitySummaryVisibilityKey),
+           let parsed = LiveActivitySummaryVisibility.fromStored(raw) {
+            return parsed
+        }
+        return .always
+    }
+
+    public func saveLiveActivitySummaryVisibility(_ visibility: LiveActivitySummaryVisibility) {
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName) {
+            sharedDefaults.set(visibility.rawValue, forKey: QuotaWidgetConstants.liveActivitySummaryVisibilityKey)
+        }
+        if let url = liveActivitySummaryVisibilityURL,
+           let data = visibility.rawValue.data(using: .utf8) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            Self.markExcludedFromBackup(url)
+        }
+    }
+
+    // MARK: Live Activity Interactive Action Button Preferences (Device-local, survives unpair)
+
+    private static func parseStoredBool(_ raw: String?) -> Bool? {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes":
+            return true
+        case "0", "false", "no":
+            return false
+        default:
+            return nil
+        }
+    }
+
+    public func loadLiveActivityShowStopButton() -> Bool {
+        if let url = liveActivityShowStopButtonURL,
+           let raw = try? String(contentsOf: url, encoding: .utf8),
+           let parsed = Self.parseStoredBool(raw) {
+            return parsed
+        }
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName),
+           let saved = sharedDefaults.object(forKey: QuotaWidgetConstants.liveActivityShowStopButtonKey) as? Bool {
+            return saved
+        }
+        return true
+    }
+
+    public func saveLiveActivityShowStopButton(_ enabled: Bool) {
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName) {
+            sharedDefaults.set(enabled, forKey: QuotaWidgetConstants.liveActivityShowStopButtonKey)
+        }
+        if let url = liveActivityShowStopButtonURL,
+           let data = (enabled ? "1" : "0").data(using: .utf8) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            Self.markExcludedFromBackup(url)
+        }
+    }
+
+    public func loadLiveActivityShowApprovalButtons() -> Bool {
+        if let url = liveActivityShowApprovalButtonsURL,
+           let raw = try? String(contentsOf: url, encoding: .utf8),
+           let parsed = Self.parseStoredBool(raw) {
+            return parsed
+        }
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName),
+           let saved = sharedDefaults.object(forKey: QuotaWidgetConstants.liveActivityShowApprovalButtonsKey) as? Bool {
+            return saved
+        }
+        return true
+    }
+
+    public func saveLiveActivityShowApprovalButtons(_ enabled: Bool) {
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName) {
+            sharedDefaults.set(enabled, forKey: QuotaWidgetConstants.liveActivityShowApprovalButtonsKey)
+        }
+        if let url = liveActivityShowApprovalButtonsURL,
+           let data = (enabled ? "1" : "0").data(using: .utf8) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            Self.markExcludedFromBackup(url)
+        }
+    }
+
+    // MARK: App Appearance / Theme Mode Persistence (Device-local, survives unpair)
+
+    public func loadAppThemeMode() -> LiveActivityAppearancePreference {
+        if let url = appThemeModeURL,
+           let raw = try? String(contentsOf: url, encoding: .utf8),
+           let parsed = LiveActivityAppearancePreference.fromStored(raw) {
+            return parsed
+        }
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName),
+           let raw = sharedDefaults.string(forKey: QuotaWidgetConstants.appThemeModeKey),
+           let parsed = LiveActivityAppearancePreference.fromStored(raw) {
+            return parsed
+        }
+        return .system
+    }
+
+    public func saveAppThemeMode(_ mode: LiveActivityAppearancePreference) {
+        if let sharedDefaults = UserDefaults(suiteName: sharedDefaultsSuiteName) {
+            sharedDefaults.set(mode.rawValue, forKey: QuotaWidgetConstants.appThemeModeKey)
+        }
+        if let url = appThemeModeURL,
+           let data = mode.rawValue.data(using: .utf8) {
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            Self.markExcludedFromBackup(url)
+        }
+    }
+
+    public func saveAppThemeMode(rawValue: String) {
+        saveAppThemeMode(LiveActivityAppearancePreference.fromStored(rawValue) ?? .system)
+    }
+
     public func reloadWidgetTimelines() {
         WidgetCenter.shared.reloadTimelines(ofKind: QuotaWidgetConstants.widgetKind)
         WidgetCenter.shared.reloadTimelines(ofKind: QuotaWidgetConstants.agentWidgetKind)
         WidgetCenter.shared.reloadTimelines(ofKind: QuotaWidgetConstants.overviewWidgetKind)
     }
 
+    private nonisolated struct ResetDateFormatters: @unchecked Sendable {
+        let frac: ISO8601DateFormatter
+        let std: ISO8601DateFormatter
+        let fallback: DateFormatter
+
+        init() {
+            let fFrac = ISO8601DateFormatter()
+            fFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.frac = fFrac
+
+            let fStd = ISO8601DateFormatter()
+            fStd.formatOptions = [.withInternetDateTime]
+            self.std = fStd
+
+            let df = DateFormatter()
+            df.locale = Locale(identifier: "en_US_POSIX")
+            df.timeZone = TimeZone(secondsFromGMT: 0)
+            df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+            self.fallback = df
+        }
+    }
+
+    private static let resetDateFormattersLock = OSAllocatedUnfairLock(initialState: ResetDateFormatters())
+
     /// Parses gateway ISO8601 timestamps into a `Date` for native WidgetKit ticking countdowns.
     public static func parseResetDate(_ raw: String?) -> Date? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        let fmtFrac = ISO8601DateFormatter()
-        fmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fmtFrac.date(from: trimmed) {
-            return d
+        return resetDateFormattersLock.withLock { fmts in
+            if let d = fmts.frac.date(from: trimmed) {
+                return d
+            }
+            if let d = fmts.std.date(from: trimmed) {
+                return d
+            }
+            let clean = trimmed.components(separatedBy: ".").first ?? trimmed
+            return fmts.fallback.date(from: clean)
         }
-        let fmtStd = ISO8601DateFormatter()
-        fmtStd.formatOptions = [.withInternetDateTime]
-        if let d = fmtStd.date(from: trimmed) {
-            return d
-        }
-        let clean = trimmed.components(separatedBy: ".").first ?? trimmed
-        let df = DateFormatter()
-        df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(secondsFromGMT: 0)
-        df.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return df.date(from: clean)
     }
 
     // MARK: Background Network Fetchers (Widget Extension)
 
     /// Max raw response size (2.5 MB) decoded inside `ActivityExtension` to stay safely below iOS's ~30 MB Jetsam ceiling.
     private static let maxExtensionPayloadBytes = 2_500_000
+
+    private static func isLocalOrPrivateWidgetHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        guard !host.isEmpty else { return false }
+        if host == "localhost" || host == "::1" || host.hasSuffix(".local") || host.hasSuffix(".internal") || host.hasSuffix(".ts.net") {
+            return true
+        }
+        let parts = host.split(separator: ".")
+        if parts.count == 4 {
+            let octets = parts.compactMap { UInt8($0) }
+            if octets.count == 4 {
+                let (a, b) = (octets[0], octets[1])
+                if a == 10 || a == 127 { return true }
+                if a == 172 && (16...31).contains(b) { return true }
+                if a == 192 && b == 168 { return true }
+                if a == 100 && (64...127).contains(b) { return true }
+                if a == 169 && b == 254 { return true }
+            }
+        }
+        if host.contains(":") {
+            let lower = host.lowercased()
+            if lower.hasPrefix("fc") || lower.hasPrefix("fd") || lower.hasPrefix("fe80:") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func inflateRawBounded(_ data: Data, maxBytes: Int) -> Data? {
+        guard !data.isEmpty else { return Data() }
+        guard maxBytes > 0 else { return nil }
+        let dummy = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        dummy.initialize(to: 0)
+        defer { dummy.deallocate() }
+        var stream = compression_stream(
+            dst_ptr: dummy,
+            dst_size: 0,
+            src_ptr: UnsafePointer(dummy),
+            src_size: 0,
+            state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return nil
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        let chunkSize = 32 * 1024
+        var dstBuffer = [UInt8](repeating: 0, count: chunkSize)
+        var output = Data()
+        output.reserveCapacity(min(data.count * 2, min(maxBytes, 128 * 1024)))
+
+        let ok: Bool = data.withUnsafeBytes { rawSrc in
+            guard let srcBase = rawSrc.bindMemory(to: UInt8.self).baseAddress else { return false }
+            stream.src_ptr = srcBase
+            stream.src_size = rawSrc.count
+            while true {
+                let status: compression_status = dstBuffer.withUnsafeMutableBufferPointer { dstBuf in
+                    stream.dst_ptr = dstBuf.baseAddress!
+                    stream.dst_size = dstBuf.count
+                    return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                }
+                let produced = chunkSize - stream.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxBytes {
+                        return false
+                    }
+                    output.append(dstBuffer, count: produced)
+                }
+                switch status {
+                case COMPRESSION_STATUS_END:
+                    return true
+                case COMPRESSION_STATUS_OK:
+                    if produced == 0 && stream.src_size == 0 {
+                        return false
+                    }
+                default:
+                    return false
+                }
+            }
+        }
+        return ok ? output : nil
+    }
+
+    private nonisolated final class WidgetRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let origURL = task.originalRequest?.url ?? response.url,
+                  let nextURL = request.url,
+                  let s1 = origURL.scheme?.lowercased(),
+                  let s2 = nextURL.scheme?.lowercased(),
+                  s1 == s2,
+                  let h1 = origURL.host?.lowercased(),
+                  let h2 = nextURL.host?.lowercased(),
+                  !h1.isEmpty, h1 == h2,
+                  nextURL.user == nil,
+                  nextURL.password == nil else {
+                completionHandler(nil)
+                return
+            }
+            let defaultPort = (s1 == "https") ? 443 : 80
+            guard (origURL.port ?? defaultPort) == (nextURL.port ?? defaultPort) else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
 
     private static func decodeBase64Flexible(_ raw: String) -> Data? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1065,31 +1447,8 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         return Data(base64Encoded: s)
     }
 
-    private static func isLocalOrPrivateHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        if lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower.hasSuffix(".local") {
-            return true
-        }
-        if lower.hasPrefix("10.") || lower.hasPrefix("192.168.") || lower.hasPrefix("169.254.") {
-            return true
-        }
-        if lower.hasPrefix("172.") {
-            let parts = lower.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (16...31).contains(second) {
-                return true
-            }
-        }
-        if lower.hasPrefix("100.") {
-            let parts = lower.split(separator: ".")
-            if parts.count >= 2, let second = Int(parts[1]), (64...127).contains(second) {
-                return true
-            }
-        }
-        return false
-    }
-
     /// Executes a widget HTTP request, automatically encrypting via `POST /api/v1/e2ee/rpc` when
-    /// talking to a public HTTPS tunnel/relay host (or retrying encrypted if the gateway replies HTTP 426).
+    /// talking to a `r-*` relay host (or retrying encrypted if the gateway replies HTTP 426).
     private static func sendWidgetRequest(
         session: URLSession,
         baseURL: URL,
@@ -1099,7 +1458,29 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         body: Data?,
         config: QuotaWidgetEndpointConfig
     ) async -> Data? {
-        let host = (baseURL.host ?? "").lowercased()
+        let scheme = baseURL.scheme?.lowercased() ?? ""
+        let host = (baseURL.host ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        let isPrivateHost = isLocalOrPrivateWidgetHost(host)
+        guard !host.isEmpty,
+              baseURL.user == nil,
+              baseURL.password == nil,
+              (scheme == "https" || (scheme == "http" && isPrivateHost)) else {
+            return nil
+        }
+        let cfAccessPair: (clientId: String, clientSecret: String)? = {
+            guard scheme == "https", !isPrivateHost,
+                  let allowedOrigin = config.cfAccessOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !allowedOrigin.isEmpty,
+                  let cid = config.cfAccessClientId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cid.isEmpty,
+                  let csec = config.cfAccessClientSecret?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !csec.isEmpty else {
+                return nil
+            }
+            let currentOrigin = "https://\(host):\(baseURL.port ?? 443)"
+            return currentOrigin == allowedOrigin ? (cid, csec) : nil
+        }()
+
         let hasE2EE: (deviceID: String, key: Data)? = {
             guard let devID = config.deviceID?.trimmingCharacters(in: .whitespacesAndNewlines), !devID.isEmpty,
                   let keyB64 = config.e2eeKeyB64,
@@ -1109,12 +1490,22 @@ nonisolated public final class QuotaWidgetStore: Sendable {
             return (devID, rawKey)
         }()
 
+        func generateWidgetRequestID() -> String {
+            var bytes = [UInt8](repeating: 0, count: 16)
+            if SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess {
+                return bytes.map { String(format: "%02x", $0) }.joined()
+            }
+            return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+
         func sendEncrypted(deviceID: String, key: Data) async -> (data: Data?, outerStatus: Int?) {
             struct InnerReq: Encodable {
                 let m: String
                 let p: String
                 let h: [String: String]?
                 let b: String?
+                let ts: Int64
+                let id: String
             }
             struct InnerResp: Decodable {
                 let s: Int
@@ -1125,7 +1516,9 @@ nonisolated public final class QuotaWidgetStore: Sendable {
                 m: method,
                 p: normalizedPath,
                 h: headers.isEmpty ? nil : headers,
-                b: body.flatMap { $0.isEmpty ? nil : $0.base64EncodedString() }
+                b: body.flatMap { $0.isEmpty ? nil : $0.base64EncodedString() },
+                ts: Int64((Date().timeIntervalSince1970 * 1000.0).rounded()),
+                id: generateWidgetRequestID()
             )
             guard let plain = try? JSONEncoder().encode(inner),
                   let sealed = try? AES.GCM.seal(
@@ -1143,6 +1536,10 @@ nonisolated public final class QuotaWidgetStore: Sendable {
             req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             req.setValue(deviceID, forHTTPHeaderField: "X-Mgy-E2EE-Device")
             req.setValue("bin2,flate", forHTTPHeaderField: "X-Mgy-E2EE-Enc")
+            if let cf = cfAccessPair {
+                req.setValue(cf.clientId, forHTTPHeaderField: "CF-Access-Client-Id")
+                req.setValue(cf.clientSecret, forHTTPHeaderField: "CF-Access-Client-Secret")
+            }
             req.httpBody = combined
 
             guard let (encResp, resp) = try? await session.data(for: req),
@@ -1165,7 +1562,7 @@ nonisolated public final class QuotaWidgetStore: Sendable {
             if firstByte == 0x01 || firstByte == 0x02 {
                 let unpacked: Data
                 if firstByte == 0x02 {
-                    guard let inflated = try? (Data(respPlain.dropFirst()) as NSData).decompressed(using: .zlib) as Data else {
+                    guard let inflated = inflateRawBounded(Data(respPlain.dropFirst()), maxBytes: maxExtensionPayloadBytes + 65_536) else {
                         return (nil, http.statusCode)
                     }
                     unpacked = inflated
@@ -1192,14 +1589,25 @@ nonisolated public final class QuotaWidgetStore: Sendable {
             return (data.count <= maxExtensionPayloadBytes ? data : nil, status)
         }
 
+        let requiredHosts = Set(
+            config.e2eeRequiredHosts
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty }
+        )
+        let requiresE2EE = (scheme == "https") && !isPrivateHost && (host.hasPrefix("r-") || requiredHosts.contains(host))
+        if requiresE2EE {
+            guard let creds = hasE2EE else {
+                return nil
+            }
+            return await sendEncrypted(deviceID: creds.deviceID, key: creds.key).data
+        }
         // Prefer direct E2EE on public HTTPS hosts (Cloudflare Tunnel / Relay) to avoid a 426 round-trip.
-        if baseURL.scheme?.lowercased() == "https", !isLocalOrPrivateHost(host), let creds = hasE2EE {
+        if scheme == "https", !isPrivateHost, let creds = hasE2EE {
             let result = await sendEncrypted(deviceID: creds.deviceID, key: creds.key)
             if let data = result.data {
                 return data
             }
-            // Only fall back to plaintext if the remote endpoint does not implement /api/v1/e2ee/rpc.
-            if host.hasPrefix("r-") || (result.outerStatus != 404 && result.outerStatus != 405) {
+            if result.outerStatus != 404 && result.outerStatus != 405 {
                 return nil
             }
         }
@@ -1211,6 +1619,10 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         req.timeoutInterval = 6.0
         for (k, v) in headers {
             req.setValue(v, forHTTPHeaderField: k)
+        }
+        if let cf = cfAccessPair {
+            req.setValue(cf.clientId, forHTTPHeaderField: "CF-Access-Client-Id")
+            req.setValue(cf.clientSecret, forHTTPHeaderField: "CF-Access-Client-Secret")
         }
         req.httpBody = body
 
@@ -1228,8 +1640,7 @@ nonisolated public final class QuotaWidgetStore: Sendable {
     }
 
     /// Lightweight background quota fetch used by WidgetKit timelines inside `ActivityExtension`.
-    /// Races all candidate URLs concurrently with a balanced 8.5s ceiling so mobile cellular / Cloudflare Tunnel
-    /// handshakes succeed reliably without hitting WidgetKit extension limits.
+    /// Races all candidate URLs concurrently with a short 3.2s ceiling so unreachable LAN/tunnel URLs never stall WidgetKit.
     public func fetchLatestQuotaFromGateway() async -> QuotaWidgetSnapshot? {
         guard let config = loadConfig() else {
             return nil
@@ -1248,7 +1659,8 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         sessionConfig.timeoutIntervalForRequest = 6.0
         sessionConfig.timeoutIntervalForResource = 8.5
         sessionConfig.waitsForConnectivity = false
-        let session = URLSession(configuration: sessionConfig)
+        let redirectGuard = WidgetRedirectGuardDelegate()
+        let session = URLSession(configuration: sessionConfig, delegate: redirectGuard, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         let token = config.deviceToken
@@ -1312,7 +1724,8 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         sessionConfig.timeoutIntervalForRequest = 6.0
         sessionConfig.timeoutIntervalForResource = 8.5
         sessionConfig.waitsForConnectivity = false
-        let session = URLSession(configuration: sessionConfig)
+        let redirectGuard = WidgetRedirectGuardDelegate()
+        let session = URLSession(configuration: sessionConfig, delegate: redirectGuard, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
 
         let token = config.deviceToken
@@ -1474,18 +1887,26 @@ nonisolated public final class QuotaWidgetStore: Sendable {
             }
 
             let hasRunningTasks = summary.hasRunningTasks == true
-                || (summary.runningTaskCount ?? 0) > 0
                 || (summary.backgroundTaskCount ?? 0) > 0
                 || summary.notFullyIdle == true
             let hasRunningSubagents = summary.hasRunningSubagents == true
+            let isWorkingSummary = summary.isWorking == true || hasRunningTasks || hasRunningSubagents
 
             let status: AgentWidgetConversationStatus
-            if summary.needsInput == true {
+            if let resolved = summary.resolvedStatus?.uppercased() {
+                switch resolved {
+                case "ACTION": status = .action
+                case "RUNNING": status = .running
+                case "ERROR": status = .error
+                case "IDLE", "CANCELLED": status = .idle
+                default: status = .unknown
+                }
+            } else if summary.needsInput == true {
                 status = .action
+            } else if summary.status == "CASCADE_RUN_STATUS_RUNNING" || isWorkingSummary {
+                status = .running
             } else if summary.hasError == true || summary.status == "CASCADE_RUN_STATUS_ERROR" {
                 status = .error
-            } else if summary.status == "CASCADE_RUN_STATUS_RUNNING" || hasRunningSubagents {
-                status = .running
             } else if summary.status == "CASCADE_RUN_STATUS_IDLE" {
                 status = .idle
             } else {
@@ -1504,13 +1925,24 @@ nonisolated public final class QuotaWidgetStore: Sendable {
                 workspaceName = wsParts.last.map(String.init) ?? "Chat"
             }
 
-            let isUnread = (status != .running && status != .action) && (summary.annotations?.markedAsUnread == true)
+            let modDate = parseResetDate(summary.lastModifiedTime)
+            let isUnread: Bool = {
+                if status == .running || status == .action || status == .error { return false }
+                if let serverUnread = summary.isUnread { return serverUnread }
+                if summary.annotations?.markedAsUnread == true { return true }
+                guard let modDate else { return false }
+                if let viewDate = parseResetDate(summary.annotations?.lastUserViewTime) {
+                    return modDate > viewDate
+                }
+                return (summary.stepCount ?? 0) > 0 && Date().timeIntervalSince(modDate) <= 14.0 * 86400.0
+            }()
 
             mapped.append(
                 AgentWidgetConversationItem(
                     id: id,
                     title: resolvedTitle,
                     workspaceName: workspaceName,
+                    isScheduledTask: summary.isScheduledTask == true,
                     status: status,
                     stepCount: summary.stepCount ?? 0,
                     lastModified: parseResetDate(summary.lastModifiedTime),
@@ -1596,7 +2028,8 @@ nonisolated public final class QuotaWidgetStore: Sendable {
         let hasGemini = gShort != nil || gWeekly != nil
         guard hasClaude || hasGemini else { return }
 
-        let preferClaude = (preferredBucket == .claude5h || preferredBucket == .claudeWeekly)
+        let resolvedKind = acc.resolvedQuotaDisplay(preferred: preferredBucket)?.kind ?? preferredBucket
+        let preferClaude = (resolvedKind == .claude5h || resolvedKind == .claudeWeekly)
         let useClaude = preferClaude ? hasClaude : !hasGemini && hasClaude
         let shortSnap = useClaude ? cShort : gShort
         let weeklySnap = useClaude ? cWeekly : gWeekly
@@ -1640,19 +2073,20 @@ nonisolated public final class QuotaWidgetStore: Sendable {
 
         let mapped: [AgentWidgetConversationItem] = items.compactMap { item in
             let isDraft = item.id.hasPrefix("local_draft_") || item.id.hasPrefix("draft_") || item.draftProject != nil
-            guard !item.isSubagent, !isDraft else { return nil }
+            guard !item.isSubagent, !item.isArchived, !isDraft else { return nil }
             let mappedStatus: AgentWidgetConversationStatus
             switch item.status {
             case .action: mappedStatus = .action
             case .running: mappedStatus = .running
             case .error: mappedStatus = .error
-            case .idle: mappedStatus = .idle
+            case .idle, .cancelled: mappedStatus = .idle
             case .unknown: mappedStatus = .unknown
             }
             return AgentWidgetConversationItem(
                 id: item.id,
                 title: item.title,
                 workspaceName: item.workspaceName,
+                isScheduledTask: item.isScheduledTask,
                 status: mappedStatus,
                 stepCount: item.stepCount,
                 lastModified: item.lastModified,

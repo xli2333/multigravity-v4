@@ -3,20 +3,203 @@ package proxy
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
+	"net/url"
+	"path"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"antigravity-mobile/internal/config"
 )
+
+func isTerminalRPCPath(reqPath string) bool {
+	return strings.HasSuffix(reqPath, "/ListTerminals") ||
+		strings.HasSuffix(reqPath, "/CreateTerminal") ||
+		strings.HasSuffix(reqPath, "/SendTerminalInput") ||
+		strings.HasSuffix(reqPath, "/CloseTerminal") ||
+		strings.HasSuffix(reqPath, "/StreamTerminalOutput")
+}
+
+var allowedUpstreamRPCServicePrefixes = []string{
+	"/exa.language_server_pb.",
+	"/exa.browser_viewer_pb.",
+	"/exa.remoting.",
+	"/product.v1.",
+}
+
+func isAllowedUpstreamRPCPath(reqPath string) bool {
+	if reqPath == "" || strings.Contains(reqPath, "..") || strings.Contains(reqPath, "\\") {
+		return false
+	}
+	if path.Clean(reqPath) != reqPath {
+		return false
+	}
+	for _, prefix := range allowedUpstreamRPCServicePrefixes {
+		if strings.HasPrefix(reqPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTurboAutoExecutionPolicy(val string) bool {
+	execPol := strings.TrimSpace(val)
+	return isTurboOrAutoRunMode(execPol) ||
+		strings.EqualFold(execPol, "CASCADE_COMMANDS_AUTO_EXECUTION_TURBO") ||
+		strings.EqualFold(execPol, "CASCADE_COMMANDS_AUTO_EXECUTION_EAGER") ||
+		strings.EqualFold(execPol, "CASCADE_COMMANDS_AUTO_EXECUTION_AUTO") ||
+		strings.EqualFold(execPol, "EAGER")
+}
+
+func isTurboFileAccessPolicy(val string) bool {
+	filePol := strings.TrimSpace(val)
+	return strings.EqualFold(filePol, "FILE_ACCESS_POLICY_ALLOW") ||
+		strings.EqualFold(filePol, "AGENT_SETTING_POLICY_ALLOW") ||
+		strings.EqualFold(filePol, "ALLOW")
+}
+
+func permissionObjectRequestsTurbo(obj map[string]interface{}) bool {
+	if obj == nil {
+		return false
+	}
+	for _, k := range []string{"preset", "mode", "permissionPreset", "permission_preset"} {
+		val, exists := obj[k]
+		if !exists || val == nil {
+			continue
+		}
+		s, ok := val.(string)
+		if !ok {
+			// Fail closed on numeric proto enum (e.g. 3) or unexpected non-string value.
+			return true
+		}
+		if _, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return true
+		}
+		if isTurboOrAutoRunMode(s) {
+			return true
+		}
+	}
+	for _, k := range []string{"autoExecutionPolicy", "auto_execution_policy"} {
+		val, exists := obj[k]
+		if !exists || val == nil {
+			continue
+		}
+		s, ok := val.(string)
+		if !ok {
+			return true
+		}
+		if _, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return true
+		}
+		if isTurboAutoExecutionPolicy(s) {
+			return true
+		}
+	}
+	for _, k := range []string{"nonWorkspaceFileAccessPolicy", "non_workspace_file_access_policy"} {
+		val, exists := obj[k]
+		if !exists || val == nil {
+			continue
+		}
+		s, ok := val.(string)
+		if !ok {
+			return true
+		}
+		if _, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
+			return true
+		}
+		if isTurboFileAccessPolicy(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func updatePermissionSettingsRequestsTurbo(body []byte) bool {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return false
+	}
+	var root map[string]interface{}
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		// Fail closed on non-JSON (e.g. binary protobuf) or non-object JSON when MGY_DISABLE_TURBO=1.
+		return true
+	}
+	if permissionObjectRequestsTurbo(root) {
+		return true
+	}
+	if rawSettings, exists := root["settings"]; exists && rawSettings != nil {
+		settingsMap, ok := rawSettings.(map[string]interface{})
+		if !ok {
+			return true
+		}
+		if permissionObjectRequestsTurbo(settingsMap) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractJetboxWriteStateUserSettings(body []byte) (map[string]interface{}, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, true
+	}
+	var root map[string]interface{}
+	if err := json.Unmarshal(body, &root); err != nil || root == nil {
+		return nil, false
+	}
+	for _, cfgKey := range []string{"userConfig", "user_config"} {
+		rawCfg, exists := root[cfgKey]
+		if !exists || rawCfg == nil {
+			continue
+		}
+		cfgMap, ok := rawCfg.(map[string]interface{})
+		if !ok {
+			return nil, false
+		}
+		for _, usKey := range []string{"userSettings", "user_settings"} {
+			rawUS, ok := cfgMap[usKey]
+			if !ok || rawUS == nil {
+				continue
+			}
+			usMap, ok := rawUS.(map[string]interface{})
+			if !ok {
+				return nil, false
+			}
+			return usMap, true
+		}
+	}
+	return nil, true
+}
+
+func jetboxWriteStateRequestsTurbo(body []byte) bool {
+	usMap, ok := extractJetboxWriteStateUserSettings(body)
+	if !ok {
+		return true
+	}
+	return permissionObjectRequestsTurbo(usMap)
+}
+
+func jetboxWriteStateTouchesPermissions(body []byte) bool {
+	usMap, ok := extractJetboxWriteStateUserSettings(body)
+	if !ok || len(usMap) == 0 {
+		return false
+	}
+	for _, k := range []string{
+		"permissionPreset", "permission_preset",
+		"autoExecutionPolicy", "auto_execution_policy",
+		"nonWorkspaceFileAccessPolicy", "non_workspace_file_access_policy",
+		"enableTerminalSandbox", "enable_terminal_sandbox",
+	} {
+		if _, exists := usMap[k]; exists {
+			return true
+		}
+	}
+	return false
+}
 
 func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
@@ -35,6 +218,11 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 			slog.Warn(fmt.Sprintf("[RPC] ⚠️ SLOW: %s in %v", r.URL.Path, dur))
 		}
 	}()
+	reqPath := strings.TrimPrefix(r.URL.Path, "/api")
+	if !isAllowedUpstreamRPCPath(reqPath) {
+		http.NotFound(w, r)
+		return
+	}
 	if r.Method == http.MethodPost && !isReadOnlyRPC(r.URL.Path) {
 		// Any non-read RPC may change the cascade list; drop the shared snapshot once it completes.
 		defer p.invalidateAllTrajectories()
@@ -45,27 +233,58 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 	token := p.activeToken
 	p.mu.RUnlock()
 
-	reqPath := strings.TrimPrefix(r.URL.Path, "/api")
 	if verboseRPC {
 		slog.Info(fmt.Sprintf("[Proxy] RPC: %s %s", r.Method, reqPath))
+	}
+	if config.GetDisableTerminal() && isTerminalRPCPath(reqPath) {
+		writeJSONError(w, "terminal access disabled by host policy", http.StatusForbidden)
+		return
+	}
+	if config.GetDisableRemoteUpdate() && strings.HasSuffix(reqPath, "/ApplyUpdate") {
+		writeJSONError(w, "remote update disabled by host policy", http.StatusForbidden)
+		return
+	}
+	if strings.HasSuffix(reqPath, "/UpdatePermissionSettings") {
+		if config.GetDisableTurbo() {
+			if r.Method != http.MethodPost {
+				writeJSONError(w, "turbo mode disabled by host policy", http.StatusForbidden)
+				return
+			}
+			rawBody, cleanup, err := readBodyToPool(r.Body, 64*1024)
+			if err != nil {
+				writeJSONError(w, "failed to read request body", http.StatusBadRequest)
+				return
+			}
+			blocked := updatePermissionSettingsRequestsTurbo(rawBody)
+			bodyCopy := append([]byte(nil), rawBody...)
+			cleanup()
+			if blocked {
+				writeJSONError(w, "turbo mode disabled by host policy", http.StatusForbidden)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+			r.ContentLength = int64(len(bodyCopy))
+		}
+		if r.Method == http.MethodPost {
+			p.noteUserPermissionMutation()
+		}
 	}
 	if strings.HasSuffix(reqPath, "/SearchConversations") && r.Method == http.MethodPost {
 		p.handleSearchConversations(w, r, rp, reqPath)
 		return
 	}
 	if strings.HasSuffix(reqPath, "/GetAllCascadeTrajectories") && r.Method == http.MethodPost {
+		if port == 0 {
+			p.triggerBackgroundRescan()
+		}
 		p.handleGetAllCascadeTrajectories(w, r, port, token)
 		return
 	}
 	if rp == nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		if err := json.NewEncoder(w).Encode(map[string]string{
-			"code":    "unavailable",
-			"message": "Antigravity language_server is not connected",
-		}); err != nil {
-			slog.Warn("[Proxy] handleRpcProxy: failed to encode error response", "err", err)
-		}
+		port, token, rp = p.ensureActiveUpstream(r.Context())
+	}
+	if rp == nil {
+		p.writeUpstreamUnavailable(w)
 		return
 	}
 	if strings.HasSuffix(reqPath, "/SendUserCascadeMessage") && r.Method == http.MethodPost {
@@ -80,10 +299,6 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 		p.handleStartCascadeProxy(w, r, rp, reqPath)
 		return
 	}
-	if strings.HasSuffix(reqPath, "/GetAllCascadeTrajectories") && r.Method == http.MethodPost {
-		p.handleGetAllCascadeTrajectories(w, r, port, token)
-		return
-	}
 	if strings.HasSuffix(reqPath, "/GetCascadeNuxes") && r.Method == http.MethodPost {
 		p.handleGetCascadeNuxes(w, r, rp, reqPath)
 		return
@@ -96,16 +311,22 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 		p.handleGetCascadeTrajectoryRPC(w, r, port, token)
 		return
 	}
-	if (strings.HasSuffix(reqPath, "/UpdateConversationAnnotations") || strings.HasSuffix(reqPath, "/SetCascadeTrajectoryMetadata")) && r.Method == http.MethodPost {
-		p.handleUpdateConversationAnnotations(w, r, rp, reqPath)
-		return
+	if strings.HasSuffix(reqPath, "/UpdateConversationAnnotations") || strings.HasSuffix(reqPath, "/SetCascadeTrajectoryMetadata") {
+		if r.Method == http.MethodPost {
+			p.handleUpdateConversationAnnotations(w, r, rp, reqPath)
+			return
+		}
+		if config.GetDisableTurbo() {
+			writeJSONError(w, "turbo mode disabled by host policy", http.StatusForbidden)
+			return
+		}
 	}
 	if strings.HasSuffix(reqPath, "/DeleteCascadeTrajectory") && r.Method == http.MethodPost {
 		p.handleDeleteCascadeTrajectory(w, r, rp, reqPath)
 		return
 	}
 	if strings.HasSuffix(reqPath, "/DeleteAgentMessage") && r.Method == http.MethodPost {
-		p.handleDeleteAgentMessage(w, r, rp, reqPath)
+		p.handleDeleteAgentMessage(w, r, rp, reqPath, port, token)
 		return
 	}
 	if strings.HasSuffix(reqPath, "/ReadProjects") && r.Method == http.MethodPost {
@@ -120,12 +341,36 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 	// Clone the request to avoid mutating the original before forwarding
 	fwdReq := r.Clone(r.Context())
 	fwdReq.URL.Path = reqPath
+	fwdReq.URL.RawPath = ""
 	rp.ServeHTTP(w, fwdReq)
 }
 
-// handleGetCascadeNuxes proxies GetCascadeNuxes with a 60s gateway-level cache.
+// copyHeadersCloned copies header entries into dst with freshly allocated []string slices
+// so downstream middleware (e.g. GzipHandler adding Vary) can never race on cached http.Header slices.
+func copyHeadersCloned(dst, src http.Header) {
+	for k, v := range src {
+		dst[k] = append([]string(nil), v...)
+	}
+}
+
+func cloneCachedRPCRequest(r *http.Request, reqPath string, reqBody []byte) (*http.Request, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+	fwdReq := r.Clone(ctx)
+	fwdReq.URL.Path = reqPath
+	fwdReq.URL.RawPath = ""
+	if len(reqBody) > 0 {
+		fwdReq.Body = io.NopCloser(bytes.NewReader(reqBody))
+		fwdReq.ContentLength = int64(len(reqBody))
+	} else {
+		fwdReq.Body = http.NoBody
+		fwdReq.ContentLength = 0
+	}
+	return fwdReq, cancel
+}
+
+// handleGetCascadeNuxes proxies GetCascadeNuxes with a 60s gateway-level cache + singleflight.
 // The upstream language_server takes 300-900ms to respond; NUX data is nearly static
-// and caching it eliminates the stall on every desktop workbench initialization.
+// and caching + coalescing eliminates thundering herds on desktop workbench initialization.
 func (p *Proxy) handleGetCascadeNuxes(w http.ResponseWriter, r *http.Request, rp http.Handler, reqPath string) {
 	// Fast path: return cached response if still fresh
 	p.nuxCacheMu.RLock()
@@ -135,39 +380,93 @@ func (p *Proxy) handleGetCascadeNuxes(w http.ResponseWriter, r *http.Request, rp
 	p.nuxCacheMu.RUnlock()
 
 	if len(body) > 0 && time.Since(cachedAt) < nuxCacheTTL {
-		for k, v := range headers {
-			w.Header()[k] = v
-		}
+		copyHeadersCloned(w.Header(), headers)
 		w.Header().Set("X-Gateway-Cache", "HIT")
 		w.WriteHeader(http.StatusOK)
-		w.Write(body)
+		_, _ = w.Write(body)
 		return
 	}
 
-	// Slow path: fetch from upstream and cache the result
-	rec := newBufferedResponseWriter()
-	defer rec.release()
+	var reqBody []byte
+	if r.Body != nil {
+		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	}
 
-	fwdReq := r.Clone(r.Context())
-	fwdReq.URL.Path = reqPath
-	rp.ServeHTTP(rec, fwdReq)
+	// Snapshot leader request metadata synchronously BEFORE entering doCtx so the detached
+	// singleflight goroutine never reads/clones *http.Request concurrently with net/http finishing it.
+	reqMethod := r.Method
+	reqHost := r.Host
+	reqHeaders := r.Header.Clone()
+	var reqURLCopy url.URL
+	if r.URL != nil {
+		reqURLCopy = *r.URL
+	}
+	reqURLCopy.Path = reqPath
+	reqURLCopy.RawPath = ""
 
-	if rec.statusCode == http.StatusOK && rec.body.Len() > 0 {
+	flightKey := reqPath
+	res, err := p.nuxFlights.doCtx(r.Context(), flightKey, func() (cachedRPCResponse, error) {
+		p.nuxCacheMu.RLock()
+		curBody := p.nuxCacheBody
+		curHeaders := p.nuxCacheHeaders
+		curAt := p.nuxCachedAt
+		genBefore := p.nuxCacheGen
+		p.nuxCacheMu.RUnlock()
+		if len(curBody) > 0 && time.Since(curAt) < nuxCacheTTL {
+			return cachedRPCResponse{statusCode: http.StatusOK, body: curBody, headers: curHeaders}, nil
+		}
+
+		rec := newBufferedResponseWriter()
+		defer rec.release()
+
+		fwdCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		fwdURL := reqURLCopy
+		fwdReq, reqErr := http.NewRequestWithContext(fwdCtx, reqMethod, fwdURL.String(), bytes.NewReader(reqBody))
+		if reqErr != nil {
+			return cachedRPCResponse{statusCode: http.StatusBadGateway}, nil
+		}
+		fwdReq.Host = reqHost
+		fwdReq.Header = reqHeaders.Clone()
+		fwdReq.ContentLength = int64(len(reqBody))
+		rp.ServeHTTP(rec, fwdReq)
+
+		if !rec.wroteHeader {
+			return cachedRPCResponse{
+				statusCode: http.StatusBadGateway,
+			}, nil
+		}
+
 		respBytes := make([]byte, rec.body.Len())
 		copy(respBytes, rec.body.Bytes())
 		savedHeaders := rec.header.Clone()
 
-		p.nuxCacheMu.Lock()
-		p.nuxCacheBody = respBytes
-		p.nuxCacheHeaders = savedHeaders
-		p.nuxCachedAt = time.Now()
-		p.nuxCacheMu.Unlock()
-
-		for k, v := range rec.header {
-			w.Header()[k] = v
+		if rec.statusCode == http.StatusOK && len(respBytes) > 0 {
+			p.nuxCacheMu.Lock()
+			if p.nuxCacheGen == genBefore {
+				p.nuxCacheBody = respBytes
+				p.nuxCacheHeaders = savedHeaders
+				p.nuxCachedAt = time.Now()
+			}
+			p.nuxCacheMu.Unlock()
 		}
-		w.WriteHeader(rec.statusCode)
-		w.Write(respBytes)
+		return cachedRPCResponse{
+			statusCode: rec.statusCode,
+			body:       respBytes,
+			headers:    savedHeaders,
+		}, nil
+	})
+	if err != nil {
+		if r.Context().Err() == nil {
+			http.Error(w, "Upstream RPC error", http.StatusBadGateway)
+		}
+		return
+	}
+
+	if res.statusCode == http.StatusOK && len(res.body) > 0 {
+		copyHeadersCloned(w.Header(), res.headers)
+		w.WriteHeader(res.statusCode)
+		_, _ = w.Write(res.body)
 		return
 	}
 
@@ -178,26 +477,25 @@ func (p *Proxy) handleGetCascadeNuxes(w http.ResponseWriter, r *http.Request, rp
 	p.nuxCacheMu.RUnlock()
 
 	if len(staleBody) > 0 {
-		for k, v := range staleHeaders {
-			w.Header()[k] = v
-		}
+		copyHeadersCloned(w.Header(), staleHeaders)
 		w.Header().Set("X-Gateway-Cache", "STALE")
 		w.WriteHeader(http.StatusOK)
-		w.Write(staleBody)
+		_, _ = w.Write(staleBody)
 		return
 	}
 
 	// No cache at all — pass through whatever upstream returned
-	for k, v := range rec.header {
-		w.Header()[k] = v
+	copyHeadersCloned(w.Header(), res.headers)
+	if res.statusCode == 0 {
+		res.statusCode = http.StatusBadGateway
 	}
-	w.WriteHeader(rec.statusCode)
-	w.Write(rec.body.Bytes())
+	w.WriteHeader(res.statusCode)
+	_, _ = w.Write(res.body)
 }
 
-// handleGetAuthStatus proxies GetAuthStatus with a 60s gateway-level cache.
+// handleGetAuthStatus proxies GetAuthStatus with a 60s gateway-level cache + singleflight.
 // Upstream language_server makes a slow outbound call to Google Auth servers on every call,
-// taking 3.5s - 6.5s. Caching it eliminates the huge initial workbench freeze.
+// taking 3.5s - 6.5s. Caching + coalescing eliminates both the freeze and concurrent stampedes.
 func (p *Proxy) handleGetAuthStatus(w http.ResponseWriter, r *http.Request, rp http.Handler, reqPath string) {
 	// Fast path: return cached response if still fresh
 	p.authStatusCacheMu.RLock()
@@ -207,39 +505,93 @@ func (p *Proxy) handleGetAuthStatus(w http.ResponseWriter, r *http.Request, rp h
 	p.authStatusCacheMu.RUnlock()
 
 	if len(body) > 0 && time.Since(cachedAt) < authStatusCacheTTL {
-		for k, v := range headers {
-			w.Header()[k] = v
-		}
+		copyHeadersCloned(w.Header(), headers)
 		w.Header().Set("X-Gateway-Cache", "HIT")
 		w.WriteHeader(http.StatusOK)
-		w.Write(body)
+		_, _ = w.Write(body)
 		return
 	}
 
-	// Slow path: fetch from upstream and cache the result
-	rec := newBufferedResponseWriter()
-	defer rec.release()
+	var reqBody []byte
+	if r.Body != nil {
+		reqBody, _ = io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	}
 
-	fwdReq := r.Clone(r.Context())
-	fwdReq.URL.Path = reqPath
-	rp.ServeHTTP(rec, fwdReq)
+	// Snapshot leader request metadata synchronously BEFORE entering doCtx so the detached
+	// singleflight goroutine never reads/clones *http.Request concurrently with net/http finishing it.
+	reqMethod := r.Method
+	reqHost := r.Host
+	reqHeaders := r.Header.Clone()
+	var reqURLCopy url.URL
+	if r.URL != nil {
+		reqURLCopy = *r.URL
+	}
+	reqURLCopy.Path = reqPath
+	reqURLCopy.RawPath = ""
 
-	if rec.statusCode == http.StatusOK && rec.body.Len() > 0 {
+	flightKey := reqPath
+	res, err := p.authStatusFlights.doCtx(r.Context(), flightKey, func() (cachedRPCResponse, error) {
+		p.authStatusCacheMu.RLock()
+		curBody := p.authStatusCacheBody
+		curHeaders := p.authStatusCacheHeaders
+		curAt := p.authStatusCachedAt
+		genBefore := p.authStatusCacheGen
+		p.authStatusCacheMu.RUnlock()
+		if len(curBody) > 0 && time.Since(curAt) < authStatusCacheTTL {
+			return cachedRPCResponse{statusCode: http.StatusOK, body: curBody, headers: curHeaders}, nil
+		}
+
+		rec := newBufferedResponseWriter()
+		defer rec.release()
+
+		fwdCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		fwdURL := reqURLCopy
+		fwdReq, reqErr := http.NewRequestWithContext(fwdCtx, reqMethod, fwdURL.String(), bytes.NewReader(reqBody))
+		if reqErr != nil {
+			return cachedRPCResponse{statusCode: http.StatusBadGateway}, nil
+		}
+		fwdReq.Host = reqHost
+		fwdReq.Header = reqHeaders.Clone()
+		fwdReq.ContentLength = int64(len(reqBody))
+		rp.ServeHTTP(rec, fwdReq)
+
+		if !rec.wroteHeader {
+			return cachedRPCResponse{
+				statusCode: http.StatusBadGateway,
+			}, nil
+		}
+
 		respBytes := make([]byte, rec.body.Len())
 		copy(respBytes, rec.body.Bytes())
 		savedHeaders := rec.header.Clone()
 
-		p.authStatusCacheMu.Lock()
-		p.authStatusCacheBody = respBytes
-		p.authStatusCacheHeaders = savedHeaders
-		p.authStatusCachedAt = time.Now()
-		p.authStatusCacheMu.Unlock()
-
-		for k, v := range rec.header {
-			w.Header()[k] = v
+		if rec.statusCode == http.StatusOK && len(respBytes) > 0 {
+			p.authStatusCacheMu.Lock()
+			if p.authStatusCacheGen == genBefore {
+				p.authStatusCacheBody = respBytes
+				p.authStatusCacheHeaders = savedHeaders
+				p.authStatusCachedAt = time.Now()
+			}
+			p.authStatusCacheMu.Unlock()
 		}
-		w.WriteHeader(rec.statusCode)
-		w.Write(respBytes)
+		return cachedRPCResponse{
+			statusCode: rec.statusCode,
+			body:       respBytes,
+			headers:    savedHeaders,
+		}, nil
+	})
+	if err != nil {
+		if r.Context().Err() == nil {
+			http.Error(w, "Upstream RPC error", http.StatusBadGateway)
+		}
+		return
+	}
+
+	if res.statusCode == http.StatusOK && len(res.body) > 0 {
+		copyHeadersCloned(w.Header(), res.headers)
+		w.WriteHeader(res.statusCode)
+		_, _ = w.Write(res.body)
 		return
 	}
 
@@ -250,20 +602,19 @@ func (p *Proxy) handleGetAuthStatus(w http.ResponseWriter, r *http.Request, rp h
 	p.authStatusCacheMu.RUnlock()
 
 	if len(staleBody) > 0 {
-		for k, v := range staleHeaders {
-			w.Header()[k] = v
-		}
+		copyHeadersCloned(w.Header(), staleHeaders)
 		w.Header().Set("X-Gateway-Cache", "STALE")
 		w.WriteHeader(http.StatusOK)
-		w.Write(staleBody)
+		_, _ = w.Write(staleBody)
 		return
 	}
 
-	for k, v := range rec.header {
-		w.Header()[k] = v
+	copyHeadersCloned(w.Header(), res.headers)
+	if res.statusCode == 0 {
+		res.statusCode = http.StatusBadGateway
 	}
-	w.WriteHeader(rec.statusCode)
-	w.Write(rec.body.Bytes())
+	w.WriteHeader(res.statusCode)
+	_, _ = w.Write(res.body)
 }
 
 // handleGetCascadeTrajectoryRPC intercepts the standard Connect-RPC GetCascadeTrajectory
@@ -294,7 +645,7 @@ func (p *Proxy) handleGetCascadeTrajectoryRPC(w http.ResponseWriter, r *http.Req
 		rp := p.activeProxy
 		p.mu.RUnlock()
 		if rp == nil {
-			writeJSONError(w, "Antigravity language_server is not connected", http.StatusServiceUnavailable)
+			p.writeUpstreamUnavailable(w)
 			return
 		}
 		fwdReq := r.Clone(r.Context())
@@ -324,7 +675,7 @@ func (p *Proxy) handleGetCascadeTrajectoryRPC(w http.ResponseWriter, r *http.Req
 		rp := p.activeProxy
 		p.mu.RUnlock()
 		if rp == nil {
-			writeJSONError(w, "Antigravity language_server is not connected", http.StatusServiceUnavailable)
+			p.writeUpstreamUnavailable(w)
 			return
 		}
 		fwdReq := r.Clone(r.Context())
@@ -338,16 +689,42 @@ func (p *Proxy) handleGetCascadeTrajectoryRPC(w http.ResponseWriter, r *http.Req
 	var respBytes []byte
 	defaultTrajCache.trajCacheMu.RLock()
 	if cached, ok := defaultTrajCache.trajCache[cascadeID]; ok && cached != nil && cached.data == rawResp && len(cached.rawJSON) > 0 {
+		cached.touch(time.Now())
 		respBytes = cached.rawJSON
 	}
 	defaultTrajCache.trajCacheMu.RUnlock()
 
 	if len(respBytes) == 0 {
-		var encErr error
-		respBytes, encErr = json.Marshal(rawResp)
-		if encErr != nil {
-			writeJSONError(w, "Failed to encode trajectory response", http.StatusInternalServerError)
-			return
+		// Cloud conversations do not implement upstream GetCascadeTrajectory (501), so encode
+		// the synthesized response directly instead of forwarding raw to upstream.
+		if p.IsCloudCascade(cascadeID) {
+			var encErr error
+			respBytes, encErr = json.Marshal(rawResp)
+			if encErr != nil {
+				writeJSONError(w, "Failed to encode trajectory response", http.StatusInternalServerError)
+				return
+			}
+		} else {
+			// Large trajectories (> maxRawTrajectoryCacheBytes) do not retain rawJSON in memory.
+			// Forward directly to upstream when activeProxy is available so desktop clients preserve
+			// 100% of unknown proto fields without re-marshaling tens of megabytes in Go.
+			p.mu.RLock()
+			rp := p.activeProxy
+			p.mu.RUnlock()
+			if rp != nil {
+				fwdReq := r.Clone(r.Context())
+				fwdReq.URL.Path = "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory"
+				fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+				fwdReq.ContentLength = int64(len(bodyBytes))
+				rp.ServeHTTP(w, fwdReq)
+				return
+			}
+			var encErr error
+			respBytes, encErr = json.Marshal(rawResp)
+			if encErr != nil {
+				writeJSONError(w, "Failed to encode trajectory response", http.StatusInternalServerError)
+				return
+			}
 		}
 	}
 
@@ -406,6 +783,11 @@ func (p *Proxy) handleCancelCascadeInvocation(w http.ResponseWriter, r *http.Req
 		}
 	}
 
+	if targetID != "" {
+		// Pause auto-dispatch briefly after manual Stop so users can review/edit queued prompts.
+		p.PauseManagedQueueDispatch(targetID, 5*time.Second)
+	}
+
 	fwdReq := r.Clone(r.Context())
 	fwdReq.URL.Path = reqPath
 	fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
@@ -416,6 +798,7 @@ func (p *Proxy) handleCancelCascadeInvocation(w http.ResponseWriter, r *http.Req
 
 	if targetID != "" {
 		ClearTrajectoryCache(targetID)
+		MarkCascadeMutated(targetID, 4*time.Second)
 		ClearPendingMessagesCache(targetID)
 		p.notifyStreamTouch(targetID)
 		if verboseRPC {
@@ -425,9 +808,10 @@ func (p *Proxy) handleCancelCascadeInvocation(w http.ResponseWriter, r *http.Req
 }
 
 type bufferedResponseWriter struct {
-	header     http.Header
-	body       *bytes.Buffer
-	statusCode int
+	header      http.Header
+	body        *bytes.Buffer
+	statusCode  int
+	wroteHeader bool
 }
 
 func newBufferedResponseWriter() *bufferedResponseWriter {
@@ -450,10 +834,16 @@ func (b *bufferedResponseWriter) Header() http.Header {
 }
 
 func (b *bufferedResponseWriter) WriteHeader(code int) {
-	b.statusCode = code
+	if !b.wroteHeader {
+		b.statusCode = code
+		b.wroteHeader = true
+	}
 }
 
 func (b *bufferedResponseWriter) Write(p []byte) (int, error) {
+	if !b.wroteHeader {
+		b.wroteHeader = true
+	}
 	return b.body.Write(p)
 }
 
@@ -476,16 +866,15 @@ func (p *Proxy) handleReadProjects(w http.ResponseWriter, r *http.Request, rp ht
 
 	rp.ServeHTTP(rec, fwdReq)
 
-	if rec.statusCode == http.StatusOK && rec.body.Len() > 0 {
+	if rec.wroteHeader && rec.statusCode == http.StatusOK && rec.body.Len() > 0 {
 		respBytes := rec.body.Bytes()
 		p.projectsCacheMu.Lock()
 		p.lastReadProjectsResp = make([]byte, len(respBytes))
 		copy(p.lastReadProjectsResp, respBytes)
 		p.projectsCacheMu.Unlock()
+		syncDiscoveredWorkspaceRootsFromReadProjectsJSON(respBytes)
 
-		for k, v := range rec.header {
-			w.Header()[k] = v
-		}
+		copyHeadersCloned(w.Header(), rec.header)
 		w.WriteHeader(rec.statusCode)
 		w.Write(respBytes)
 		return
@@ -505,9 +894,12 @@ func (p *Proxy) handleReadProjects(w http.ResponseWriter, r *http.Request, rp ht
 		return
 	}
 
-	for k, v := range rec.header {
-		w.Header()[k] = v
+	if !rec.wroteHeader {
+		writeJSONError(w, "Upstream ReadProjects failed", http.StatusBadGateway)
+		return
 	}
+
+	copyHeadersCloned(w.Header(), rec.header)
 	w.WriteHeader(rec.statusCode)
 	w.Write(rec.body.Bytes())
 }
@@ -519,892 +911,13 @@ func isSpaceOnly(b []byte) bool {
 // writeJSONError writes a properly JSON-encoded error response.
 // S6: using json.Marshal prevents injection when err.Error() contains quotes or backslashes.
 func writeJSONError(w http.ResponseWriter, msg string, status int) {
+	if lang := responseWriterUILang(w); lang != "" {
+		msg = LocalizeAPITextForLang(lang, msg)
+	}
 	body, _ := json.Marshal(map[string]string{"error": msg})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	w.Write(body)
-}
-
-func (p *Proxy) handleGetAllCascadeTrajectories(w http.ResponseWriter, r *http.Request, port int, token string) {
-	// 1. Ensure historical trajectories on disk are loaded into upstream memory asynchronously
-	if port > 0 && !HasSyncedHistoricalTrajectories(port) {
-		go func(prt int, tok string) {
-			_ = p.SyncHistoricalTrajectories(prt, tok)
-		}(port, token)
-	}
-
-	bodyBytes, cleanup, readErr := readBodyToPool(r.Body, 5*1024*1024)
-	if cleanup != nil {
-		defer cleanup()
-	}
-	if readErr != nil {
-		if r.Context().Err() != nil {
-			return
-		}
-		http.Error(w, readErr.Error(), http.StatusBadRequest)
-		return
-	}
-
-	// P4: enforce the 4s budget via a context deadline instead of allocating a new http.Client per request.
-	listCtx, listCancel := context.WithTimeout(r.Context(), 4*time.Second)
-	defer listCancel()
-
-	var rawMap map[string]json.RawMessage
-	if trimmed := bytes.TrimSpace(bodyBytes); len(trimmed) == 0 || string(trimmed) == "{}" {
-		// Unfiltered list: share one upstream call with the Watcher and other clients.
-		snap, err := p.fetchAllTrajectoriesRaw(listCtx, port, token)
-		if err != nil {
-			// Zero-RPC Fallback to Antigravity 2.26 local SQLite store
-			if localSummaries, lerr := FetchLocalConversationSummaries(listCtx); lerr == nil && len(localSummaries) > 0 {
-				localRaw, _ := json.Marshal(map[string]interface{}{"trajectorySummaries": localSummaries})
-				_ = json.Unmarshal(localRaw, &rawMap)
-				w.Header().Set("X-Gateway-Fallback", "sqlite")
-			} else {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-		} else if err := json.Unmarshal(snap, &rawMap); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-	} else {
-		url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories")
-		req, err := http.NewRequestWithContext(listCtx, http.MethodPost, url, bytes.NewReader(bodyBytes))
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Connect-Protocol-Version", "1")
-		if token != "" {
-			req.Header.Set("x-codeium-csrf-token", token)
-		}
-
-		resp, err := p.mediumClient.Do(req)
-		if err != nil {
-			if localSummaries, lerr := FetchLocalConversationSummaries(listCtx); lerr == nil && len(localSummaries) > 0 {
-				localRaw, _ := json.Marshal(map[string]interface{}{"trajectorySummaries": localSummaries})
-				_ = json.Unmarshal(localRaw, &rawMap)
-				w.Header().Set("X-Gateway-Fallback", "sqlite")
-			} else {
-				http.Error(w, err.Error(), http.StatusBadGateway)
-				return
-			}
-		} else {
-			defer resp.Body.Close()
-			if resp.StatusCode != http.StatusOK {
-				for k, v := range resp.Header {
-					w.Header()[k] = v
-				}
-				w.WriteHeader(resp.StatusCode)
-				io.Copy(w, resp.Body)
-				return
-			}
-			if err := json.NewDecoder(resp.Body).Decode(&rawMap); err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-	}
-
-	summariesRaw, ok := rawMap["trajectorySummaries"]
-	if !ok {
-		respBytes, _ := json.Marshal(rawMap)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", strconv.Itoa(len(respBytes)))
-		w.WriteHeader(http.StatusOK)
-		w.Write(respBytes)
-		return
-	}
-
-	var summaries map[string]map[string]interface{}
-	if err := json.Unmarshal(summariesRaw, &summaries); err != nil {
-		respBytes, _ := json.Marshal(rawMap)
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Content-Length", strconv.Itoa(len(respBytes)))
-		w.WriteHeader(http.StatusOK)
-		w.Write(respBytes)
-		return
-	}
-
-	// Enrich hierarchy metadata (parent-child relationship) with zero-subprocess memory cache + sqlite3 fast path
-	EnrichSummariesHierarchy(listCtx, summaries)
-
-	// Filter out half-deleted in-memory zombies (e.g. desktop DeleteCascadeTrajectory failed
-	// on "unlinkat brain/<id>: directory not empty" after already removing conversations/<id>.db).
-	filterDeletedZombieSummaries(summaries)
-
-	runningSubagentParents := make(map[string]bool)
-	sidecarProjectIDs := fetchSidecarProjectIDs()
-	resolveWorkspace := p.BuildWorkspaceDisplayNameResolver()
-	var (
-		fallbackProjectsLoaded bool
-		fallbackProjects       []ProjectItem
-		fallbackCfgProjects    []ProjectItem
-	)
-	lazyMatchProjectID := func(wsURIs []string) string {
-		if !fallbackProjectsLoaded {
-			fallbackProjectsLoaded = true
-			fallbackCfgProjects = fetchProjectsFromGeminiConfig()
-			if prjs, err := p.GetProjects(); err == nil && len(prjs) > 0 {
-				fallbackProjects = prjs
-			} else {
-				fallbackProjects = fallbackCfgProjects
-			}
-		}
-		return matchProjectIDFromProjects(wsURIs, fallbackProjects, fallbackCfgProjects)
-	}
-	// Enrich missing titles, filter out subagent sessions, deleted sessions, and stale abandoned drafts
-	for id, s := range summaries {
-		// Filter out recently deleted sessions (tombstone protection against upstream sync delays)
-		if IsDeletedCascade(id) {
-			delete(summaries, id)
-			continue
-		}
-
-		// Filter out internal subagent sessions completely while recording running subagents
-		if isSubagentTrajectoryMap(s, id) {
-			status, _ := s["status"].(string)
-			if status == "CASCADE_RUN_STATUS_RUNNING" {
-				parent := ""
-				if pid, ok := s["parentConversationId"].(string); ok && strings.TrimSpace(pid) != "" {
-					parent = strings.TrimSpace(pid)
-				} else if meta, ok := s["trajectoryMetadata"].(map[string]interface{}); ok {
-					if pid, ok := meta["parentConversationId"].(string); ok && strings.TrimSpace(pid) != "" {
-						parent = strings.TrimSpace(pid)
-					}
-				}
-				if parent != "" {
-					runningSubagentParents[parent] = true
-				}
-			}
-			delete(summaries, id)
-			continue
-		}
-
-		// Filter out /btw side-question sessions from the main conversation list
-		if isSideQuestionTrajectoryMap(s, id) {
-			delete(summaries, id)
-			continue
-		}
-
-		// Enrich missing title (authoritative sources first: annotations -> disk .pbtxt -> upstream summary;
-		// in-memory cascadeTitles is last-resort fallback so a prompt-derived fallback never shadows upstream summary).
-		hasTitle := false
-		if ann, ok := s["annotations"].(map[string]interface{}); ok {
-			if t, ok := ann["title"].(string); ok && strings.TrimSpace(t) != "" && t != "未命名会话" {
-				cleanTitle := SanitizeTitle(t)
-				if cleanTitle != "" {
-					ann["title"] = cleanTitle
-					setCachedCascadeTitle(id, cleanTitle)
-					hasTitle = true
-				}
-			}
-		}
-		if !hasTitle {
-			if t := readAnnotationTitle(id); t != "" && t != "未命名会话" {
-				cleanTitle := SanitizeTitle(t)
-				if cleanTitle != "" {
-					ann, _ := s["annotations"].(map[string]interface{})
-					if ann == nil {
-						ann = make(map[string]interface{})
-					}
-					ann["title"] = cleanTitle
-					s["annotations"] = ann
-					s["summary"] = cleanTitle
-					setCachedCascadeTitle(id, cleanTitle)
-					hasTitle = true
-				}
-			}
-		}
-		if !hasTitle {
-			if sm, ok := s["summary"].(string); ok && strings.TrimSpace(sm) != "" && sm != "未命名会话" {
-				cleanTitle := SanitizeTitle(sm)
-				if cleanTitle != "" {
-					ann, _ := s["annotations"].(map[string]interface{})
-					if ann == nil {
-						ann = make(map[string]interface{})
-					}
-					ann["title"] = cleanTitle
-					s["annotations"] = ann
-					s["summary"] = cleanTitle
-					setCachedCascadeTitle(id, cleanTitle)
-					hasTitle = true
-				}
-			}
-		}
-		if !hasTitle {
-			defaultTrajCache.cascadeTitlesMu.RLock()
-			cachedT := defaultTrajCache.cascadeTitles[id]
-			defaultTrajCache.cascadeTitlesMu.RUnlock()
-			if cachedT != "" && cachedT != "未命名会话" {
-				cleanTitle := SanitizeTitle(cachedT)
-				if cleanTitle != "" {
-					ann, _ := s["annotations"].(map[string]interface{})
-					if ann == nil {
-						ann = make(map[string]interface{})
-					}
-					ann["title"] = cleanTitle
-					s["annotations"] = ann
-					s["summary"] = cleanTitle
-					hasTitle = true
-				}
-			}
-		}
-
-		// Backfill projectId if missing, outside-of-project, or a sidecar shadow projectId,
-		// and enrich official project display name (workspaceName).
-		meta, _ := s["trajectoryMetadata"].(map[string]interface{})
-		curPID, _ := meta["projectId"].(string)
-		var wsURIs []string
-		if meta != nil {
-			if uris, ok := meta["workspaceUris"].([]interface{}); ok {
-				for _, u := range uris {
-					if us, ok := u.(string); ok && us != "" {
-						wsURIs = append(wsURIs, us)
-					}
-				}
-			}
-		}
-		if len(wsURIs) == 0 {
-			if wss, ok := s["workspaces"].([]interface{}); ok {
-				for _, w := range wss {
-					if wm, ok := w.(map[string]interface{}); ok {
-						if uri, ok := wm["workspaceFolderAbsoluteUri"].(string); ok && uri != "" {
-							wsURIs = append(wsURIs, uri)
-						}
-					}
-				}
-			}
-		}
-		lookupPID := curPID
-		if lookupPID == "outside-of-project" || sidecarProjectIDs[lookupPID] {
-			lookupPID = ""
-		}
-		resolvedPID, resolvedWSName := resolveWorkspace(lookupPID, wsURIs)
-		if (curPID == "" || curPID == "outside-of-project" || sidecarProjectIDs[curPID]) && len(wsURIs) > 0 {
-			if resolvedPID == "" {
-				resolvedPID = lazyMatchProjectID(wsURIs)
-				if resolvedPID != "" && resolvedWSName == "" {
-					_, resolvedWSName = resolveWorkspace(resolvedPID, wsURIs)
-				}
-			}
-			if resolvedPID != "" {
-				if meta == nil {
-					meta = make(map[string]interface{})
-				}
-				meta["projectId"] = resolvedPID
-				s["trajectoryMetadata"] = meta
-			}
-		}
-		if resolvedWSName != "" {
-			s["workspaceName"] = resolvedWSName
-		}
-		if len(wsURIs) > 0 {
-			br, pr, repoRoot, needsWarmup := cachedWorkspacePullRequest(wsURIs, port)
-			if br != "" {
-				s["currentBranch"] = br
-			}
-			if pr != nil {
-				s["pullRequest"] = pr
-			}
-			if needsWarmup && p.insp != nil {
-				p.scheduleWorkspacePRWarmup(repoRoot, br, port, token)
-			}
-		}
-
-		// Filter out stale empty drafts (0 steps, not running, older than 15 minutes, no custom title)
-		status, _ := s["status"].(string)
-		stepCount := 0
-		if sc, ok := s["stepCount"].(float64); ok {
-			stepCount = int(sc)
-		} else if sc, ok := s["stepCount"].(int); ok {
-			stepCount = sc
-		}
-
-		if stepCount == 0 && status != "CASCADE_RUN_STATUS_RUNNING" && !hasTitle {
-			isRecent := false
-			if modStr, ok := s["lastModifiedTime"].(string); ok {
-				if t, err := parseTime(modStr); err == nil && time.Since(t) < 15*time.Minute {
-					isRecent = true
-				}
-			}
-			if !isRecent {
-				delete(summaries, id)
-			}
-		}
-	}
-
-	// Preserve upstream summary statuses before parent-subagent status propagation so Step 1
-	// can detect when a cached trajectory snapshot is out of sync with the live summary status.
-	rawStatuses := make(map[string]string, len(summaries))
-	for id, s := range summaries {
-		if st, ok := s["status"].(string); ok {
-			rawStatuses[id] = st
-		}
-	}
-
-	// Propagate running status from subagents up to parent conversations
-	for parentID := range runningSubagentParents {
-		if parent, ok := summaries[parentID]; ok {
-			parent["status"] = "CASCADE_RUN_STATUS_RUNNING"
-			parent["hasRunningSubagents"] = true
-		}
-	}
-
-	// 1. In-memory fast inspection: check sessions already cached in trajCache (instant, zero network cost)
-	defaultTrajCache.trajCacheMu.RLock()
-	type snapEntry struct {
-		cid       string
-		fetchedAt time.Time
-		data      *upstreamTrajectoryResp
-	}
-	var snapshots []snapEntry
-	for cid, entry := range defaultTrajCache.trajCache {
-		if entry != nil && entry.data != nil {
-			snapshots = append(snapshots, snapEntry{
-				cid:       cid,
-				fetchedAt: entry.fetchedAt,
-				data:      entry.data,
-			})
-		}
-	}
-	defaultTrajCache.trajCacheMu.RUnlock()
-
-	inspectedFresh := make(map[string]bool, len(snapshots))
-	for _, sn := range snapshots {
-		if s := summaries[sn.cid]; s != nil {
-			if !isTrajectorySnapshotFreshForSummary(s, rawStatuses[sn.cid], sn.fetchedAt, sn.data) {
-				ClearTrajectoryCache(sn.cid)
-				continue
-			}
-			inspectedFresh[sn.cid] = true
-			details := p.ParseTrajectoryDetailsCached(sn.data)
-			if details.PendingInteraction != nil || details.CanProceed {
-				s["needsInput"] = true
-			}
-			if details.HasError {
-				s["hasError"] = true
-				s["errorMessage"] = details.ErrorMessage
-			}
-			if len(details.RunningTasks) > 0 {
-				s["runningTaskCount"] = len(details.RunningTasks)
-				// hasRunningTasks drives the "running" badge on native conversation lists, so it only
-				// counts turn-blocking tasks; standing daemons (IsDaemon=true) stay in runningTaskCount.
-				if HasActiveNonDaemonTasks(details.RunningTasks) {
-					s["hasRunningTasks"] = true
-					s["status"] = "CASCADE_RUN_STATUS_RUNNING"
-				}
-			}
-			if details.HasRunningSubagents {
-				s["hasRunningSubagents"] = true
-				s["status"] = "CASCADE_RUN_STATUS_RUNNING"
-			}
-		}
-	}
-
-	// 2. Candidates that might need live upstream probing:
-	// Only probe for mobile/API clients (/api/...) that actively consume needsInput/hasError.
-	// Desktop web workbench (/exa.language_server_pb...) does not use these flags.
-	isApiClient := strings.HasPrefix(r.URL.Path, "/api/")
-	candidates := make(map[string]bool)
-
-	if isApiClient {
-		// Fast disk inspection: If implementation_plan.md.metadata.json has requestFeedback == true
-		// and walkthrough.md does not yet exist, add non-running uncached sessions to candidates
-		// so Step 3 verifies via detectProceed whether the plan is actually awaiting approval in the
-		// latest turn (Antigravity never clears requestFeedback in .metadata.json after Proceed).
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			for cid, s := range summaries {
-				if s["needsInput"] == true || inspectedFresh[cid] {
-					continue
-				}
-				if status, _ := s["status"].(string); status == "CASCADE_RUN_STATUS_RUNNING" {
-					continue
-				}
-				walkthroughFile := filepath.Join(home, ".gemini/antigravity/brain", cid, "walkthrough.md")
-				walkthroughStatKey := "stat:" + walkthroughFile
-				defaultTrajCache.metadataCacheMu.RLock()
-				statEntry, statCached := defaultTrajCache.metadataCache[walkthroughStatKey]
-				defaultTrajCache.metadataCacheMu.RUnlock()
-				walkthroughExists := false
-				if statCached && time.Since(statEntry.fetchedAt) < metadataCacheTTL {
-					walkthroughExists = statEntry.requestFeedback
-				} else {
-					_, serr := os.Stat(walkthroughFile)
-					walkthroughExists = serr == nil
-					defaultTrajCache.metadataCacheMu.Lock()
-					defaultTrajCache.metadataCache[walkthroughStatKey] = &metadataCacheEntry{
-						requestFeedback: walkthroughExists,
-						fetchedAt:       time.Now(),
-					}
-					defaultTrajCache.metadataCacheMu.Unlock()
-				}
-				if walkthroughExists {
-					continue
-				}
-				metaFile := filepath.Join(home, ".gemini/antigravity/brain", cid, "implementation_plan.md.metadata.json")
-				if readMetadataRequestFeedback(metaFile) {
-					candidates[cid] = true
-				}
-			}
-		}
-
-		for id, s := range summaries {
-			if s["needsInput"] == true || inspectedFresh[id] {
-				continue
-			}
-			status, _ := s["status"].(string)
-			if status == "CASCADE_RUN_STATUS_RUNNING" {
-				candidates[id] = true
-			}
-		}
-
-		// Also check top recent items if not already inspected from fresh trajCache
-		type recentItem struct {
-			id string
-			t  time.Time
-		}
-		var recentItems []recentItem
-		for id, s := range summaries {
-			if s["needsInput"] == true || inspectedFresh[id] || candidates[id] {
-				continue
-			}
-			if modStr, ok := s["lastModifiedTime"].(string); ok && modStr != "" {
-				if t, err := parseTime(modStr); err == nil {
-					recentItems = append(recentItems, recentItem{id: id, t: t})
-				}
-			}
-		}
-		if len(recentItems) > 0 {
-			sort.Slice(recentItems, func(i, j int) bool {
-				return recentItems[i].t.After(recentItems[j].t)
-			})
-			for i := 0; i < len(recentItems) && i < 3; i++ {
-				candidates[recentItems[i].id] = true
-			}
-		}
-	}
-
-	if len(candidates) > 0 {
-		var mu sync.Mutex
-		actionMap := make(map[string]bool)
-		errorMap := make(map[string]string)
-		clearedErrorMap := make(map[string]string)
-		sem := make(chan struct{}, 3)
-
-		// Responsive 500ms timeout budget with full context propagation
-		ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
-		defer cancel()
-
-		var wg sync.WaitGroup
-		for cid := range candidates {
-			wg.Add(1)
-			go func(cascadeID string) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					return
-				}
-				raw, err := p.fetchUpstreamTrajectoryWithContext(ctx, cascadeID, port, token)
-				if err == nil && raw != nil {
-					details := p.ParseTrajectoryDetailsCached(raw)
-					if details.PendingInteraction != nil || details.CanProceed {
-						mu.Lock()
-						actionMap[cascadeID] = true
-						mu.Unlock()
-					}
-					if details.HasError {
-						mu.Lock()
-						errorMap[cascadeID] = details.ErrorMessage
-						mu.Unlock()
-					} else {
-						mu.Lock()
-						clearedErrorMap[cascadeID] = details.Status
-						mu.Unlock()
-					}
-				}
-			}(cid)
-		}
-
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-
-		mu.Lock()
-		for cid, hasAction := range actionMap {
-			if hasAction && summaries[cid] != nil {
-				summaries[cid]["needsInput"] = true
-			}
-		}
-		for cid, errMsg := range errorMap {
-			if summaries[cid] != nil {
-				summaries[cid]["hasError"] = true
-				summaries[cid]["status"] = "CASCADE_RUN_STATUS_ERROR"
-				summaries[cid]["errorMessage"] = errMsg
-			}
-		}
-		for cid, cleanStatus := range clearedErrorMap {
-			if summaries[cid] != nil && summaries[cid]["status"] == "CASCADE_RUN_STATUS_ERROR" {
-				summaries[cid]["hasError"] = false
-				summaries[cid]["status"] = cleanStatus
-				delete(summaries[cid], "errorMessage")
-			}
-		}
-		mu.Unlock()
-	}
-
-	if r.Header.Get("X-Widget-Lite") == "1" {
-		summaries = compactSummariesForWidget(summaries)
-		rawMap = map[string]json.RawMessage{}
-	}
-
-	rawMap["trajectorySummaries"], _ = json.Marshal(summaries)
-	respBytes, err := json.Marshal(rawMap)
-	if err != nil {
-		slog.Warn("[Proxy] GetAllCascadeTrajectories: failed to encode response", "err", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Content-Length", strconv.Itoa(len(respBytes)))
-	w.WriteHeader(http.StatusOK)
-	w.Write(respBytes)
-}
-
-// compactSummariesForWidget strips bulky step/metadata payloads and archived sessions
-// when serving iOS WidgetKit background fetches (30 MB Jetsam memory cap).
-func compactSummariesForWidget(summaries map[string]map[string]interface{}) map[string]map[string]interface{} {
-	lite := make(map[string]map[string]interface{}, len(summaries))
-	keepKeys := [...]string{
-		"summary",
-		"stepCount",
-		"lastModifiedTime",
-		"status",
-		"workspaceName",
-		"workspaces",
-		"needsInput",
-		"hasError",
-		"hasRunningTasks",
-		"runningTaskCount",
-		"hasRunningSubagents",
-		"notFullyIdle",
-		"backgroundTaskCount",
-	}
-	for id, s := range summaries {
-		if s == nil {
-			continue
-		}
-		if ann, ok := s["annotations"].(map[string]interface{}); ok {
-			if archived, _ := ann["archived"].(bool); archived {
-				continue
-			}
-		}
-		item := make(map[string]interface{}, 10)
-		for _, k := range keepKeys {
-			if v, exists := s[k]; exists {
-				item[k] = v
-			}
-		}
-		if ann, ok := s["annotations"].(map[string]interface{}); ok {
-			liteAnn := make(map[string]interface{}, 3)
-			for _, ak := range [...]string{"title", "markedAsUnread", "pinned"} {
-				if av, exists := ann[ak]; exists {
-					liteAnn[ak] = av
-				}
-			}
-			if len(liteAnn) > 0 {
-				item["annotations"] = liteAnn
-			}
-		}
-		lite[id] = item
-	}
-	return lite
-}
-
-// isTrajectorySnapshotFreshForSummary reports whether a cached GetCascadeTrajectory snapshot
-// is still consistent with the live summary entry from GetAllCascadeTrajectories.
-func isTrajectorySnapshotFreshForSummary(s map[string]interface{}, rawSummaryStatus string, fetchedAt time.Time, data *upstreamTrajectoryResp) bool {
-	if data == nil {
-		return false
-	}
-	cachedStatus := data.Status
-	if rawSummaryStatus != "" && cachedStatus != "" && rawSummaryStatus != cachedStatus {
-		return false
-	}
-	if rawSummaryStatus == "CASCADE_RUN_STATUS_RUNNING" || cachedStatus == "CASCADE_RUN_STATUS_RUNNING" {
-		if time.Since(fetchedAt) > 1500*time.Millisecond {
-			return false
-		}
-	} else if time.Since(fetchedAt) >= 60*time.Second {
-		return false
-	}
-	if modStr, ok := s["lastModifiedTime"].(string); ok && modStr != "" {
-		if modTime, err := parseTime(modStr); err == nil && modTime.After(fetchedAt) {
-			return false
-		}
-	}
-	if summarySteps := summaryStepCount(s["stepCount"]); summarySteps > 0 && len(data.Trajectory.Steps) > 0 && summarySteps != len(data.Trajectory.Steps) {
-		return false
-	}
-	return true
-}
-
-func summaryStepCount(v interface{}) int {
-	switch n := v.(type) {
-	case int:
-		return n
-	case float64:
-		return int(n)
-	case int64:
-		return int(n)
-	default:
-		return 0
-	}
-}
-
-// isSubagentTrajectoryMap checks if a trajectory summary map belongs to an internal subagent.
-func isSubagentTrajectoryMap(s map[string]interface{}, id string) bool {
-	meta, ok := s["trajectoryMetadata"].(map[string]interface{})
-	if !ok || meta == nil {
-		return false
-	}
-
-	if parent, ok := meta["parentConversationId"].(string); ok && strings.TrimSpace(parent) != "" {
-		return true
-	}
-	if isFork, ok := meta["isBattleModeFork"].(bool); ok && isFork {
-		return true
-	}
-	if spec, ok := meta["subagentSpec"]; ok && spec != nil {
-		return true
-	}
-	if script, ok := meta["agentScript"]; ok && script != nil {
-		return true
-	}
-	if depth, ok := meta["nestingDepth"].(float64); ok && depth > 0 {
-		return true
-	}
-	if depth, ok := meta["nestingDepth"].(int); ok && depth > 0 {
-		return true
-	}
-
-	return false
-}
-
-const deletedZombieGracePeriod = 10 * time.Second
-
-// filterDeletedZombieSummaries removes in-memory zombie trajectories that upstream
-// language_server failed to evict after a partial DeleteCascadeTrajectory (for example
-// when desktop Antigravity deletes a conversation and hits "unlinkat brain/<id>: directory
-// not empty" after already removing conversations/<id>.db and conversation_summaries.db).
-//
-// Safety invariants to prevent false positives in tests, non-default app_data_dir setups,
-// or brand-new conversations:
-//   - Only activates when ~/.gemini/antigravity/conversations exists and at least one
-//     entry in summaries is backed by a .db/.pb file there (or the missing entry itself
-//     still has a brain/<id> or annotations/<id>.pbtxt residue under ~/.gemini/antigravity).
-//   - Never filters 0-step drafts, currently running sessions, or sessions modified within
-//     deletedZombieGracePeriod.
-var (
-	diskConvIDsMu      sync.RWMutex
-	diskConvIDsDir     string
-	diskConvIDsModNano int64
-	diskConvIDsAt      time.Time
-	diskConvIDsMap     map[string]struct{}
-)
-
-func loadCachedDiskConvIDs(convDir string) (map[string]struct{}, bool) {
-	dirFi, err := os.Stat(convDir)
-	if err != nil || !dirFi.IsDir() {
-		return nil, false
-	}
-	modNano := dirFi.ModTime().UnixNano()
-	now := time.Now()
-
-	diskConvIDsMu.RLock()
-	if diskConvIDsMap != nil && diskConvIDsDir == convDir && diskConvIDsModNano == modNano && now.Sub(diskConvIDsAt) < 3*time.Second {
-		m := diskConvIDsMap
-		diskConvIDsMu.RUnlock()
-		return m, true
-	}
-	diskConvIDsMu.RUnlock()
-
-	entries, err := os.ReadDir(convDir)
-	if err != nil {
-		return nil, false
-	}
-	ids := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasSuffix(name, ".db") {
-			ids[strings.TrimSuffix(name, ".db")] = struct{}{}
-		} else if strings.HasSuffix(name, ".pb") {
-			ids[strings.TrimSuffix(name, ".pb")] = struct{}{}
-		}
-	}
-
-	diskConvIDsMu.Lock()
-	diskConvIDsDir = convDir
-	diskConvIDsModNano = modNano
-	diskConvIDsAt = now
-	diskConvIDsMap = ids
-	diskConvIDsMu.Unlock()
-	return ids, true
-}
-
-func filterDeletedZombieSummaries(summaries map[string]map[string]interface{}) {
-	if len(summaries) == 0 {
-		return
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return
-	}
-	agDir := filepath.Join(home, ".gemini", "antigravity")
-	convDir := filepath.Join(agDir, "conversations")
-	diskConvIDs, ok := loadCachedDiskConvIDs(convDir)
-	if !ok {
-		return
-	}
-
-	matchedOnDisk := false
-	for id := range summaries {
-		if _, ok := diskConvIDs[id]; ok {
-			matchedOnDisk = true
-			break
-		}
-	}
-
-	now := time.Now()
-	for id, s := range summaries {
-		if _, ok := diskConvIDs[id]; ok {
-			continue
-		}
-		if !cascadeIDRe.MatchString(id) || s == nil {
-			continue
-		}
-		if summaryStepCount(s["stepCount"]) <= 0 {
-			continue
-		}
-		if status, _ := s["status"].(string); status == "CASCADE_RUN_STATUS_RUNNING" {
-			continue
-		}
-
-		tsStr, _ := s["lastModifiedTime"].(string)
-		if tsStr == "" {
-			tsStr, _ = s["createdTime"].(string)
-		}
-		if tsStr == "" {
-			continue
-		}
-		ts, err := parseTime(tsStr)
-		if err != nil || now.Sub(ts) < deletedZombieGracePeriod {
-			continue
-		}
-
-		if !matchedOnDisk {
-			hasResidue := false
-			if _, serr := os.Stat(filepath.Join(agDir, "brain", id)); serr == nil {
-				hasResidue = true
-			} else if _, serr := os.Stat(filepath.Join(agDir, "annotations", id+".pbtxt")); serr == nil {
-				hasResidue = true
-			}
-			if !hasResidue {
-				continue
-			}
-		}
-
-		delete(summaries, id)
-	}
-}
-
-// isGrpcWebFramed checks if data matches gRPC-Web / Connect framed streaming format:
-// A sequence of frames where each frame has [1 byte flag][4 bytes big-endian length][payload bytes].
-func isGrpcWebFramed(data []byte) bool {
-	if len(data) < 5 {
-		return false
-	}
-	idx := 0
-	for idx < len(data) {
-		if idx+5 > len(data) {
-			return false
-		}
-		flag := data[idx]
-		// Valid gRPC-Web flags: 0x00 (data), 0x01 (compressed data), 0x80 (trailers)
-		if flag != 0x00 && flag != 0x01 && flag != 0x80 {
-			return false
-		}
-		msgLen := int(binary.BigEndian.Uint32(data[idx+1 : idx+5]))
-		if idx+5+msgLen > len(data) {
-			return false
-		}
-		idx += 5 + msgLen
-	}
-	return idx == len(data)
-}
-
-func replaceFileTypeEnums(body []byte) []byte {
-	body = bytes.ReplaceAll(body, []byte(`"FILE_TYPE_DIRECTORY"`), []byte(`2`))
-	body = bytes.ReplaceAll(body, []byte(`"FILE_TYPE_FILE"`), []byte(`1`))
-	body = bytes.ReplaceAll(body, []byte(`"FILE_TYPE_SYMLINK"`), []byte(`3`))
-	body = bytes.ReplaceAll(body, []byte(`"FILE_TYPE_UNSPECIFIED"`), []byte(`0`))
-	return body
-}
-
-// normalizeFileTypes transforms proto enum string values ("FILE_TYPE_DIRECTORY", etc.)
-// into numeric enum values (2, 1, 3, 0) expected by the ConnectRPC client in main.js.
-// It supports both raw JSON and gRPC-Web / Connect enveloped streams, adjusting
-// the 4-byte big-endian frame lengths to prevent "protocol error: incomplete envelope".
-func normalizeFileTypes(body []byte) []byte {
-	if !bytes.Contains(body, []byte("FILE_TYPE_")) {
-		return body
-	}
-	if !isGrpcWebFramed(body) {
-		return replaceFileTypeEnums(body)
-	}
-
-	var out bytes.Buffer
-	idx := 0
-	for idx < len(body) {
-		flag := body[idx]
-		msgLen := int(binary.BigEndian.Uint32(body[idx+1 : idx+5]))
-		payload := body[idx+5 : idx+5+msgLen]
-
-		if flag == 0x00 || flag == 0x01 {
-			normPayload := replaceFileTypeEnums(payload)
-			out.WriteByte(flag)
-			var lenBuf [4]byte
-			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(normPayload)))
-			out.Write(lenBuf[:])
-			out.Write(normPayload)
-		} else {
-			out.WriteByte(flag)
-			var lenBuf [4]byte
-			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(payload)))
-			out.Write(lenBuf[:])
-			out.Write(payload)
-		}
-		idx += 5 + msgLen
-	}
-	return out.Bytes()
-}
-
-// isReadOnlyRPC reports whether an RPC path is a Get*/List* query that cannot change the cascade list.
-func isReadOnlyRPC(path string) bool {
-	name := path[strings.LastIndex(path, "/")+1:]
-	return strings.HasPrefix(name, "Get") || strings.HasPrefix(name, "List")
 }
 
 // handleSearchConversations handles SearchConversations RPC with instant FTS5 SQLite query.
@@ -1430,7 +943,8 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 	query := strings.TrimSpace(req.Query)
 	if query != "" {
 		// Fast Path: Try local FTS5 SQLite query first (<10ms)
-		if results, err := SearchConversationsFTS5(r.Context(), query, req.Limit); err == nil && len(results) > 0 {
+		if results, err := SearchConversationsFTS5ForDB(r.Context(), p.getAntigravityDBPath(), query, req.Limit); err == nil && len(results) > 0 {
+			enrichSearchResultsWithSideQuestions(results)
 			respBytes, _ := json.Marshal(ConversationSearchResponse{Results: results})
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Gateway-Search", "FTS5")
@@ -1445,8 +959,36 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 	if rp != nil {
 		fwdReq := r.Clone(r.Context())
 		fwdReq.URL.Path = reqPath
+		fwdReq.URL.RawPath = ""
 		fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
-		rp.ServeHTTP(w, fwdReq)
+		rec := newBufferedResponseWriter()
+		defer rec.release()
+		rp.ServeHTTP(rec, fwdReq)
+		if !rec.wroteHeader {
+			writeJSONError(w, "Upstream search failed", http.StatusBadGateway)
+			return
+		}
+		body := rec.body.Bytes()
+		if rec.statusCode == http.StatusOK && len(body) > 2 {
+			var parsed ConversationSearchResponse
+			if json.Unmarshal(body, &parsed) == nil && len(parsed.Results) > 0 {
+				enrichSearchResultsWithSideQuestions(parsed.Results)
+				if patched, err := json.Marshal(parsed); err == nil {
+					body = patched
+				}
+			}
+		}
+		for k, vals := range rec.header {
+			if strings.EqualFold(k, "Content-Length") {
+				continue
+			}
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		w.WriteHeader(rec.statusCode)
+		_, _ = w.Write(body)
 		return
 	}
 
@@ -1455,4 +997,38 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(respBytes)
+}
+
+// enrichSearchResultsWithSideQuestions attaches side-question parentage metadata so clients
+// selecting a /btw search hit can open both the parent conversation and its side-question directly.
+func enrichSearchResultsWithSideQuestions(results []ConversationSearchResult) {
+	if len(results) == 0 {
+		return
+	}
+	btwSnap := defaultBtwTracker.snapshotAll()
+	for i := range results {
+		cid := strings.TrimSpace(results[i].CascadeID)
+		if cid == "" {
+			continue
+		}
+		if entry, ok := btwSnap[cid]; ok {
+			results[i].IsSideQuestion = true
+			if entry.ParentCascadeID != "" {
+				results[i].ParentConversationID = entry.ParentCascadeID
+			}
+			if results[i].Title == "" {
+				results[i].Title = strings.TrimSpace(firstNonEmpty(entry.Title, entry.Question))
+			}
+			continue
+		}
+		hierarchyMu.RLock()
+		hm, hasHierarchy := hierarchyCache[cid]
+		hierarchyMu.RUnlock()
+		if hasHierarchy && hm.parentID != "" {
+			if isSideQuestionTrajectoryMap(map[string]interface{}{}, cid) {
+				results[i].IsSideQuestion = true
+				results[i].ParentConversationID = hm.parentID
+			}
+		}
+	}
 }

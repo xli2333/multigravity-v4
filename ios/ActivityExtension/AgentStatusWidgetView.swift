@@ -115,6 +115,8 @@ private struct AgentStatusWidgetEntryView: View {
                     .widgetURL(smallDeepLinkURL)
             }
         }
+        .environment(\.layoutDirection, isWidgetRTLLocale() ? .rightToLeft : .leftToRight)
+        .applyWidgetWesternDigits()
         .containerBackground(for: .widget) {
             WidgetCardBackground()
         }
@@ -172,6 +174,11 @@ private struct AgentStatusSmallView: View {
                             Text(top.displayWorkspace)
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .lineLimit(1)
+                            if top.isScheduledTask && top.displayWorkspace != "Chat" {
+                                Image(systemName: "alarm")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .fixedSize()
+                            }
                         }
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -185,7 +192,7 @@ private struct AgentStatusSmallView: View {
 
                     HStack(spacing: 4) {
                         if top.stepCount > 0 {
-                            Text(String(localized: "第 \(top.stepCount) 步"))
+                            Text(String(localized: "第 \(top.stepCount) 步", locale: widgetWesternDigitLocale()))
                                 .font(.system(size: 10, weight: .semibold, design: .rounded))
                                 .foregroundStyle(accentColor(for: top))
                                 .widgetAccentable()
@@ -198,6 +205,7 @@ private struct AgentStatusSmallView: View {
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .applyWidgetWesternDigits()
                         } else {
                             WidgetSyncFooter(syncedAt: snap.syncedAt, isDemo: snap.isDemo, isStale: entry.isStale)
                         }
@@ -357,11 +365,19 @@ private struct CompactMediumConversationRow: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                Text(item.displayWorkspace)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .layoutPriority(-1)
+                HStack(spacing: 3) {
+                    Text(item.displayWorkspace)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if item.isScheduledTask && item.displayWorkspace != "Chat" {
+                        Image(systemName: "alarm")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
+                .layoutPriority(-1)
 
                 Spacer(minLength: 4)
 
@@ -473,7 +489,7 @@ private struct AgentStatusLargeView: View {
 
                 HStack {
                     if snap.totalCount > 0 {
-                        Text(String(localized: "共 \(snap.totalCount) 个会话"))
+                        Text(String(localized: "共 \(snap.totalCount) 个会话", locale: widgetWesternDigitLocale()))
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(.secondary)
                     }

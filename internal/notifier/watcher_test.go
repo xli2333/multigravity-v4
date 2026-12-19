@@ -5,6 +5,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"antigravity-mobile/internal/config"
 	"antigravity-mobile/internal/inspector"
 	"antigravity-mobile/internal/proxy"
+	"antigravity-mobile/internal/testutil"
 )
 
 func TestWatcherStateTransitions(t *testing.T) {
@@ -128,6 +131,9 @@ func TestWatcherStateTransitions(t *testing.T) {
 }
 
 func TestWatcherTransitionalAndBackgroundTaskSuppression(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher polling test in short mode")
+	}
 	var mu sync.Mutex
 	statusVal := "CASCADE_RUN_STATUS_RUNNING"
 	stepCountVal := 20
@@ -245,6 +251,9 @@ func jsonNumber(n int) string {
 }
 
 func TestWatcherTransientFetchFailureRetry(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher retry polling test in short mode")
+	}
 	var mu sync.Mutex
 	statusVal := "CASCADE_RUN_STATUS_RUNNING"
 	stepCountVal := 5
@@ -397,6 +406,9 @@ func TestWatcherQueueFullRetainsStateForRetry(t *testing.T) {
 }
 
 func TestWatcherIdleSince(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher idle-since polling test in short mode")
+	}
 	var mu sync.Mutex
 	statusVal := "CASCADE_RUN_STATUS_IDLE"
 	stepCountVal := 2
@@ -481,6 +493,9 @@ func TestWatcherIdleSince(t *testing.T) {
 }
 
 func TestWatcherActivityChangeCallback(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher activity callback test in short mode")
+	}
 	var mu sync.Mutex
 	statusVal := "CASCADE_RUN_STATUS_IDLE"
 	stepCountVal := 2
@@ -555,3 +570,718 @@ func TestWatcherActivityChangeCallback(t *testing.T) {
 	}
 }
 
+func TestWatcherSuppressesCanceledRunAndChildSubagentCompletion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher suppression test in short mode")
+	}
+	t.Run("canceled_run_emits_no_completion_or_failure_push", func(t *testing.T) {
+		var mu sync.Mutex
+		statusVal := "CASCADE_RUN_STATUS_IDLE"
+		stepCountVal := 4
+		failDetailFetch := false
+
+		mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			curStatus := statusVal
+			curSteps := stepCountVal
+			shouldFail := failDetailFetch
+			mu.Unlock()
+
+			if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+				_, _ = w.Write([]byte(`{
+					"trajectorySummaries": {
+						"cas_cancel_1": {
+							"summary": "Cancel test",
+							"status": "` + curStatus + `",
+							"stepCount": ` + jsonNumber(curSteps) + `,
+							"lastModifiedTime": "2026-12-04T00:00:00Z"
+						}
+					}
+				}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+				if shouldFail {
+					http.Error(w, "upstream busy", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{
+					"status": "` + curStatus + `",
+					"trajectory": {
+						"trajectoryId": "cas_cancel_1",
+						"cascadeId": "cas_cancel_1",
+						"steps": [
+							{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+							{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {"response": "Stopped"}}
+						]
+					}
+				}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer mockUpstream.Close()
+
+		port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+		sender := &mockSender{}
+		p := proxy.NewProxy(inspector.NewInspector(10 * time.Second))
+		p.SetTestUpstream(port, "test-token")
+		notif := NewNotifierWithSender(config.NotificationConfig{Enabled: true}, sender)
+		watcher := NewWatcher(p, notif)
+
+		// Baseline sync -> RUNNING -> CANCELED (normal details path)
+		watcher.scanOnce()
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_RUNNING"
+		stepCountVal = 6
+		mu.Unlock()
+		watcher.scanOnce()
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_CANCELED"
+		stepCountVal = 6
+		mu.Unlock()
+		watcher.scanOnce()
+
+		if sender.count.Load() != 0 {
+			t.Fatalf("expected 0 pushes on RUNNING->CANCELED transition, got %d", sender.count.Load())
+		}
+
+		// Second cycle: RUNNING -> CANCELED while detail fetch fails 4 times (retry exhaustion path)
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_RUNNING"
+		stepCountVal = 8
+		failDetailFetch = false
+		mu.Unlock()
+		watcher.scanOnce()
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_CANCELED"
+		failDetailFetch = true
+		mu.Unlock()
+		for i := 0; i < 5; i++ {
+			watcher.scanOnce()
+		}
+		if sender.count.Load() != 0 {
+			t.Fatalf("expected 0 pushes on retry-exhausted CANCELED transition, got %d", sender.count.Load())
+		}
+	})
+
+	t.Run("child_subagent_completion_emits_no_top_level_push", func(t *testing.T) {
+		var mu sync.Mutex
+		statusVal := "CASCADE_RUN_STATUS_IDLE"
+		stepCountVal := 2
+
+		mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			mu.Lock()
+			curStatus := statusVal
+			curSteps := stepCountVal
+			mu.Unlock()
+
+			if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+				_, _ = w.Write([]byte(`{
+					"trajectorySummaries": {
+						"cas_child_1": {
+							"summary": "Child subagent",
+							"status": "` + curStatus + `",
+							"stepCount": ` + jsonNumber(curSteps) + `,
+							"lastModifiedTime": "2026-12-04T00:00:00Z"
+						}
+					}
+				}`))
+				return
+			}
+			if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+				_, _ = w.Write([]byte(`{
+					"status": "` + curStatus + `",
+					"trajectory": {
+						"trajectoryId": "cas_child_1",
+						"cascadeId": "cas_child_1",
+						"metadata": {"parentConversationId": "cas_parent_root"},
+						"steps": [
+							{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+							{"type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE", "status": "CORTEX_STEP_STATUS_DONE", "plannerResponse": {"response": "Child done"}}
+						]
+					}
+				}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer mockUpstream.Close()
+
+		port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+		sender := &mockSender{}
+		p := proxy.NewProxy(inspector.NewInspector(10 * time.Second))
+		p.SetTestUpstream(port, "test-token")
+		notif := NewNotifierWithSender(config.NotificationConfig{Enabled: true}, sender)
+		watcher := NewWatcher(p, notif)
+
+		watcher.scanOnce()
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_RUNNING"
+		stepCountVal = 3
+		mu.Unlock()
+		watcher.scanOnce()
+		time.Sleep(300 * time.Millisecond)
+		mu.Lock()
+		statusVal = "CASCADE_RUN_STATUS_IDLE"
+		stepCountVal = 4
+		mu.Unlock()
+		watcher.scanOnce()
+
+		if sender.count.Load() != 0 {
+			t.Fatalf("expected 0 top-level completion pushes for child subagent, got %d", sender.count.Load())
+		}
+	})
+}
+
+func TestWatcherSwarmCollaborationSuppressesIntermediateCompletion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher swarm quiescence test in short mode")
+	}
+	home := testutil.TempHome(t)
+
+	coordID := "cas-swarm-coord-59"
+	workerID := "cas-swarm-worker-59"
+	monitorID := "cas-swarm-monitor-59"
+	swarmDir := filepath.Join(home, ".gemini", "antigravity", "brain", coordID, ".system_generated", "swarm")
+	if err := os.MkdirAll(swarmDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeMembers := func(killed bool) {
+		k := "false"
+		if killed {
+			k = "true"
+		}
+		data := `{
+			"title": "Issue 59 Swarm",
+			"members": {
+				"coordinator": {"conversation_id": "` + coordID + `", "role": "coordinator", "wake_mode": "mentions", "last_read_seq": 2, "killed": false},
+				"worker-e2e": {"conversation_id": "` + workerID + `", "role": "worker", "wake_mode": "mentions", "last_read_seq": 2, "killed": ` + k + `},
+				"monitor": {"conversation_id": "` + monitorID + `", "role": "monitor", "wake_mode": "mentions", "last_read_seq": 2, "killed": ` + k + `}
+			}
+		}`
+		if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(data), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMembers(false)
+
+	var mu sync.Mutex
+	curNow := time.Date(2026, 12, 4, 23, 30, 0, 0, time.UTC)
+	coordStatus := "CASCADE_RUN_STATUS_RUNNING"
+	coordSteps := 10
+	workerStatus := "CASCADE_RUN_STATUS_IDLE"
+	workerNotFullyIdle := true
+	workerBgCount := 1
+	monitorStatus := "CASCADE_RUN_STATUS_IDLE"
+	monitorNotFullyIdle := true
+	listBgTaskActive := false
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		cSt := coordStatus
+		cSteps := coordSteps
+		wSt := workerStatus
+		wNFI := workerNotFullyIdle
+		wBg := workerBgCount
+		mSt := monitorStatus
+		mNFI := monitorNotFullyIdle
+		bgActive := listBgTaskActive
+		ts := curNow.Format(time.RFC3339)
+		mu.Unlock()
+
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			resp := map[string]interface{}{
+				"trajectorySummaries": map[string]interface{}{
+					coordID: map[string]interface{}{
+						"summary":          "Swarm coordinator session",
+						"status":           cSt,
+						"stepCount":        cSteps,
+						"lastModifiedTime": ts,
+					},
+					workerID: map[string]interface{}{
+						"summary":             "E2E worker",
+						"status":              wSt,
+						"stepCount":           25,
+						"notFullyIdle":        wNFI,
+						"backgroundTaskCount": wBg,
+						"lastModifiedTime":    ts,
+						"trajectoryMetadata": map[string]interface{}{
+							"parentConversationId": coordID,
+							"nestingDepth":         1,
+						},
+					},
+					monitorID: map[string]interface{}{
+						"summary":          "Swarm monitor",
+						"status":           mSt,
+						"stepCount":        8,
+						"notFullyIdle":     mNFI,
+						"lastModifiedTime": ts,
+						"trajectoryMetadata": map[string]interface{}{
+							"parentConversationId": coordID,
+							"nestingDepth":         1,
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+
+		if strings.HasSuffix(r.URL.Path, "/ListBackgroundTasks") {
+			tasks := []map[string]interface{}{}
+			if bgActive {
+				tasks = append(tasks, map[string]interface{}{
+					"conversationId": workerID,
+					"task": map[string]interface{}{
+						"taskId":      "task-e2e-1",
+						"toolName":    "run_command",
+						"toolSummary": "Running E2E tests",
+						"isDaemon":    false,
+					},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"tasks": tasks})
+			return
+		}
+
+		if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status": cSt,
+				"trajectory": map[string]interface{}{
+					"trajectoryId": coordID,
+					"cascadeId":    coordID,
+					"steps": []map[string]interface{}{
+						{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+						{
+							"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+							"status":          "CORTEX_STEP_STATUS_DONE",
+							"plannerResponse": map[string]interface{}{"response": "已同步当前进度给各 worker。"},
+						},
+					},
+				},
+			})
+			return
+		}
+
+		http.NotFound(w, r)
+	}))
+	defer mockUpstream.Close()
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	sender := &mockSender{}
+	p := proxy.NewProxy(inspector.NewInspector(10 * time.Second))
+	p.SetTestUpstream(port, "test-token")
+
+	notif := NewNotifierWithSender(config.NotificationConfig{Enabled: true}, sender)
+	watcher := NewWatcher(p, notif)
+	watcher.swarmIdleGrace = 8 * time.Second
+	watcher.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curNow
+	}
+
+	// 1. Baseline sync with coordinator RUNNING
+	watcher.scanOnce()
+
+	// 2. Coordinator replies to monitor nudge and returns to IDLE while worker-e2e is IDLE (waiting) with notFullyIdle=true.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	coordStatus = "CASCADE_RUN_STATUS_IDLE"
+	coordSteps = 14
+	curNow = curNow.Add(2 * time.Second)
+	mu.Unlock()
+
+	if running := watcher.scanOnce(); running == 0 {
+		t.Fatalf("expected runningCount > 0 while waiting worker holds notFullyIdle=true")
+	}
+	if sender.count.Load() != 0 {
+		t.Fatalf("expected 0 false completion pushes while Swarm worker is waiting on background work, got %d", sender.count.Load())
+	}
+
+	// 3. Coordinator wakes up again, then returns to IDLE; upstream omits notFullyIdle/backgroundTaskCount on worker,
+	// but ListBackgroundTasks reports worker's non-daemon E2E command.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	coordStatus = "CASCADE_RUN_STATUS_RUNNING"
+	coordSteps = 18
+	workerNotFullyIdle = false
+	workerBgCount = 0
+	monitorNotFullyIdle = false
+	listBgTaskActive = true
+	curNow = curNow.Add(5 * time.Second)
+	mu.Unlock()
+	watcher.scanOnce()
+
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	coordStatus = "CASCADE_RUN_STATUS_IDLE"
+	coordSteps = 20
+	curNow = curNow.Add(2 * time.Second)
+	mu.Unlock()
+	if running := watcher.scanOnce(); running == 0 {
+		t.Fatalf("expected runningCount > 0 when ListBackgroundTasks reports active non-daemon worker task")
+	}
+	if sender.count.Load() != 0 {
+		t.Fatalf("expected 0 false completion pushes when ListBackgroundTasks reports active worker task, got %d", sender.count.Load())
+	}
+
+	// 4. Worker's background command finishes and briefly enters a 3-second handoff gap before worker wakes up.
+	// Swarm quiescence grace window (8s) must hold NotifyCompleted.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	listBgTaskActive = false
+	curNow = curNow.Add(3 * time.Second)
+	mu.Unlock()
+	if running := watcher.scanOnce(); running == 0 {
+		t.Fatalf("expected runningCount > 0 during Swarm quiescence handoff grace window")
+	}
+	if sender.count.Load() != 0 {
+		t.Fatalf("expected 0 false completion pushes during 3s handoff gap, got %d", sender.count.Load())
+	}
+
+	// 5. Worker wakes up, finishes, coordinator kills workers and delivers final response -> immediate completion push!
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	workerStatus = "CASCADE_RUN_STATUS_RUNNING"
+	curNow = curNow.Add(2 * time.Second)
+	mu.Unlock()
+	watcher.scanOnce()
+
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	workerStatus = "CASCADE_RUN_STATUS_IDLE"
+	coordStatus = "CASCADE_RUN_STATUS_RUNNING"
+	coordSteps = 26
+	curNow = curNow.Add(3 * time.Second)
+	mu.Unlock()
+	watcher.scanOnce()
+
+	writeMembers(true)
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	coordStatus = "CASCADE_RUN_STATUS_IDLE"
+	coordSteps = 30
+	curNow = curNow.Add(2 * time.Second)
+	mu.Unlock()
+	if running := watcher.scanOnce(); running != 0 {
+		t.Fatalf("expected runningCount == 0 once all Swarm workers are killed and coordinator finishes, got %d", running)
+	}
+	if sender.count.Load() != 1 {
+		t.Fatalf("expected exactly 1 completion push when Swarm genuinely completes, got %d", sender.count.Load())
+	}
+
+	// 6. Subsequent idle scan must not duplicate.
+	watcher.scanOnce()
+	if sender.count.Load() != 1 {
+		t.Fatalf("expected still 1 completion push on subsequent idle scan, got %d", sender.count.Load())
+	}
+}
+
+func TestWatcherSwarmUnkilledWorkersNotifyAfterQuiescenceGrace(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping real-time watcher swarm quiescence grace test in short mode")
+	}
+	home := testutil.TempHome(t)
+
+	coordID := "cas-swarm-grace-59"
+	workerID := "cas-swarm-grace-worker-59"
+	swarmDir := filepath.Join(home, ".gemini", "antigravity", "brain", coordID, ".system_generated", "swarm")
+	if err := os.MkdirAll(swarmDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	membersJSON := `{
+		"title": "Unkilled Swarm",
+		"members": {
+			"coordinator": {"conversation_id": "` + coordID + `", "role": "coordinator", "wake_mode": "mentions", "last_read_seq": 1, "killed": false},
+			"worker-1": {"conversation_id": "` + workerID + `", "role": "worker", "wake_mode": "mentions", "last_read_seq": 1, "killed": false}
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(swarmDir, "members.json"), []byte(membersJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	curNow := time.Date(2026, 12, 4, 23, 40, 0, 0, time.UTC)
+	workerMod := curNow
+	coordStatus := "CASCADE_RUN_STATUS_RUNNING"
+	coordSteps := 10
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		cSt := coordStatus
+		cSteps := coordSteps
+		cTs := curNow.Format(time.RFC3339)
+		wTs := workerMod.Format(time.RFC3339)
+		mu.Unlock()
+
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"trajectorySummaries": map[string]interface{}{
+					coordID: map[string]interface{}{
+						"summary":          "Swarm grace test",
+						"status":           cSt,
+						"stepCount":        cSteps,
+						"lastModifiedTime": cTs,
+					},
+					workerID: map[string]interface{}{
+						"summary":          "Idle worker",
+						"status":           "CASCADE_RUN_STATUS_IDLE",
+						"stepCount":        12,
+						"lastModifiedTime": wTs,
+						"trajectoryMetadata": map[string]interface{}{
+							"parentConversationId": coordID,
+							"nestingDepth":         1,
+						},
+					},
+				},
+			})
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"status": cSt,
+				"trajectory": map[string]interface{}{
+					"trajectoryId": coordID,
+					"cascadeId":    coordID,
+					"steps": []map[string]interface{}{
+						{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"},
+						{
+							"type":            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+							"status":          "CORTEX_STEP_STATUS_DONE",
+							"plannerResponse": map[string]interface{}{"response": "任务已完成，结果已汇总。"},
+						},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockUpstream.Close()
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	sender := &mockSender{}
+	p := proxy.NewProxy(inspector.NewInspector(10 * time.Second))
+	p.SetTestUpstream(port, "test-token")
+
+	notif := NewNotifierWithSender(config.NotificationConfig{Enabled: true}, sender)
+	watcher := NewWatcher(p, notif)
+	watcher.swarmIdleGrace = 8 * time.Second
+	watcher.nowFunc = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curNow
+	}
+
+	// Baseline sync (RUNNING)
+	watcher.scanOnce()
+
+	// Coordinator drops to IDLE while unkilled worker was active just now -> enters 8s quiescence grace.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	coordStatus = "CASCADE_RUN_STATUS_IDLE"
+	coordSteps = 12
+	curNow = curNow.Add(1 * time.Second)
+	mu.Unlock()
+	if running := watcher.scanOnce(); running == 0 {
+		t.Fatalf("expected runningCount > 0 at start of Swarm quiescence grace")
+	}
+	if sender.count.Load() != 0 {
+		t.Fatalf("expected 0 pushes at start of Swarm quiescence grace, got %d", sender.count.Load())
+	}
+
+	// 4 seconds later: still within 8s grace -> still 0 pushes.
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	curNow = curNow.Add(4 * time.Second)
+	mu.Unlock()
+	watcher.scanOnce()
+	if sender.count.Load() != 0 {
+		t.Fatalf("expected 0 pushes at 4s inside 8s grace, got %d", sender.count.Load())
+	}
+
+	// 5 more seconds later (total 9s >= 8s grace) with no worker activity -> exactly 1 push!
+	time.Sleep(300 * time.Millisecond)
+	mu.Lock()
+	curNow = curNow.Add(5 * time.Second)
+	mu.Unlock()
+	if running := watcher.scanOnce(); running != 0 {
+		t.Fatalf("expected runningCount == 0 after Swarm quiescence grace elapsed, got %d", running)
+	}
+	if sender.count.Load() != 1 {
+		t.Fatalf("expected 1 push after Swarm quiescence grace elapsed, got %d", sender.count.Load())
+	}
+}
+
+func TestWatcherArchivedSessionFromSnapshotClearsKnownSession(t *testing.T) {
+	tmpHome := testutil.TempHome(t)
+	for _, k := range []string{
+		"ANTIGRAVITY_APP_DATA_DIR",
+		"MGY_ANTIGRAVITY_DATA_DIR",
+		"MULTIGRAVITY_ANTIGRAVITY_DATA_DIR",
+		"MGY_PREFER_TARGET",
+		"MULTIGRAVITY_PREFER_TARGET",
+		"MGY_STRICT_DATA_DIR",
+		"MULTIGRAVITY_STRICT_DATA_DIR",
+		"MGY_PROFILE",
+		"MULTIGRAVITY_PROFILE",
+	} {
+		t.Setenv(k, "")
+	}
+	desktopRoot := filepath.Join(tmpHome, ".gemini", "antigravity")
+	annDir := filepath.Join(desktopRoot, "annotations")
+	convDir := filepath.Join(desktopRoot, "conversations")
+	if err := os.MkdirAll(annDir, 0o700); err != nil {
+		t.Fatalf("mkdir annotations: %v", err)
+	}
+	if err := os.MkdirAll(convDir, 0o700); err != nil {
+		t.Fatalf("mkdir conversations: %v", err)
+	}
+
+	const cid = "55555555-5555-4555-8555-555555555555"
+	if err := os.WriteFile(filepath.Join(convDir, cid+".db"), []byte("db"), 0o600); err != nil {
+		t.Fatalf("write conv db: %v", err)
+	}
+
+	var mu sync.Mutex
+	archivedInSummary := false
+	statusVal := "CASCADE_RUN_STATUS_RUNNING"
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		isArch := archivedInSummary
+		st := statusVal
+		mu.Unlock()
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			annJSON := `{}`
+			if isArch {
+				annJSON = `{"archived": true}`
+			}
+			_, _ = w.Write([]byte(`{
+				"trajectorySummaries": {
+					"` + cid + `": {
+						"summary": "Session to archive",
+						"status": "` + st + `",
+						"stepCount": 5,
+						"annotations": ` + annJSON + `,
+						"lastModifiedTime": "2026-12-13T10:00:00Z"
+					}
+				}
+			}`))
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory") {
+			_, _ = w.Write([]byte(`{
+				"status": "` + st + `",
+				"trajectory": {
+					"trajectoryId": "` + cid + `",
+					"cascadeId": "` + cid + `",
+					"steps": [
+						{"type": "CORTEX_STEP_TYPE_USER_INPUT", "status": "CORTEX_STEP_STATUS_DONE"}
+					]
+				}
+			}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer mockUpstream.Close()
+
+	var laMu sync.Mutex
+	var laRequests []APNsLiveActivityRequest
+	apnsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req APNsLiveActivityRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		laMu.Lock()
+		laRequests = append(laRequests, req)
+		laMu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer apnsSrv.Close()
+
+	store, err := NewPushDeviceStore(filepath.Join(tmpHome, "push_devices.json"))
+	if err != nil {
+		t.Fatalf("NewPushDeviceStore: %v", err)
+	}
+	if err := store.UpsertLiveActivityToken("dev-arch-1", "ios", cid, strings.Repeat("aa", 32), "production"); err != nil {
+		t.Fatalf("UpsertLiveActivityToken: %v", err)
+	}
+
+	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
+	sender := &mockSender{}
+	p := proxy.NewProxy(inspector.NewInspector(time.Hour))
+	defer p.Shutdown()
+	p.SetTestUpstream(port, "test-token")
+
+	notif := NewNotifierWithSender(config.NotificationConfig{
+		Enabled:                 true,
+		APNSEnabled:             true,
+		APNSRelayURL:            apnsSrv.URL,
+		LiveActivityPushEnabled: true,
+	}, sender)
+	notif.AttachPushStore(store)
+	notif.AttachAPNsClient(NewAPNsRelayClient(apnsSrv.URL, store), true)
+	watcher := NewWatcher(p, notif)
+
+	// Baseline sync tracks running session; seed a pending approval key to verify archive cleanup.
+	watcher.scanOnce()
+	watcher.mu.Lock()
+	stEntry, tracked := watcher.knownSessions[cid]
+	if tracked {
+		stEntry.pendingApprovalKey = "pi:5:run_command"
+	}
+	watcher.mu.Unlock()
+	if !tracked {
+		t.Fatalf("expected running session %s to be tracked in knownSessions", cid)
+	}
+	if !notif.LiveActivity().HasStateForCascade(cid) {
+		t.Fatalf("expected Live Activity state for %s before archiving", cid)
+	}
+
+	// Session is archived -> Watcher uses snap.ArchivedIDs to evict from knownSessions,
+	// dismiss the pending approval, and immediately end the Live Activity without a completion alert.
+	mu.Lock()
+	archivedInSummary = true
+	statusVal = "CASCADE_RUN_STATUS_IDLE"
+	mu.Unlock()
+
+	if running := watcher.scanOnce(); running != 0 {
+		t.Fatalf("expected 0 running tasks after session archived, got %d", running)
+	}
+	watcher.mu.RLock()
+	_, stillTracked := watcher.knownSessions[cid]
+	watcher.mu.RUnlock()
+	if stillTracked {
+		t.Fatalf("expected archived session %s to be removed from knownSessions", cid)
+	}
+
+	sender.mu.Lock()
+	payloads := append([]PushPayload(nil), sender.payloads...)
+	sender.mu.Unlock()
+	if len(payloads) != 1 || payloads[0].Action != "dismiss_approval" || payloads[0].CascadeID != cid {
+		t.Fatalf("expected exactly 1 dismiss_approval push for %s, got %+v", cid, payloads)
+	}
+
+	laMu.Lock()
+	laCopy := append([]APNsLiveActivityRequest(nil), laRequests...)
+	laMu.Unlock()
+	if len(laCopy) != 1 || laCopy[0].Event != "end" {
+		t.Fatalf("expected Live Activity end event on archive, got %+v", laCopy)
+	}
+	if notif.LiveActivity().HasStateForCascade(cid) {
+		t.Fatalf("expected Live Activity state for %s to be cleared after archiving", cid)
+	}
+}

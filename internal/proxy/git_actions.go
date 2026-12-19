@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"antigravity-mobile/internal/procutil"
 )
 
 // 手机端 Git 提交：直接在会话所属工作区执行 git status / add / commit / push，
@@ -33,12 +35,14 @@ import (
 //   - 不读取、不转发任何凭据，认证沿用本机 git 的现有配置。
 
 const (
-	gitStatusTimeout  = 15 * time.Second
-	gitStatusCacheTTL = 4 * time.Second
-	gitCommitTimeout  = 60 * time.Second
-	gitPushTimeout    = 120 * time.Second
-	gitMaxOutput      = 64 * 1024
-	gitMaxMessageLen  = 8000
+	gitStatusTimeout         = 15 * time.Second
+	gitStatusCacheTTL        = 4 * time.Second
+	maxGitStatusCacheEntries = 256
+	maxGitPRWarmupEntries    = 512
+	gitCommitTimeout         = 60 * time.Second
+	gitPushTimeout           = 120 * time.Second
+	gitMaxOutput             = 64 * 1024
+	gitMaxMessageLen         = 8000
 )
 
 type gitStatusCacheEntry struct {
@@ -64,6 +68,30 @@ func cloneGitStatusResponse(src GitStatusResponse) *GitStatusResponse {
 		cp.Files = append([]GitFileStatus(nil), src.Files...)
 	}
 	return &cp
+}
+
+func putGitStatusCacheLocked(key string, res GitStatusResponse, storeNow time.Time) {
+	if len(gitStatusCache) >= maxGitStatusCacheEntries {
+		if _, exists := gitStatusCache[key]; !exists {
+			for k, v := range gitStatusCache {
+				if storeNow.Sub(v.fetchedAt) >= gitStatusCacheTTL {
+					delete(gitStatusCache, k)
+				}
+			}
+			for len(gitStatusCache) >= maxGitStatusCacheEntries {
+				for k := range gitStatusCache {
+					delete(gitStatusCache, k)
+					if len(gitStatusCache) <= maxGitStatusCacheEntries/2 {
+						break
+					}
+				}
+			}
+		}
+	}
+	gitStatusCache[key] = gitStatusCacheEntry{
+		res:       *cloneGitStatusResponse(res),
+		fetchedAt: storeNow,
+	}
 }
 
 func invalidateGitStatusCache(repoRoot string) {
@@ -111,10 +139,7 @@ func gitStatusCached(ctx context.Context, repoRoot string, forceRefresh bool) (*
 
 	gitStatusCacheMu.Lock()
 	if err == nil && res != nil {
-		gitStatusCache[key] = gitStatusCacheEntry{
-			res:       *cloneGitStatusResponse(*res),
-			fetchedAt: time.Now(),
-		}
+		putGitStatusCacheLocked(key, *res, time.Now())
 	}
 	if gitStatusCalls[key] == inflight {
 		delete(gitStatusCalls, key)
@@ -181,6 +206,7 @@ type GitStatusResponse struct {
 	Ahead        int                  `json:"ahead"`
 	Behind       int                  `json:"behind"`
 	Detached     bool                 `json:"detached"`
+	IsWorktree   bool                 `json:"isWorktree,omitempty"`
 	Files        []GitFileStatus      `json:"files"`
 	Clean        bool                 `json:"clean"`
 	GitHubTarget *GitHubBranchTarget  `json:"githubTarget,omitempty"`
@@ -206,7 +232,8 @@ type GitCommitResponse struct {
 }
 
 type gitCascadeRequest struct {
-	CascadeID string `json:"cascadeId"`
+	CascadeID    string `json:"cascadeId"`
+	WorkspaceURI string `json:"workspaceUri,omitempty"`
 }
 
 // ---------------------------------------------------------------------------
@@ -233,7 +260,7 @@ func runGit(parent context.Context, dir string, timeout time.Duration, args ...s
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...))
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0", // 绝不在无人值守的网关上等待用户名密码
 		"GIT_OPTIONAL_LOCKS=0",
@@ -361,6 +388,20 @@ func gitStatus(ctx context.Context, repoRoot string) (*GitStatusResponse, error)
 	}
 	res := parseGitStatus(out)
 	res.RepoName = filepath.Base(repoRoot)
+	if wtOut, wtErr := runGit(ctx, repoRoot, 5*time.Second, "rev-parse", "--git-dir", "--git-common-dir"); wtErr == nil {
+		lines := strings.Split(strings.TrimSpace(wtOut), "\n")
+		if len(lines) >= 2 {
+			gd := filepath.Clean(strings.TrimSpace(lines[0]))
+			gcd := filepath.Clean(strings.TrimSpace(lines[1]))
+			if !filepath.IsAbs(gd) {
+				gd = filepath.Clean(filepath.Join(repoRoot, gd))
+			}
+			if !filepath.IsAbs(gcd) {
+				gcd = filepath.Clean(filepath.Join(repoRoot, gcd))
+			}
+			res.IsWorktree = gd != "" && gcd != "" && gd != gcd
+		}
+	}
 	return &res, nil
 }
 
@@ -606,8 +647,8 @@ func parseGitHubRemoteURL(raw string) (host, owner, repo string, ok bool) {
 func fetchGitHubPRsFromGH(ctx context.Context, repoRoot string) []GitPullRequestItem {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gh", "pr", "list", "--state", "all", "--limit", "20",
-		"--json", "number,title,url,state,author,headRefName,baseRefName")
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, "gh", "pr", "list", "--state", "all", "--limit", "20",
+		"--json", "number,title,url,state,author,headRefName,baseRefName"))
 	cmd.Dir = repoRoot
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
@@ -827,22 +868,45 @@ func (p *Proxy) fetchWorkspaceGitHubPullRequests(parent context.Context, repoRoo
 	return target, prs
 }
 
-// workspaceURIsFromSummaries extracts workspace folder URIs of one cascade from a GetAllCascadeTrajectories body.
+// workspaceURIsFromSummaries extracts workspace folder URIs of one cascade from a GetAllCascadeTrajectories body,
+// preferring live workspaces[] entries and falling back to trajectoryMetadata.workspaceUris.
 func workspaceURIsFromSummaries(body []byte, cascadeID string) []string {
 	var parsed struct {
 		Summaries map[string]struct {
 			Workspaces []struct {
 				URI string `json:"workspaceFolderAbsoluteUri"`
 			} `json:"workspaces"`
+			TrajectoryMetadata *struct {
+				WorkspaceUris []string `json:"workspaceUris"`
+			} `json:"trajectoryMetadata"`
 		} `json:"trajectorySummaries"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil
 	}
+	entry, ok := parsed.Summaries[cascadeID]
+	if !ok {
+		return nil
+	}
 	var uris []string
-	for _, w := range parsed.Summaries[cascadeID].Workspaces {
-		if w.URI != "" {
-			uris = append(uris, w.URI)
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if _, dup := seen[raw]; dup {
+			return
+		}
+		seen[raw] = struct{}{}
+		uris = append(uris, raw)
+	}
+	for _, w := range entry.Workspaces {
+		add(w.URI)
+	}
+	if entry.TrajectoryMetadata != nil {
+		for _, u := range entry.TrajectoryMetadata.WorkspaceUris {
+			add(u)
 		}
 	}
 	return uris
@@ -868,7 +932,16 @@ func (p *Proxy) resolveCascadeRepo(ctx context.Context, cascadeID string, port i
 			continue
 		}
 		if root, err := gitRepoRoot(ctx, dir); err == nil {
-			return root, nil
+			cleanRoot := filepath.Clean(root)
+			if !isDriveRoot(cleanRoot) && !isBlockedSensitiveResolvedPath(cleanRoot) {
+				if hasExplicitAllowedWorkspaceRoots() || IsSafeFilePath(dir) {
+					if IsSafeFilePath(cleanRoot) {
+						return root, nil
+					}
+				} else if IsSafeReadableFilePath(cleanRoot) {
+					return root, nil
+				}
+			}
 		}
 	}
 	return "", errNotGitRepo
@@ -925,27 +998,106 @@ func gitErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
+// resolveDraftWorkspaceRepo resolves a validated local workspace URI to its git repository root
+// for read-only status checks (e.g. mobile New Chat Launchpad before the first message creates a cascadeId).
+func (p *Proxy) resolveDraftWorkspaceRepo(ctx context.Context, rawURI string) (string, error) {
+	wsURI := strings.TrimSpace(rawURI)
+	if wsURI == "" || wsURI == "file://" || isRemoteURI(wsURI) {
+		return "", errNotGitRepo
+	}
+	resolvedWS, wsErr := validateWorkspaceDir(wsURI, false)
+	if wsErr != nil && !hasExplicitAllowedWorkspaceRoots() {
+		if projects, err := p.GetProjects(); err == nil && len(projects) > 0 {
+			paths := make([]string, 0, len(projects))
+			for _, prj := range projects {
+				if isRemoteURI(prj.URI) {
+					continue
+				}
+				if prj.Path != "" {
+					paths = append(paths, prj.Path)
+				} else if prj.URI != "" {
+					paths = append(paths, prj.URI)
+				}
+			}
+			syncDiscoveredWorkspaceRoots(paths)
+		}
+		resolvedWS, wsErr = validateWorkspaceDir(wsURI, false)
+	}
+	if wsErr != nil {
+		return "", wsErr
+	}
+	root, err := gitRepoRoot(ctx, resolvedWS)
+	if err != nil {
+		return "", errNotGitRepo
+	}
+	if cleanRoot := filepath.Clean(root); isDriveRoot(cleanRoot) || !IsSafeFilePath(cleanRoot) {
+		return "", errNotGitRepo
+	}
+	return root, nil
+}
+
 // HandleGitStatus handles POST /gateway/git/status.
 func (p *Proxy) HandleGitStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	var req gitCascadeRequest
-	cascadeID, port, token, ok := p.decodeGitCascadeRequest(w, r, &req)
-	if !ok {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
+		writeJSONError(w, "Invalid request body", http.StatusBadRequest)
 		return
 	}
-	repo, err := p.resolveCascadeRepo(r.Context(), cascadeID, port, token)
-	if err != nil {
-		writeJSONError(w, err.Error(), gitErrorStatus(err))
+	cascadeID := strings.TrimSpace(req.CascadeID)
+	workspaceURI := strings.TrimSpace(req.WorkspaceURI)
+
+	var (
+		repo  string
+		err   error
+		port  int
+		token string
+	)
+	if cascadeID != "" {
+		if !cascadeIDRe.MatchString(cascadeID) {
+			writeJSONError(w, "cascadeId is invalid", http.StatusBadRequest)
+			return
+		}
+		port, token = p.ActiveUpstream()
+		if port == 0 {
+			writeJSONError(w, "No active Antigravity upstream", http.StatusServiceUnavailable)
+			return
+		}
+		repo, err = p.resolveCascadeRepo(r.Context(), cascadeID, port, token)
+		if err != nil {
+			writeJSONError(w, err.Error(), gitErrorStatus(err))
+			return
+		}
+	} else if workspaceURI != "" {
+		port, token = p.ActiveUpstream()
+		repo, err = p.resolveDraftWorkspaceRepo(r.Context(), workspaceURI)
+		if err != nil {
+			status := gitErrorStatus(err)
+			if !errors.Is(err, errNotGitRepo) {
+				status = http.StatusForbidden
+			}
+			writeJSONError(w, err.Error(), status)
+			return
+		}
+	} else {
+		writeJSONError(w, "cascadeId is required", http.StatusBadRequest)
 		return
 	}
+
 	forceRefresh := r.URL.Query().Get("refresh") == "1"
 	st, err := gitStatusCached(r.Context(), repo, forceRefresh)
 	if err != nil {
 		writeJSONError(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if target, prs := p.fetchWorkspaceGitHubPullRequests(r.Context(), repo, st.Branch, port, token); target != nil || len(prs) > 0 {
-		st.GitHubTarget = target
-		st.PullRequests = prs
+	if port != 0 {
+		if target, prs := p.fetchWorkspaceGitHubPullRequests(r.Context(), repo, st.Branch, port, token); target != nil || len(prs) > 0 {
+			st.GitHubTarget = target
+			st.PullRequests = prs
+		}
 	}
 	writeGitJSON(w, st)
 }
@@ -1092,9 +1244,9 @@ func lookupGitHubPRViaGH(ctx context.Context, ref GitHubPullRequestRef) (GitPull
 	if ref.Host != "" && !strings.EqualFold(ref.Host, "github.com") {
 		repoSlug = ref.Host + "/" + repoSlug
 	}
-	cmd := exec.CommandContext(ctx, "gh", "pr", "view", strconv.Itoa(ref.Number),
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, "gh", "pr", "view", strconv.Itoa(ref.Number),
 		"--repo", repoSlug,
-		"--json", "number,title,url,state,isDraft,author,headRefName,baseRefName,body")
+		"--json", "number,title,url,state,isDraft,author,headRefName,baseRefName,body"))
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		return GitPullRequestItem{}, false
@@ -1308,20 +1460,7 @@ func (p *Proxy) HandleGitHubPullRequests(w http.ResponseWriter, r *http.Request)
 		}
 
 		gitPRRefCacheMu.Lock()
-		if len(gitPRRefCache) >= 256 {
-			for k, v := range gitPRRefCache {
-				if time.Since(v.fetchedAt) >= gitPRTTL {
-					delete(gitPRRefCache, k)
-				}
-			}
-		}
-		storeAt := time.Now()
-		for _, ref := range missing {
-			key := prRefCacheKey(ref)
-			if item, ok := resultsByKey[key]; ok {
-				gitPRRefCache[key] = gitPRRefCacheEntry{item: item, fetchedAt: storeAt}
-			}
-		}
+		storeGitPRRefCacheLocked(missing, resultsByKey, time.Now())
 		gitPRRefCacheMu.Unlock()
 	}
 
@@ -1332,6 +1471,30 @@ func (p *Proxy) HandleGitHubPullRequests(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	writeJSONStatus(w, http.StatusOK, map[string]interface{}{"pullRequests": out})
+}
+
+func storeGitPRRefCacheLocked(refs []GitHubPullRequestRef, resultsByKey map[string]GitPullRequestItem, storeAt time.Time) {
+	if len(gitPRRefCache) >= 256 {
+		for k, v := range gitPRRefCache {
+			if storeAt.Sub(v.fetchedAt) >= gitPRTTL {
+				delete(gitPRRefCache, k)
+			}
+		}
+		for len(gitPRRefCache) >= 256 {
+			for k := range gitPRRefCache {
+				delete(gitPRRefCache, k)
+				if len(gitPRRefCache) <= 128 {
+					break
+				}
+			}
+		}
+	}
+	for _, ref := range refs {
+		key := prRefCacheKey(ref)
+		if item, ok := resultsByKey[key]; ok {
+			gitPRRefCache[key] = gitPRRefCacheEntry{item: item, fetchedAt: storeAt}
+		}
+	}
 }
 
 type gitRepoRootFastEntry struct {
@@ -1469,20 +1632,45 @@ func cachedWorkspacePullRequest(wsURIs []string, port int) (branch string, pr *G
 	return "", nil, "", false
 }
 
+func recordGitPRWarmupLocked(key string, now time.Time) bool {
+	if last, ok := gitPRWarmupLastAt[key]; ok && now.Sub(last) < 60*time.Second {
+		return false
+	}
+	if len(gitPRWarmupLastAt) >= maxGitPRWarmupEntries {
+		if _, exists := gitPRWarmupLastAt[key]; !exists {
+			for k, ts := range gitPRWarmupLastAt {
+				if now.Sub(ts) >= 60*time.Second {
+					delete(gitPRWarmupLastAt, k)
+				}
+			}
+			for len(gitPRWarmupLastAt) >= maxGitPRWarmupEntries {
+				for k := range gitPRWarmupLastAt {
+					delete(gitPRWarmupLastAt, k)
+					if len(gitPRWarmupLastAt) <= maxGitPRWarmupEntries/2 {
+						break
+					}
+				}
+			}
+		}
+	}
+	gitPRWarmupLastAt[key] = now
+	return true
+}
+
 func (p *Proxy) scheduleWorkspacePRWarmup(repoRoot, branch string, port int, token string) {
 	if p == nil || port <= 0 || repoRoot == "" {
 		return
 	}
 	key := fmt.Sprintf("%d|%s|%s", port, filepath.Clean(repoRoot), branch)
+	now := time.Now()
 	gitPRWarmupMu.Lock()
-	if last, ok := gitPRWarmupLastAt[key]; ok && time.Since(last) < 60*time.Second {
+	if !recordGitPRWarmupLocked(key, now) {
 		gitPRWarmupMu.Unlock()
 		return
 	}
-	gitPRWarmupLastAt[key] = time.Now()
 	gitPRWarmupMu.Unlock()
 
-	go func() {
+	safeGo("git.workspacePRWarmup", func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_, prs := p.fetchWorkspaceGitHubPullRequests(ctx, repoRoot, branch, port, token)
@@ -1490,5 +1678,5 @@ func (p *Proxy) scheduleWorkspacePRWarmup(repoRoot, branch string, port int, tok
 			p.invalidateAllTrajectories()
 			p.events.requestCheck()
 		}
-	}()
+	})
 }

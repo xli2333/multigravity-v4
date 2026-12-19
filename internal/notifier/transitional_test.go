@@ -66,11 +66,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "正在调用 ego-browser 刷新雪球有效会话并加载最新 WAF 凭证..."},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "正在调用 ego-browser 刷新雪球有效会话并加载最新 WAF 凭证..."},
 			},
 		},
 	}
@@ -102,11 +98,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "Done."},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "Done."},
 			},
 		},
 	}
@@ -121,11 +113,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "正在等待槽位检索结果返回..."},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "正在等待槽位检索结果返回..."},
 			},
 		},
 	}
@@ -140,11 +128,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "所有改动已在上一轮中自动完成提交并成功推送至远端：\n- 当前最新 Commit: db1df14"},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "所有改动已在上一轮中自动完成提交并成功推送至远端：\n- 当前最新 Commit: db1df14"},
 			},
 		},
 	}
@@ -179,11 +163,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "服务已顺利完成启动。"},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "服务已顺利完成启动。"},
 			},
 		},
 	}
@@ -203,11 +183,7 @@ func TestIsCascadeInProgress(t *testing.T) {
 			{
 				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
 				Status: "CORTEX_STEP_STATUS_DONE",
-				PlannerResponse: &struct {
-					Response         string `json:"response"`
-					Thinking         string `json:"thinking"`
-					ThinkingDuration string `json:"thinkingDuration,omitempty"`
-				}{Response: "服务已顺利完成启动。"},
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "服务已顺利完成启动。"},
 			},
 		},
 	}
@@ -230,5 +206,162 @@ func TestIsCascadeInProgress(t *testing.T) {
 	}
 	if inProgress, _ := IsCascadeInProgress(detailsNonDaemonNotice, false); !inProgress {
 		t.Errorf("expected inProgress=true when a non-daemon background task notice precedes a short reply")
+	}
+}
+
+func TestIsCascadeInProgressWithSignals(t *testing.T) {
+	finalDetails := &proxy.TrajectoryDetails{
+		Steps: []proxy.TrajectoryStep{
+			{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+			{
+				Type:   "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+				Status: "CORTEX_STEP_STATUS_DONE",
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{
+					Response: "All tasks completed cleanly.",
+				},
+			},
+		},
+	}
+
+	// 1. Upstream summary notFullyIdle=true without standing daemons keeps turn in progress.
+	if inProg, _ := IsCascadeInProgressWithSignals(finalDetails, CascadeProgressSignals{
+		SummaryNotFullyIdle: true,
+	}); !inProg {
+		t.Errorf("expected inProgress=true when SummaryNotFullyIdle=true and no standing daemons exist")
+	}
+
+	// 2. Standing daemon accounts for SummaryBgTaskCount=1 + SummaryNotFullyIdle=true -> must NOT block.
+	daemonDetails := &proxy.TrajectoryDetails{
+		RunningTasks: []proxy.RunningTaskItem{
+			{ID: "daemon-1", CommandLine: "npm run dev", IsDaemon: true},
+		},
+		Steps: finalDetails.Steps,
+	}
+	if inProg, reason := IsCascadeInProgressWithSignals(daemonDetails, CascadeProgressSignals{
+		SummaryNotFullyIdle: true,
+		SummaryBgTaskCount:  1,
+	}); inProg {
+		t.Errorf("expected inProgress=false when standing daemon explains SummaryBgTaskCount=1, got true (%s)", reason)
+	}
+
+	// 3. Standing daemon + an extra non-daemon background task (SummaryBgTaskCount=2) -> must block.
+	if inProg, _ := IsCascadeInProgressWithSignals(daemonDetails, CascadeProgressSignals{
+		SummaryNotFullyIdle: true,
+		SummaryBgTaskCount:  2,
+	}); !inProg {
+		t.Errorf("expected inProgress=true when SummaryBgTaskCount (2) exceeds standing daemon count (1)")
+	}
+
+	// 4. Active Swarm worker holding background task (BusyWorkerCount > 0) -> must block.
+	if inProg, _ := IsCascadeInProgressWithSignals(finalDetails, CascadeProgressSignals{
+		SwarmState: &proxy.SwarmActivityState{
+			HasSwarm:        true,
+			LiveWorkerCount: 2,
+			BusyWorkerCount: 1,
+		},
+	}); !inProg {
+		t.Errorf("expected inProgress=true when Swarm BusyWorkerCount > 0")
+	}
+
+	// 5. Recent unread Swarm board wakeup -> must block.
+	if inProg, _ := IsCascadeInProgressWithSignals(finalDetails, CascadeProgressSignals{
+		SwarmState: &proxy.SwarmActivityState{
+			HasSwarm:            true,
+			LiveWorkerCount:     1,
+			HasPendingBoardWake: true,
+		},
+	}); !inProg {
+		t.Errorf("expected inProgress=true when Swarm HasPendingBoardWake=true")
+	}
+
+	// 6. Finished Swarm with unkilled idle workers and final reply -> must NOT block in IsCascadeInProgressWithSignals.
+	if inProg, reason := IsCascadeInProgressWithSignals(finalDetails, CascadeProgressSignals{
+		SwarmState: &proxy.SwarmActivityState{
+			HasSwarm:        true,
+			LiveWorkerCount: 2,
+		},
+	}); inProg {
+		t.Errorf("expected inProgress=false for quiet Swarm with final user reply, got true (%s)", reason)
+	}
+
+	// 7. Coordinator parked in swarm_wait at end of turn -> must block even if earlier text existed.
+	var waitStep proxy.TrajectoryStep
+	waitStep.Type = "CORTEX_STEP_TYPE_GENERIC"
+	waitStep.Status = "CORTEX_STEP_STATUS_DONE"
+	waitStep.Metadata.ToolCall = &struct {
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		ArgumentsJson string `json:"argumentsJson,omitempty"`
+	}{
+		ID:   "call_wait",
+		Name: "swarm_wait",
+	}
+	detailsSwarmWait := &proxy.TrajectoryDetails{
+		Steps: []proxy.TrajectoryStep{
+			{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+			{
+				Type:            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+				Status:          "CORTEX_STEP_STATUS_DONE",
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "Dispatched workers."},
+			},
+			waitStep,
+		},
+	}
+	if inProg, _ := IsCascadeInProgressWithSignals(detailsSwarmWait, CascadeProgressSignals{}); !inProg {
+		t.Errorf("expected inProgress=true when coordinator ends turn with swarm_wait")
+	}
+
+	// 8. Coordinator dispatched post_message with no final reply while live workers exist -> must block.
+	var postStep proxy.TrajectoryStep
+	postStep.Type = "CORTEX_STEP_TYPE_GENERIC"
+	postStep.Status = "CORTEX_STEP_STATUS_DONE"
+	postStep.Metadata.ToolCall = &struct {
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		ArgumentsJson string `json:"argumentsJson,omitempty"`
+	}{
+		ID:   "call_post",
+		Name: "post_message",
+	}
+	detailsPostOnly := &proxy.TrajectoryDetails{
+		Steps: []proxy.TrajectoryStep{
+			{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+			postStep,
+		},
+	}
+	if inProg, _ := IsCascadeInProgressWithSignals(detailsPostOnly, CascadeProgressSignals{
+		SwarmState: &proxy.SwarmActivityState{HasSwarm: true, LiveWorkerCount: 1},
+	}); !inProg {
+		t.Errorf("expected inProgress=true when coordinator dispatched post_message without final reply")
+	}
+
+	// 9. Coordinator called swarm(kill) and gave final summary -> must NOT block.
+	var killStep proxy.TrajectoryStep
+	killStep.Type = "CORTEX_STEP_TYPE_GENERIC"
+	killStep.Status = "CORTEX_STEP_STATUS_DONE"
+	killStep.Metadata.ToolCall = &struct {
+		ID            string `json:"id"`
+		Name          string `json:"name"`
+		ArgumentsJson string `json:"argumentsJson,omitempty"`
+	}{
+		ID:            "call_kill",
+		Name:          "swarm",
+		ArgumentsJson: `{"action":"kill","name":"worker-1"}`,
+	}
+	detailsKillAndDone := &proxy.TrajectoryDetails{
+		Steps: []proxy.TrajectoryStep{
+			{Type: "CORTEX_STEP_TYPE_USER_INPUT", Status: "CORTEX_STEP_STATUS_DONE"},
+			killStep,
+			{
+				Type:            "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+				Status:          "CORTEX_STEP_STATUS_DONE",
+				PlannerResponse: &proxy.TrajectoryPlannerResponse{Response: "All done."},
+			},
+		},
+	}
+	if inProg, reason := IsCascadeInProgressWithSignals(detailsKillAndDone, CascadeProgressSignals{
+		SwarmState: &proxy.SwarmActivityState{HasSwarm: true, LiveWorkerCount: 1},
+	}); inProg {
+		t.Errorf("expected inProgress=false after swarm(kill) + final reply, got true (%s)", reason)
 	}
 }

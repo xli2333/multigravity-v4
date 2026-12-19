@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"antigravity-mobile/internal/securefile"
 )
 
 const adminTokenFileName = "admin_token"
@@ -23,21 +25,28 @@ func DefaultAdminTokenPath() string {
 }
 
 // EnsureAdminToken loads MULTIGRAVITY_ADMIN_TOKEN from the environment or a 0600 file.
-// When a tunnel is enabled and no token exists, a random token is generated so
-// local tools such as `mgy pair` can authenticate without trusting loopback.
+// When a tunnel is enabled and no token file exists, a random token is generated and persisted atomically.
+// Fails closed if an existing admin_token file is unreadable or empty/corrupt instead of overwriting it.
 func EnsureAdminToken(tunnelEnabled bool) (path string, generated bool, err error) {
 	if GetAdminToken() != "" {
 		return "", false, nil
 	}
 
 	path = DefaultAdminTokenPath()
-	if b, readErr := os.ReadFile(path); readErr == nil {
-		if tok := strings.TrimSpace(string(b)); tok != "" {
-			if setErr := os.Setenv("MULTIGRAVITY_ADMIN_TOKEN", tok); setErr != nil {
-				return path, false, setErr
-			}
-			return path, false, nil
+	b, readErr := os.ReadFile(path)
+	if readErr == nil {
+		tok := strings.TrimSpace(string(b))
+		if tok == "" {
+			return path, false, fmt.Errorf("admin_token file %s is empty or corrupt", path)
 		}
+		_ = securefile.Restrict(path)
+		if setErr := os.Setenv("MULTIGRAVITY_ADMIN_TOKEN", tok); setErr != nil {
+			return path, false, setErr
+		}
+		return path, false, nil
+	}
+	if !os.IsNotExist(readErr) {
+		return path, false, fmt.Errorf("read admin_token %s: %w", path, readErr)
 	}
 
 	if !tunnelEnabled {
@@ -49,11 +58,8 @@ func EnsureAdminToken(tunnelEnabled bool) (path string, generated bool, err erro
 		return "", false, fmt.Errorf("generate admin token: %w", err)
 	}
 	tok := hex.EncodeToString(raw)
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return "", false, err
-	}
-	if err := os.WriteFile(path, []byte(tok+"\n"), 0600); err != nil {
-		return "", false, err
+	if err := securefile.WriteFileAtomic(path, []byte(tok+"\n")); err != nil {
+		return "", false, fmt.Errorf("persist admin_token %s: %w", path, err)
 	}
 	if err := os.Setenv("MULTIGRAVITY_ADMIN_TOKEN", tok); err != nil {
 		return path, true, err

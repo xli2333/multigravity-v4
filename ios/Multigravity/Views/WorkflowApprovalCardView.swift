@@ -6,20 +6,24 @@ public struct WorkflowApprovalCardView: View {
     public let interaction: PendingInteraction
     public let isSubmitting: Bool
     public let onSubmit: (String, String?) -> Void
+    public let onEditingChange: ((Bool) -> Void)?
     
     @State private var isCodeExpanded: Bool = false
     @State private var isScriptCopied: Bool = false
     @State private var showFeedbackInput: Bool = false
     @State private var feedbackText: String = ""
+    @FocusState private var isFeedbackFocused: Bool
     
     public init(
         interaction: PendingInteraction,
         isSubmitting: Bool,
-        onSubmit: @escaping (String, String?) -> Void
+        onSubmit: @escaping (String, String?) -> Void,
+        onEditingChange: ((Bool) -> Void)? = nil
     ) {
         self.interaction = interaction
         self.isSubmitting = isSubmitting
         self.onSubmit = onSubmit
+        self.onEditingChange = onEditingChange
     }
     
     private var approval: WorkflowApprovalDetails? {
@@ -75,15 +79,22 @@ public struct WorkflowApprovalCardView: View {
                     Text("Workflow 执行审批")
                         .font(.system(size: 14.5, weight: .bold))
                         .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.84)
                     Text("Agent 申请执行多智能体 Python 编排脚本")
                         .font(.system(size: 11.5))
                         .foregroundColor(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 
                 Spacer()
                 
                 Text("安全确认")
                     .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                     .foregroundColor(.indigo)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
@@ -136,6 +147,7 @@ public struct WorkflowApprovalCardView: View {
                                     Text(p)
                                         .font(.system(size: 11.5, weight: .medium))
                                         .foregroundColor(.primary)
+                                        .lineLimit(1)
                                 }
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
@@ -143,6 +155,7 @@ public struct WorkflowApprovalCardView: View {
                                 .cornerRadius(8)
                             }
                         }
+                        .padding(.trailing, 4)
                     }
                 }
             }
@@ -177,9 +190,7 @@ public struct WorkflowApprovalCardView: View {
                             }
                         }) {
                             HStack(spacing: 5) {
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 10.5, weight: .bold))
-                                    .rotationEffect(.degrees(isCodeExpanded ? 90 : 0))
+                                AccordionChevronImage(isExpanded: isCodeExpanded, size: 10.5, weight: .bold)
                                 let lineCount = scriptContent.components(separatedBy: "\n").count
                                 Text(isCodeExpanded ? String(localized: "收起 Python 脚本") : String(localized: "查看 Python 脚本源码"))
                                     .font(.system(size: 11.5, weight: .semibold))
@@ -243,8 +254,10 @@ public struct WorkflowApprovalCardView: View {
                         TextField("例如：请减少并发数，先审查 auth 模块...", text: $feedbackText)
                             .font(.system(size: 12.5))
                             .textFieldStyle(.roundedBorder)
+                            .focused($isFeedbackFocused)
                         
                         Button(action: {
+                            isFeedbackFocused = false
                             onSubmit("5", feedbackText.isEmpty ? String(localized: "用户拒绝执行该工作流") : feedbackText)
                         }) {
                             Text("发送打回")
@@ -295,6 +308,9 @@ public struct WorkflowApprovalCardView: View {
                     }) {
                         Text("本会话始终允许")
                             .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(Color(uiColor: .tertiarySystemFill))
@@ -310,6 +326,9 @@ public struct WorkflowApprovalCardView: View {
                     }) {
                         Text("拒绝执行")
                             .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(Color.red.opacity(0.12))
@@ -327,6 +346,9 @@ public struct WorkflowApprovalCardView: View {
                     }) {
                         Text(showFeedbackInput ? String(localized: "收起反馈") : String(localized: "补充反馈打回"))
                             .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.72)
+                            .padding(.horizontal, 6)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .background(Color(uiColor: .tertiarySystemFill))
@@ -347,5 +369,17 @@ public struct WorkflowApprovalCardView: View {
                 .stroke(Color.indigo.opacity(0.35), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(0.08), radius: 6, x: 0, y: 3)
+        .onChange(of: isFeedbackFocused) { _, focused in
+            onEditingChange?(focused)
+        }
+        .onChange(of: showFeedbackInput) { _, showing in
+            if !showing {
+                isFeedbackFocused = false
+                onEditingChange?(false)
+            }
+        }
+        .onDisappear {
+            onEditingChange?(false)
+        }
     }
 }

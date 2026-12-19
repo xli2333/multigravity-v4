@@ -7,9 +7,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
+
+	"antigravity-mobile/internal/securefile"
 )
 
 func TestGetQuotas(t *testing.T) {
@@ -187,15 +188,74 @@ func TestFormatResetFriendly(t *testing.T) {
 	}
 }
 
+func TestMakeMetricFullQuotaWithoutResetTimeIsReady(t *testing.T) {
+	full := 1.0
+	m := makeMetric(&full, "")
+	if m == nil {
+		t.Fatal("expected non-nil metric")
+	}
+	if m.RemainingPercent != 100.0 {
+		t.Errorf("expected RemainingPercent 100.0, got %v", m.RemainingPercent)
+	}
+	if m.ResetFriendly != "已就绪" {
+		t.Errorf("expected ResetFriendly '已就绪' for full bucket without resetTime, got %q", m.ResetFriendly)
+	}
+	if m.ResetTime != "" {
+		t.Errorf("expected empty ResetTime, got %q", m.ResetTime)
+	}
+
+	// Whitespace-only resetTime at full quota should also resolve to ready.
+	mWS := makeMetric(&full, "   ")
+	if mWS == nil || mWS.ResetFriendly != "已就绪" || mWS.ResetTime != "" {
+		t.Errorf("expected whitespace resetTime at 100%% to normalize to ready, got %+v", mWS)
+	}
+
+	// Partial quota without resetTime must still report unknown.
+	partial := 0.8
+	mPartial := makeMetric(&partial, "")
+	if mPartial == nil || mPartial.ResetFriendly != "未知" {
+		t.Errorf("expected ResetFriendly '未知' for partial bucket without resetTime, got %+v", mPartial)
+	}
+
+	// Full quota with an explicit future resetTime preserves the formatted countdown.
+	future := time.Now().Add(2*time.Hour + 15*time.Minute + 20*time.Second).Format(time.RFC3339)
+	mFuture := makeMetric(&full, future)
+	if mFuture == nil || mFuture.ResetFriendly != "2h 15m" || mFuture.ResetTime != future {
+		t.Errorf("expected explicit future resetTime to be preserved, got %+v", mFuture)
+	}
+}
+
 func TestEnsureCockpitAntigravityConfig_AlignsConfig(t *testing.T) {
 	origChecker := cockpitProcessChecker
 	cockpitProcessChecker = func() bool { return false }
 	t.Cleanup(func() { cockpitProcessChecker = origChecker })
 
-	tmpDir := t.TempDir()
-	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+	tmpRoot := t.TempDir()
+	cockpitDir := filepath.Join(tmpRoot, "cockpit")
+	if err := os.MkdirAll(cockpitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", tmpRoot)
+	t.Setenv("USERPROFILE", tmpRoot)
+	t.Setenv("APPDATA", filepath.Join(tmpRoot, "AppData", "Roaming"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpRoot, ".config"))
+	t.Setenv("COCKPIT_DATA_DIR", cockpitDir)
+	t.Setenv("COCKPIT_TOOLS_DATA_DIR", cockpitDir)
 
-	configFile := filepath.Join(tmpDir, "config.json")
+	fakeApp := filepath.Join(tmpRoot, "Applications", "Antigravity.app")
+	macOSDir := filepath.Join(fakeApp, "Contents", "MacOS")
+	if err := os.MkdirAll(macOSDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(macOSDir, "Antigravity"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	origDetect := detectAntigravityAppPathFn
+	detectAntigravityAppPathFn = func() string { return fakeApp }
+	t.Cleanup(func() { detectAntigravityAppPathFn = origDetect })
+
+	configFile := filepath.Join(cockpitDir, "config.json")
 	initialConfig := map[string]any{
 		"antigravity_launch_on_switch": true,
 		"antigravity_app_path":        "",
@@ -225,25 +285,49 @@ func TestEnsureCockpitAntigravityConfig_AlignsConfig(t *testing.T) {
 	if val, ok := updated["antigravity_launch_on_switch"].(bool); !ok || val {
 		t.Errorf("expected antigravity_launch_on_switch to be false, got %v", updated["antigravity_launch_on_switch"])
 	}
+	if updated["antigravity_app_path"] != fakeApp {
+		t.Errorf("expected antigravity_app_path %q, got %v", fakeApp, updated["antigravity_app_path"])
+	}
 	if updated["other_field"] != "keep_me" {
 		t.Errorf("expected other_field to be preserved, got %v", updated["other_field"])
 	}
 
-	// Verify .bak file created and 0600 permissions enforced on POSIX
-	bakInfo, err := os.Stat(configFile + ".bak")
-	if err != nil {
-		t.Errorf("expected config.json.bak to exist: %v", err)
-	} else if runtime.GOOS != "windows" && bakInfo.Mode().Perm() != 0o600 {
-		t.Errorf("expected 0600 on config.json.bak, got %o", bakInfo.Mode().Perm())
+	// Verify .app bundle was never mutated (no legacy Electron symlink created inside Contents/MacOS)
+	elBin := filepath.Join(macOSDir, "Electron")
+	if _, lErr := os.Lstat(elBin); !os.IsNotExist(lErr) {
+		t.Errorf("expected no Electron symlink inside app bundle %s, got err=%v", elBin, lErr)
 	}
-	if cfgInfo, sErr := os.Stat(configFile); sErr == nil && runtime.GOOS != "windows" && cfgInfo.Mode().Perm() != 0o600 {
-		t.Errorf("expected 0600 on config.json after EnsureCockpitAntigravityConfig, got %o", cfgInfo.Mode().Perm())
+	entries, err := os.ReadDir(macOSDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "Antigravity" {
+		t.Errorf("expected Contents/MacOS to remain untouched with only Antigravity, got %d entries", len(entries))
+	}
+
+	// Verify .bak and config.json exist with owner-only permissions (0600 on Unix; protected DACL on Windows)
+	securefile.AssertPrivateFile(t, configFile+".bak")
+	securefile.AssertPrivateFile(t, configFile)
+
+	// Second call when config is already aligned must not restart Cockpit Tools or mutate the app bundle.
+	cockpitProcessChecker = func() bool {
+		t.Error("expected cockpitProcessChecker not to be called when config is already aligned")
+		return false
+	}
+	if err := EnsureCockpitAntigravityConfig(); err != nil {
+		t.Fatalf("unexpected error on idempotent call: %v", err)
+	}
+	if _, lErr := os.Lstat(elBin); !os.IsNotExist(lErr) {
+		t.Errorf("expected no Electron symlink after second call, got err=%v", lErr)
 	}
 }
 
 func TestEnsureCockpitAntigravityConfig_NoConfig(t *testing.T) {
 	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	t.Setenv("USERPROFILE", tmpDir)
 	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+	t.Setenv("COCKPIT_TOOLS_DATA_DIR", tmpDir)
 
 	if err := EnsureCockpitAntigravityConfig(); err != nil {
 		t.Fatalf("expected nil when config.json is absent, got: %v", err)
@@ -478,5 +562,486 @@ func TestGetQuotas_BackupAccountTierPriority(t *testing.T) {
 		}
 	}
 }
+
+func TestGetQuotas_ArgonMergedIntoGeminiSuppressed(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+	InvalidateQuotaCache()
+
+	accountsJSON := `{
+		"current_account_id": "acc-merged-desc",
+		"accounts": [
+			{"id": "acc-merged-desc", "email": "merged-desc@example.com", "name": "MergedDesc"},
+			{"id": "acc-merged-mirror", "email": "merged-mirror@example.com", "name": "MergedMirror"},
+			{"id": "acc-fallback-neon", "email": "fallback-neon@example.com", "name": "FallbackNeon"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "accounts.json"), []byte(accountsJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	accountsDir := filepath.Join(tmpDir, "accounts")
+	if err := os.MkdirAll(accountsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for id, email := range map[string]string{
+		"acc-merged-desc":   "merged-desc@example.com",
+		"acc-merged-mirror": "merged-mirror@example.com",
+		"acc-fallback-neon": "fallback-neon@example.com",
+	} {
+		body := `{"id":"` + id + `","email":"` + email + `","quota":{"subscription_tier":"g1-ultra-tier"}}`
+		if err := os.WriteFile(filepath.Join(accountsDir, id+".json"), []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cacheDir := filepath.Join(tmpDir, "cache", "quota_api_v1_desktop", "authorized")
+	if err := os.MkdirAll(cacheDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeCache := func(email, content string) {
+		h := sha256.Sum256([]byte(email))
+		if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(h[:])+".json"), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Explicit upstream signal: Gemini Models group description lists Gemini 4 Argon + mirrors 5h bucket
+	writeCache("merged-desc@example.com", `{
+		"updatedAt": 1720000200,
+		"payload": {
+			"models": {
+				"gemini-4-argon-high": {"displayName": "Gemini 4 Argon (High)", "quotaInfo": {"remainingFraction": 0.959, "resetTime": "2026-11-24T02:00:56Z"}}
+			},
+			"quota_summary": {
+				"groups": [{
+					"displayName": "Gemini Models",
+					"description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash",
+					"buckets": [
+						{"bucketId": "gemini-5h", "remainingFraction": 0.959, "resetTime": "2026-11-24T02:00:56Z"},
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.987, "resetTime": "2026-11-30T21:00:56Z"}
+					]
+				}]
+			}
+		}
+	}`)
+
+	// 2. No group description, but Argon model quotaInfo mirrors gemini-5h with 1-second server jitter
+	writeCache("merged-mirror@example.com", `{
+		"updatedAt": 1720000200,
+		"payload": {
+			"models": {
+				"gemini-4-argon-medium": {"displayName": "Gemini 4 Argon (Medium)", "quotaInfo": {"remainingFraction": 0.64, "resetTime": "2026-11-24T03:47:09Z"}}
+			},
+			"quota_summary": {
+				"groups": [{
+					"buckets": [
+						{"bucketId": "gemini-5h", "remainingFraction": 0.64, "resetTime": "2026-11-24T03:47:10Z"}
+					]
+				}]
+			}
+		}
+	}`)
+
+	// 3. No quota_summary at all: falls back to gemini-4-neon-high for Gemini5h and suppresses mirrored Argon
+	writeCache("fallback-neon@example.com", `{
+		"updatedAt": 1720000200,
+		"payload": {
+			"models": {
+				"gemini-4-neon-high": {"displayName": "Gemini 4 Neon (High)", "quotaInfo": {"remainingFraction": 0.72, "resetTime": "2026-11-24T04:00:00Z"}},
+				"gemini-4-argon-high": {"displayName": "Gemini 4 Argon (High)", "quotaInfo": {"remainingFraction": 0.72, "resetTime": "2026-11-24T04:00:00Z"}}
+			}
+		}
+	}`)
+
+	resp, err := GetQuotas()
+	if err != nil {
+		t.Fatalf("GetQuotas failed: %v", err)
+	}
+	byID := map[string]AccountQuota{}
+	for _, a := range resp.Accounts {
+		byID[a.ID] = a
+	}
+
+	if got := byID["acc-merged-desc"]; got.Gemini4Argon != nil {
+		t.Errorf("expected Gemini4Argon=nil when listed in Gemini Models group description, got %+v", got.Gemini4Argon)
+	}
+	if got := byID["acc-merged-mirror"]; got.Gemini4Argon != nil {
+		t.Errorf("expected Gemini4Argon=nil when mirroring gemini-5h within ±1s jitter, got %+v", got.Gemini4Argon)
+	}
+	if got := byID["acc-fallback-neon"]; got.Gemini5h == nil || got.Gemini5h.RemainingPercent != 72 || got.Gemini4Argon != nil {
+		t.Errorf("expected Gemini5h=72%% fallback from gemini-4-neon-high and Gemini4Argon=nil, got 5h=%+v argon=%+v", got.Gemini5h, got.Gemini4Argon)
+	}
+}
+
+func TestGetQuotas_StoredAccountQuotaSummaryWithoutLegacyCache(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+	t.Setenv("COCKPIT_TOOLS_DATA_DIR", tmpDir)
+	InvalidateQuotaCache()
+	t.Cleanup(InvalidateQuotaCache)
+
+	accountsJSON := `{
+		"current_account_id": "acc-agy-pro",
+		"accounts": [
+			{"id": "acc-agy-pro", "email": "agy-pro@example.com", "name": "Agy Pro"},
+			{"id": "acc-colon-ultra", "email": "colon-ultra@example.com", "name": "Colon Ultra"},
+			{"id": "acc-free-models", "email": "free-models@example.com", "name": "Free Models"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "accounts.json"), []byte(accountsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accountsDir := filepath.Join(tmpDir, "accounts")
+	if err := os.MkdirAll(accountsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Intentionally leave cache/quota_api_v1_desktop/authorized/ absent (Cockpit Tools v1.5.9 + agy v1.5.25).
+	updatedSec := time.Date(2026, 12, 6, 10, 23, 35, 0, time.UTC).Unix()
+
+	// 1. Cockpit Tools v1.5.9 agy-queried PRO account: all 4 buckets in quota_summary_groups.
+	agyPro := fmt.Sprintf(`{
+		"id": "acc-agy-pro",
+		"email": "agy-pro@example.com",
+		"quota": {
+			"subscription_tier": "g1-pro-tier",
+			"last_updated": %d,
+			"queried_with_agy": true,
+			"quota_summary_stale": false,
+			"quota_summary_updated_at": %d,
+			"quota_summary_groups": [
+				{
+					"id": "gemini",
+					"name": "Gemini Models",
+					"models": ["Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen"],
+					"windows": [
+						{"id": "gemini-5h", "period": "5h", "percentage": 9, "reset_time": "2026-12-06T15:23:35Z", "summary_exhausted": false},
+						{"id": "gemini-weekly", "period": "weekly", "percentage": 77, "reset_time": "2026-12-12T23:05:37Z", "summary_exhausted": false}
+					]
+				},
+				{
+					"id": "claude",
+					"name": "Claude and GPT models",
+					"models": ["Claude Opus 5.5", "Claude Sonnet 5.5"],
+					"windows": [
+						{"id": "3p-5h", "period": "5h", "percentage": 59, "reset_time": "2026-12-06T13:31:00Z", "summary_exhausted": false},
+						{"id": "3p-weekly", "period": "weekly", "percentage": 22, "reset_time": "2026-12-12T07:35:55Z", "summary_exhausted": false}
+					]
+				}
+			],
+			"models": []
+		}
+	}`, updatedSec, updatedSec)
+	if err := os.WriteFile(filepath.Join(accountsDir, "acc-agy-pro.json"), []byte(agyPro), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Colon bucket aliases + exhausted 0% bucket + Argon merged into Gemini group + tier_id fallback.
+	colonUltra := fmt.Sprintf(`{
+		"id": "acc-colon-ultra",
+		"email": "colon-ultra@example.com",
+		"quota": {
+			"tier_id": "g1-ultra-tier",
+			"last_updated": %d,
+			"quota_summary_updated_at": %d,
+			"quota_summary_groups": [
+				{
+					"id": "gemini",
+					"name": "Gemini Models",
+					"models": ["Gemini 4 Neon", "Orchestrator (Argon)"],
+					"windows": [
+						{"id": "gemini:5h", "period": "5h", "percentage": 0, "reset_time": "2026-12-06T15:23:35Z", "summary_exhausted": true},
+						{"id": "gemini:weekly", "period": "weekly", "percentage": 85, "reset_time": "2026-12-12T21:58:44Z", "summary_exhausted": false}
+					]
+				},
+				{
+					"id": "claude",
+					"name": "Claude and GPT models",
+					"windows": [
+						{"id": "claude:5h", "period": "5h", "percentage": 40, "reset_time": "2026-12-06T14:00:00Z", "summary_exhausted": false},
+						{"id": "claude:weekly", "period": "weekly", "percentage": 64, "reset_time": "2026-12-12T07:00:00Z", "summary_exhausted": false}
+					]
+				}
+			],
+			"models": [
+				{"name": "gemini-4-argon-high", "display_name": "Gemini 4 Argon (High)", "percentage": 0, "reset_time": "2026-12-06T15:23:35Z"}
+			]
+		}
+	}`, updatedSec, updatedSec)
+	if err := os.WriteFile(filepath.Join(accountsDir, "acc-colon-ultra.json"), []byte(colonUltra), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. FREE account with quota_summary_stale=true (no groups) and model-level weekly fallback.
+	freeModels := fmt.Sprintf(`{
+		"id": "acc-free-models",
+		"email": "free-models@example.com",
+		"quota": {
+			"subscription_tier": "free-tier",
+			"last_updated": %d,
+			"quota_summary_stale": true,
+			"models": [
+				{"name": "gemini-3-flash", "display_name": "Gemini 3 Flash", "percentage": 100, "reset_time": "2026-12-06T15:23:06Z"},
+				{"name": "gemini-4-hydrogen-high", "display_name": "Gemini 4 Hydrogen (High)", "percentage": 84, "reset_time": "2026-12-13T10:23:06Z"}
+			]
+		}
+	}`, updatedSec)
+	if err := os.WriteFile(filepath.Join(accountsDir, "acc-free-models.json"), []byte(freeModels), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := GetQuotas()
+	if err != nil {
+		t.Fatalf("GetQuotas failed: %v", err)
+	}
+	byID := map[string]AccountQuota{}
+	for _, a := range resp.Accounts {
+		byID[a.ID] = a
+	}
+
+	pro := byID["acc-agy-pro"]
+	if pro.SubscriptionTier != "PRO" {
+		t.Errorf("pro tier = %q, want PRO", pro.SubscriptionTier)
+	}
+	if pro.UpdatedAt != updatedSec*1000 {
+		t.Errorf("pro UpdatedAt = %d, want %d (unix ms)", pro.UpdatedAt, updatedSec*1000)
+	}
+	if pro.Gemini5h == nil || pro.Gemini5h.RemainingPercent != 9.0 || pro.Gemini5h.IsPlaceholder {
+		t.Errorf("pro Gemini5h = %+v, want 9.0%% non-placeholder", pro.Gemini5h)
+	}
+	if pro.GeminiWeekly == nil || pro.GeminiWeekly.RemainingPercent != 77.0 || pro.GeminiWeekly.IsPlaceholder {
+		t.Errorf("pro GeminiWeekly = %+v, want 77.0%% non-placeholder", pro.GeminiWeekly)
+	}
+	if pro.Claude5h == nil || pro.Claude5h.RemainingPercent != 59.0 || pro.Claude5h.IsPlaceholder {
+		t.Errorf("pro Claude5h = %+v, want 59.0%% non-placeholder", pro.Claude5h)
+	}
+	if pro.ClaudeWeekly == nil || pro.ClaudeWeekly.RemainingPercent != 22.0 || pro.ClaudeWeekly.IsPlaceholder {
+		t.Errorf("pro ClaudeWeekly = %+v, want 22.0%% non-placeholder", pro.ClaudeWeekly)
+	}
+
+	ultra := byID["acc-colon-ultra"]
+	if ultra.SubscriptionTier != "ULTRA" {
+		t.Errorf("ultra tier = %q, want ULTRA (via tier_id)", ultra.SubscriptionTier)
+	}
+	if ultra.Gemini5h == nil || ultra.Gemini5h.RemainingPercent != 0.0 || ultra.Gemini5h.IsPlaceholder {
+		t.Errorf("ultra exhausted Gemini5h = %+v, want 0.0%% non-placeholder", ultra.Gemini5h)
+	}
+	if ultra.GeminiWeekly == nil || ultra.GeminiWeekly.RemainingPercent != 85.0 {
+		t.Errorf("ultra GeminiWeekly = %+v, want 85.0%%", ultra.GeminiWeekly)
+	}
+	if ultra.Claude5h == nil || ultra.Claude5h.RemainingPercent != 40.0 {
+		t.Errorf("ultra Claude5h = %+v, want 40.0%%", ultra.Claude5h)
+	}
+	if ultra.ClaudeWeekly == nil || ultra.ClaudeWeekly.RemainingPercent != 64.0 {
+		t.Errorf("ultra ClaudeWeekly = %+v, want 64.0%%", ultra.ClaudeWeekly)
+	}
+	if ultra.Gemini4Argon != nil {
+		t.Errorf("ultra Gemini4Argon should be suppressed when merged in Gemini group, got %+v", ultra.Gemini4Argon)
+	}
+
+	freeAcc := byID["acc-free-models"]
+	if freeAcc.SubscriptionTier != "FREE" {
+		t.Errorf("free tier = %q, want FREE", freeAcc.SubscriptionTier)
+	}
+	if freeAcc.Gemini5h != nil || freeAcc.Claude5h != nil {
+		t.Errorf("free account must omit 5h buckets, got g5h=%+v c5h=%+v", freeAcc.Gemini5h, freeAcc.Claude5h)
+	}
+	if freeAcc.GeminiWeekly == nil || freeAcc.GeminiWeekly.RemainingPercent != 84.0 || freeAcc.GeminiWeekly.IsPlaceholder {
+		t.Errorf("free GeminiWeekly = %+v, want 84.0%% from gemini-4-hydrogen-high", freeAcc.GeminiWeekly)
+	}
+}
+
+func TestGetQuotas_FreshnessPrefersNewerSource(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+	t.Setenv("COCKPIT_TOOLS_DATA_DIR", tmpDir)
+	InvalidateQuotaCache()
+	t.Cleanup(InvalidateQuotaCache)
+
+	accountsJSON := `{
+		"current_account_id": "acc-stored-newer",
+		"accounts": [
+			{"id": "acc-stored-newer", "email": "stored-newer@example.com", "name": "Stored Newer"},
+			{"id": "acc-cache-newer", "email": "cache-newer@example.com", "name": "Cache Newer"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(tmpDir, "accounts.json"), []byte(accountsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	accountsDir := filepath.Join(tmpDir, "accounts")
+	if err := os.MkdirAll(accountsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := filepath.Join(tmpDir, "cache", "quota_api_v1_desktop", "authorized")
+	if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	writeCache := func(email, content string) {
+		h := sha256.Sum256([]byte(email))
+		if err := os.WriteFile(filepath.Join(cacheDir, hex.EncodeToString(h[:])+".json"), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldTs := time.Date(2026, 12, 4, 0, 13, 0, 0, time.UTC)
+	newTs := time.Date(2026, 12, 6, 18, 23, 35, 0, time.UTC)
+
+	// Account A: frozen Dec 4 cache (100% Claude) vs fresh Dec 6 accounts/<id>.json (56% / 36% Claude).
+	writeCache("stored-newer@example.com", fmt.Sprintf(`{
+		"updatedAt": %d,
+		"payload": {
+			"quota_summary": {
+				"groups": [{
+					"buckets": [
+						{"bucketId": "gemini-5h", "remainingFraction": 0.97, "resetTime": "2026-12-03T11:36:22Z"},
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.96, "resetTime": "2026-12-08T06:33:40Z"},
+						{"bucketId": "3p-5h", "remainingFraction": 1.0, "resetTime": ""},
+						{"bucketId": "3p-weekly", "remainingFraction": 1.0, "resetTime": ""}
+					]
+				}]
+			}
+		}
+	}`, oldTs.UnixMilli()))
+	storedNewerDoc := fmt.Sprintf(`{
+		"id": "acc-stored-newer",
+		"email": "stored-newer@example.com",
+		"quota": {
+			"subscription_tier": "g1-ultra-tier",
+			"last_updated": %d,
+			"quota_summary_updated_at": %d,
+			"quota_summary_groups": [
+				{
+					"id": "gemini",
+					"name": "Gemini Models",
+					"windows": [
+						{"id": "gemini-5h", "period": "5h", "percentage": 100, "reset_time": "2026-12-06T15:23:35Z"},
+						{"id": "gemini-weekly", "period": "weekly", "percentage": 97, "reset_time": "2026-12-12T23:05:37Z"}
+					]
+				},
+				{
+					"id": "claude",
+					"name": "Claude and GPT models",
+					"windows": [
+						{"id": "3p-5h", "period": "5h", "percentage": 56, "reset_time": "2026-12-06T13:31:00Z"},
+						{"id": "3p-weekly", "period": "weekly", "percentage": 36, "reset_time": "2026-12-12T07:35:55Z"}
+					]
+				}
+			]
+		}
+	}`, newTs.Unix(), newTs.Unix())
+	if err := os.WriteFile(filepath.Join(accountsDir, "acc-stored-newer.json"), []byte(storedNewerDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Account B: older Dec 4 accounts/<id>.json (90%) vs newer Dec 6 cache (98.4% + bankedResets).
+	storedOlderDoc := fmt.Sprintf(`{
+		"id": "acc-cache-newer",
+		"email": "cache-newer@example.com",
+		"quota": {
+			"subscription_tier": "g1-pro-tier",
+			"last_updated": %d,
+			"quota_summary_updated_at": %d,
+			"quota_summary_groups": [
+				{
+					"id": "gemini",
+					"name": "Gemini Models",
+					"windows": [
+						{"id": "gemini-5h", "period": "5h", "percentage": 90, "reset_time": "2026-12-04T05:00:00Z"},
+						{"id": "gemini-weekly", "period": "weekly", "percentage": 70, "reset_time": "2026-12-08T05:00:00Z"}
+					]
+				}
+			]
+		}
+	}`, oldTs.Unix(), oldTs.Unix())
+	if err := os.WriteFile(filepath.Join(accountsDir, "acc-cache-newer.json"), []byte(storedOlderDoc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeCache("cache-newer@example.com", fmt.Sprintf(`{
+		"updatedAt": %d,
+		"payload": {
+			"quota_summary": {
+				"groups": [{
+					"buckets": [
+						{"bucketId": "gemini-5h", "remainingFraction": 0.984, "resetTime": "2026-12-06T23:00:00Z"},
+						{"bucketId": "gemini-weekly", "remainingFraction": 0.769, "resetTime": "2026-12-12T23:00:00Z"}
+					]
+				}],
+				"bankedResets": [
+					{"resetId": "r1", "displayLabel": "Bonus Reset", "claimable": true, "remainingCount": 1, "bucketIds": ["gemini-5h"]}
+				]
+			}
+		}
+	}`, newTs.UnixMilli()))
+
+	resp, err := GetQuotas()
+	if err != nil {
+		t.Fatalf("GetQuotas failed: %v", err)
+	}
+	byID := map[string]AccountQuota{}
+	for _, a := range resp.Accounts {
+		byID[a.ID] = a
+	}
+
+	accA := byID["acc-stored-newer"]
+	if accA.Claude5h == nil || accA.Claude5h.RemainingPercent != 56.0 {
+		t.Errorf("acc-stored-newer Claude5h = %+v, want 56.0%% from newer accounts/<id>.json", accA.Claude5h)
+	}
+	if accA.ClaudeWeekly == nil || accA.ClaudeWeekly.RemainingPercent != 36.0 {
+		t.Errorf("acc-stored-newer ClaudeWeekly = %+v, want 36.0%% from newer accounts/<id>.json", accA.ClaudeWeekly)
+	}
+	if accA.UpdatedAt != newTs.UnixMilli() {
+		t.Errorf("acc-stored-newer UpdatedAt = %d, want %d", accA.UpdatedAt, newTs.UnixMilli())
+	}
+
+	accB := byID["acc-cache-newer"]
+	if accB.Gemini5h == nil || accB.Gemini5h.RemainingPercent != 98.4 {
+		t.Errorf("acc-cache-newer Gemini5h = %+v, want 98.4%% from newer cache", accB.Gemini5h)
+	}
+	if len(accB.BankedResets) != 1 || accB.BankedResets[0].ResetID != "r1" {
+		t.Errorf("acc-cache-newer BankedResets = %+v, want 1 banked reset from newer cache", accB.BankedResets)
+	}
+}
+
+func TestSelectAutoSwitchCandidate_SkipsPlaceholderBackup(t *testing.T) {
+	cfg := DefaultAutoSwitchConfig()
+	cfg.TargetBucket = AutoSwitchBucketClaude5h
+	cfg.ThresholdPercent = 10
+
+	cur := AccountQuota{
+		ID: "cur", Email: "cur@example.com", IsCurrent: true, SubscriptionTier: "PRO",
+		Claude5h: &QuotaMetric{RemainingFraction: 0.05, RemainingPercent: 5},
+	}
+	placeholderBackup := AccountQuota{
+		ID: "placeholder", Email: "placeholder@example.com", SubscriptionTier: "ULTRA",
+		Claude5h: placeholderReadyMetric(), // synthetic 100% — must be skipped!
+	}
+	realBackup := AccountQuota{
+		ID: "real", Email: "real@example.com", SubscriptionTier: "PRO",
+		Claude5h: &QuotaMetric{RemainingFraction: 0.65, RemainingPercent: 65},
+	}
+
+	resp := &CockpitQuotaResponse{
+		CockpitInstalled: true,
+		CurrentAccount:   &cur,
+		Accounts:         []AccountQuota{cur, placeholderBackup, realBackup},
+	}
+	chosen, pct := selectAutoSwitchCandidate(resp, cfg, 5)
+	if chosen == nil || chosen.ID != "real" || pct != 65 {
+		t.Fatalf("selectAutoSwitchCandidate = (%+v, %.1f), want real @ 65%% (must skip placeholder 100%%)", chosen, pct)
+	}
+
+	// Only placeholder backup available -> no eligible candidate.
+	respOnlyPlaceholder := &CockpitQuotaResponse{
+		CockpitInstalled: true,
+		CurrentAccount:   &cur,
+		Accounts:         []AccountQuota{cur, placeholderBackup},
+	}
+	if chosen2, _ := selectAutoSwitchCandidate(respOnlyPlaceholder, cfg, 5); chosen2 != nil {
+		t.Fatalf("expected nil candidate when only placeholder backup exists, got %+v", chosen2)
+	}
+}
+
+
 
 

@@ -14,9 +14,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
+
+	"antigravity-mobile/internal/procutil"
 )
 
 var validWorktreeNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
@@ -45,8 +48,22 @@ func isTransientPooledConnErr(err error) bool {
 		strings.Contains(msg, "client connection lost")
 }
 
-// callUpstreamRPC performs a unary LanguageServerService POST request and returns raw response bytes.
+// callUpstreamRPC performs a unary LanguageServerService POST request using the standard mediumClient timeout.
 func (p *Proxy) callUpstreamRPC(ctx context.Context, method string, payload interface{}) ([]byte, int, error) {
+	return p.callUpstreamRPCWithClient(ctx, p.upstreamClient(), method, payload)
+}
+
+// callUpstreamRPCLong performs a unary LanguageServerService POST request without the 10s mediumClient cap,
+// letting ctx control the deadline (e.g. for long-running CloneGitHubRepo calls).
+func (p *Proxy) callUpstreamRPCLong(ctx context.Context, method string, payload interface{}) ([]byte, int, error) {
+	client := p.streamingHTTPClient()
+	if client == nil {
+		client = p.upstreamClient()
+	}
+	return p.callUpstreamRPCWithClient(ctx, client, method, payload)
+}
+
+func (p *Proxy) callUpstreamRPCWithClient(ctx context.Context, client *http.Client, method string, payload interface{}) ([]byte, int, error) {
 	port, token := p.ActiveUpstream()
 	if port <= 0 {
 		return nil, http.StatusServiceUnavailable, fmt.Errorf("no active Antigravity upstream")
@@ -79,7 +96,7 @@ func (p *Proxy) callUpstreamRPC(ctx context.Context, method string, payload inte
 		if token != "" {
 			req.Header.Set("x-codeium-csrf-token", token)
 		}
-		return p.upstreamClient().Do(req)
+		return client.Do(req)
 	}
 
 	resp, err := doOnce()
@@ -110,6 +127,9 @@ func writeRPCError(w http.ResponseWriter, status int, msg string) {
 	if status < 400 {
 		status = http.StatusBadGateway
 	}
+	if lang := responseWriterUILang(w); lang != "" {
+		msg = LocalizeAPITextForLang(lang, msg)
+	}
 	writeJSONStatus(w, status, map[string]interface{}{
 		"ok":    false,
 		"error": msg,
@@ -124,19 +144,32 @@ func filePathToURI(p string) string {
 	if strings.HasPrefix(p, "file://") {
 		return p
 	}
-	u := url.URL{Scheme: "file", Path: filepath.ToSlash(p)}
+	slashed := filepath.ToSlash(p)
+	if runtime.GOOS == "windows" || strings.HasPrefix(p, `\\`) || (len(p) >= 3 && isWindowsDriveLetter(p[0]) && p[1] == ':' && p[2] == '\\') {
+		slashed = strings.ReplaceAll(p, `\`, "/")
+	}
+	// Handle UNC paths such as \\wsl.localhost\Ubuntu\home\user\proj -> file://wsl.localhost/Ubuntu/home/user/proj
+	if strings.HasPrefix(slashed, "//") {
+		rest := strings.TrimPrefix(slashed, "//")
+		if idx := strings.IndexByte(rest, '/'); idx > 0 {
+			u := url.URL{Scheme: "file", Host: rest[:idx], Path: rest[idx:]}
+			return u.String()
+		}
+	}
+	// Handle Windows drive paths such as D:\Projects\app -> file:///D:/Projects/app
+	if len(slashed) >= 2 && isWindowsDriveLetter(slashed[0]) && slashed[1] == ':' {
+		slashed = "/" + slashed
+	}
+	u := url.URL{Scheme: "file", Path: slashed}
 	return u.String()
 }
 
 func uriToFilePath(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if !strings.HasPrefix(raw, "file://") {
+	if len(raw) < len("file://") || !strings.EqualFold(raw[:len("file://")], "file://") {
 		return raw
 	}
-	if u, err := url.Parse(raw); err == nil && u.Path != "" {
-		return filepath.FromSlash(u.Path)
-	}
-	return strings.TrimPrefix(raw, "file://")
+	return uriToPath(raw)
 }
 
 // ContextMentionItem is returned by POST /gateway/context/mentions for `@` search across all clients.
@@ -151,21 +184,311 @@ type ContextMentionItem struct {
 	ScopeItem   map[string]interface{} `json:"scopeItem,omitempty"`
 }
 
+// validateContextLocalURI ensures a local file or directory URI/path attached as `@mention`
+// context is an absolute, non-root path that passes IsSafeReadableFilePath (blocking `.env`,
+// `~/.ssh`, `mcp_config.json`, symlinks escaping allowed roots, etc.).
+func validateContextLocalURI(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", fmt.Errorf("invalid_argument: empty context file path")
+	}
+	if strings.Contains(trimmed, "://") && !(len(trimmed) >= len("file://") && strings.EqualFold(trimmed[:len("file://")], "file://")) {
+		return "", fmt.Errorf("invalid_argument: unsupported context URI scheme")
+	}
+	localPath := uriToFilePath(trimmed)
+	if localPath == "" || strings.ContainsRune(localPath, 0) {
+		return "", fmt.Errorf("invalid_argument: invalid context file path")
+	}
+	cleanPath := filepath.Clean(localPath)
+	if isDriveRoot(cleanPath) || !IsSafeReadableFilePath(cleanPath) {
+		return "", fmt.Errorf("invalid_argument: context path not allowed")
+	}
+	return filePathToURI(cleanPath), nil
+}
+
+func validateContextLinkURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("invalid_argument: empty link url")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("invalid_argument: unsupported link url")
+	}
+	return trimmed, nil
+}
+
+func extractScopeAbsoluteURI(obj map[string]interface{}) string {
+	if v, ok := obj["absoluteUri"].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	if v, ok := obj["absolute_uri"].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	return ""
+}
+
+const (
+	maxQuoteContentBytes = 32 * 1024
+	maxQuoteLabelBytes   = 160
+)
+
+func normalizeQuoteContent(raw string) (string, error) {
+	cleaned := strings.ReplaceAll(raw, "\r\n", "\n")
+	cleaned = strings.ReplaceAll(cleaned, "\r", "\n")
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return "", fmt.Errorf("invalid_argument: quote content is empty")
+	}
+	if len(cleaned) > maxQuoteContentBytes {
+		return "", fmt.Errorf("invalid_argument: quote content exceeds %d bytes", maxQuoteContentBytes)
+	}
+	return cleaned, nil
+}
+
+func sanitizeQuoteLabel(raw string) string {
+	lbl := strings.TrimSpace(raw)
+	if lbl == "" {
+		return "Quote"
+	}
+	lbl = strings.Map(func(r rune) rune {
+		if r < 32 || r == 127 {
+			return -1
+		}
+		return r
+	}, lbl)
+	lbl = strings.TrimSpace(lbl)
+	if len(lbl) > maxQuoteLabelBytes {
+		lbl = string([]rune(lbl)[:maxQuoteLabelBytes/2])
+	}
+	switch {
+	case lbl == "Quote", lbl == "code_block", strings.HasPrefix(lbl, "Side question ("):
+		return lbl
+	default:
+		return "Quote"
+	}
+}
+
+func sanitizeTextBlockScopeItem(sub map[string]interface{}) (map[string]interface{}, error) {
+	rawContent, _ := sub["content"].(string)
+	content, err := normalizeQuoteContent(rawContent)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]interface{}{
+		"content": content,
+	}
+	flr, hasFLR := sub["fileLineRange"].(map[string]interface{})
+	if (!hasFLR || flr == nil) {
+		flr, hasFLR = sub["file_line_range"].(map[string]interface{})
+	}
+	if hasFLR && flr != nil {
+		rawURI := extractScopeAbsoluteURI(flr)
+		normURI, err := validateContextLocalURI(rawURI)
+		if err != nil {
+			return nil, err
+		}
+		flrOut := map[string]interface{}{"absoluteUri": normURI}
+		if v, ok := flr["startLine"]; ok {
+			flrOut["startLine"] = v
+		} else if v, ok := flr["start_line"]; ok {
+			flrOut["startLine"] = v
+		}
+		if v, ok := flr["endLine"]; ok {
+			flrOut["endLine"] = v
+		} else if v, ok := flr["end_line"]; ok {
+			flrOut["endLine"] = v
+		}
+		out["fileLineRange"] = flrOut
+	} else {
+		rawLabel, _ := sub["label"].(string)
+		out["label"] = sanitizeQuoteLabel(rawLabel)
+	}
+	dl, hasDL := sub["displayLabel"].(string)
+	if !hasDL {
+		dl, hasDL = sub["display_label"].(string)
+	}
+	if hasDL {
+		dl = strings.TrimSpace(strings.Map(func(r rune) rune {
+			if r < 32 || r == 127 {
+				return -1
+			}
+			return r
+		}, dl))
+		if len(dl) > maxQuoteLabelBytes {
+			dl = string([]rune(dl)[:maxQuoteLabelBytes/2])
+		}
+		if dl != "" {
+			out["displayLabel"] = dl
+		}
+	}
+	return map[string]interface{}{"textBlock": out}, nil
+}
+
+// sanitizeContextScopeItem strictly allowlists scopeItem kinds (`file`, `directory`,
+// `conversation`, `link`, `textBlock`) and validates any local paths or URLs, preventing clients from
+// smuggling forged `slashCommand`/`slash_command` or sensitive local paths through `contextItems`.
+func sanitizeContextScopeItem(scopeItem map[string]interface{}) (map[string]interface{}, error) {
+	if len(scopeItem) != 1 {
+		return nil, fmt.Errorf("invalid_argument: scopeItem must contain exactly one entry")
+	}
+	for k, v := range scopeItem {
+		sub, ok := v.(map[string]interface{})
+		if !ok || sub == nil {
+			return nil, fmt.Errorf("invalid_argument: malformed scopeItem %q", k)
+		}
+		switch k {
+		case "file":
+			rawURI := extractScopeAbsoluteURI(sub)
+			normURI, err := validateContextLocalURI(rawURI)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"file": map[string]interface{}{"absoluteUri": normURI}}, nil
+		case "directory":
+			rawURI := extractScopeAbsoluteURI(sub)
+			normURI, err := validateContextLocalURI(rawURI)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"directory": map[string]interface{}{"absoluteUri": normURI}}, nil
+		case "conversation":
+			cid, _ := sub["id"].(string)
+			cid = strings.TrimSpace(cid)
+			if cid == "" {
+				return nil, fmt.Errorf("invalid_argument: conversation scopeItem missing id")
+			}
+			conv := map[string]interface{}{"id": cid}
+			if title, _ := sub["title"].(string); strings.TrimSpace(title) != "" {
+				conv["title"] = strings.TrimSpace(title)
+			}
+			return map[string]interface{}{"conversation": conv}, nil
+		case "link":
+			rawURL, _ := sub["url"].(string)
+			normURL, err := validateContextLinkURL(rawURL)
+			if err != nil {
+				return nil, err
+			}
+			linkObj := map[string]interface{}{"url": normURL}
+			if title, _ := sub["title"].(string); strings.TrimSpace(title) != "" {
+				linkObj["title"] = strings.TrimSpace(title)
+			}
+			return map[string]interface{}{"link": linkObj}, nil
+		case "textBlock", "text_block":
+			return sanitizeTextBlockScopeItem(sub)
+		default:
+			return nil, fmt.Errorf("invalid_argument: unsupported context scopeItem %q", k)
+		}
+	}
+	return nil, fmt.Errorf("invalid_argument: empty scopeItem")
+}
+
+// validateRawScopeItems ensures direct `items[].item.{file,directory,textBlock}` payloads cannot smuggle
+// sensitive or out-of-root local paths or oversized quotes past `contextItems` normalization.
+func validateRawScopeItems(rawMap map[string]interface{}) error {
+	items, _ := rawMap["items"].([]interface{})
+	for _, it := range items {
+		m, ok := it.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		inner, ok := m["item"].(map[string]interface{})
+		if !ok || inner == nil {
+			continue
+		}
+		for _, field := range []string{"file", "directory"} {
+			if rawSub, exists := inner[field]; exists {
+				sub, ok := rawSub.(map[string]interface{})
+				if !ok || sub == nil {
+					return fmt.Errorf("invalid_argument: malformed %s scope item", field)
+				}
+				rawURI := extractScopeAbsoluteURI(sub)
+				normURI, err := validateContextLocalURI(rawURI)
+				if err != nil {
+					return err
+				}
+				inner[field] = map[string]interface{}{"absoluteUri": normURI}
+			}
+		}
+		for _, tbKey := range []string{"textBlock", "text_block"} {
+			if rawTB, exists := inner[tbKey]; exists {
+				sub, ok := rawTB.(map[string]interface{})
+				if !ok || sub == nil {
+					return fmt.Errorf("invalid_argument: malformed %s scope item", tbKey)
+				}
+				safeTB, err := sanitizeTextBlockScopeItem(sub)
+				if err != nil {
+					return err
+				}
+				delete(inner, "text_block")
+				inner["textBlock"] = safeTB["textBlock"]
+			}
+		}
+		if rawLink, exists := inner["link"]; exists {
+			sub, ok := rawLink.(map[string]interface{})
+			if !ok || sub == nil {
+				return fmt.Errorf("invalid_argument: malformed link scope item")
+			}
+			rawURL, _ := sub["url"].(string)
+			normURL, err := validateContextLinkURL(rawURL)
+			if err != nil {
+				return err
+			}
+			linkObj := map[string]interface{}{"url": normURL}
+			if title, _ := sub["title"].(string); strings.TrimSpace(title) != "" {
+				linkObj["title"] = strings.TrimSpace(title)
+			}
+			inner["link"] = linkObj
+		}
+	}
+	return nil
+}
+
+// isTextBlockScopeItem reports whether an items[] entry is a ContextScopeItem.textBlock.
+func isTextBlockScopeItem(it interface{}) bool {
+	m, ok := it.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	inner, ok := m["item"].(map[string]interface{})
+	if !ok || inner == nil {
+		return false
+	}
+	if _, exists := inner["textBlock"]; exists {
+		return true
+	}
+	_, exists := inner["text_block"]
+	return exists
+}
+
 // appendNormalizedContextItems injects client-provided `contextItems` into `rawMap["items"]` using
-// LanguageServer's TextOrScopeItem contract so `@file` / `@dir` / `@conversation` attach natively.
-func appendNormalizedContextItems(rawMap map[string]interface{}) {
+// LanguageServer's TextOrScopeItem contract so `@file` / `@dir` / `@conversation` / `Quote` attach natively.
+// Quote (`textBlock`) items are placed before user text (after any leading slash commands) to mirror
+// Antigravity Desktop's native `[quote-pill] <text>` ordering.
+// All scopeItem keys are strictly allowlisted and local file/directory URIs are validated.
+func appendNormalizedContextItems(rawMap map[string]interface{}) (bool, error) {
 	rawContext, ok := rawMap["contextItems"].([]interface{})
 	if !ok || len(rawContext) == 0 {
-		return
+		return false, nil
 	}
 	items, _ := rawMap["items"].([]interface{})
+	var quoteItems []interface{}
 	for _, rc := range rawContext {
 		cm, ok := rc.(map[string]interface{})
 		if !ok {
 			continue
 		}
 		if scopeItem, ok := cm["scopeItem"].(map[string]interface{}); ok && len(scopeItem) > 0 {
-			items = append(items, map[string]interface{}{"item": scopeItem})
+			safeScope, err := sanitizeContextScopeItem(scopeItem)
+			if err != nil {
+				return false, err
+			}
+			entry := map[string]interface{}{"item": safeScope}
+			if _, isTB := safeScope["textBlock"]; isTB {
+				quoteItems = append(quoteItems, entry)
+			} else {
+				items = append(items, entry)
+			}
 			continue
 		}
 		typ, _ := cm["type"].(string)
@@ -175,38 +498,127 @@ func appendNormalizedContextItems(rawMap map[string]interface{}) {
 			uri = filePathToURI(path)
 		}
 		switch strings.ToLower(typ) {
+		case "quote", "textblock", "text_block":
+			rawContent, _ := cm["content"].(string)
+			if strings.TrimSpace(rawContent) == "" {
+				rawContent, _ = cm["text"].(string)
+			}
+			if strings.TrimSpace(rawContent) == "" {
+				rawContent, _ = cm["label"].(string)
+			}
+			rawLabel, _ := cm["quoteLabel"].(string)
+			if strings.TrimSpace(rawLabel) == "" {
+				rawLabel, _ = cm["label"].(string)
+			}
+			tbSub := map[string]interface{}{
+				"content": rawContent,
+				"label":   sanitizeQuoteLabel(rawLabel),
+			}
+			if dl, _ := cm["displayLabel"].(string); strings.TrimSpace(dl) != "" {
+				tbSub["displayLabel"] = dl
+			}
+			safeScope, err := sanitizeTextBlockScopeItem(tbSub)
+			if err != nil {
+				return false, err
+			}
+			quoteItems = append(quoteItems, map[string]interface{}{"item": safeScope})
 		case "directory", "dir", "folder":
 			if uri != "" {
+				normURI, err := validateContextLocalURI(uri)
+				if err != nil {
+					return false, err
+				}
 				items = append(items, map[string]interface{}{
 					"item": map[string]interface{}{
-						"directory": map[string]interface{}{"absoluteUri": uri},
+						"directory": map[string]interface{}{"absoluteUri": normURI},
 					},
 				})
 			}
 		case "conversation", "cascade", "chat":
 			cid, _ := cm["cascadeId"].(string)
 			title, _ := cm["label"].(string)
-			if cid != "" {
-				conv := map[string]interface{}{"id": cid}
-				if title != "" {
-					conv["title"] = title
+			if strings.TrimSpace(cid) != "" {
+				conv := map[string]interface{}{"id": strings.TrimSpace(cid)}
+				if strings.TrimSpace(title) != "" {
+					conv["title"] = strings.TrimSpace(title)
 				}
 				items = append(items, map[string]interface{}{
 					"item": map[string]interface{}{"conversation": conv},
 				})
 			}
+		case "link", "url":
+			linkURL, _ := cm["url"].(string)
+			if linkURL == "" {
+				linkURL = uri
+			}
+			title, _ := cm["title"].(string)
+			if title == "" {
+				title, _ = cm["label"].(string)
+			}
+			if strings.TrimSpace(linkURL) != "" {
+				normURL, err := validateContextLinkURL(linkURL)
+				if err != nil {
+					return false, err
+				}
+				linkObj := map[string]interface{}{"url": normURL}
+				if strings.TrimSpace(title) != "" {
+					linkObj["title"] = strings.TrimSpace(title)
+				}
+				items = append(items, map[string]interface{}{
+					"item": map[string]interface{}{"link": linkObj},
+				})
+			}
 		default:
 			if uri != "" {
+				normURI, err := validateContextLocalURI(uri)
+				if err != nil {
+					return false, err
+				}
 				items = append(items, map[string]interface{}{
 					"item": map[string]interface{}{
-						"file": map[string]interface{}{"absoluteUri": uri},
+						"file": map[string]interface{}{"absoluteUri": normURI},
 					},
 				})
 			}
 		}
 	}
+	if len(quoteItems) > 0 {
+		insertAt := 0
+		for insertAt < len(items) {
+			if m, ok := items[insertAt].(map[string]interface{}); ok {
+				if _, _, isSlash := slashCommandName(m); isSlash {
+					insertAt++
+					continue
+				}
+			}
+			break
+		}
+		merged := make([]interface{}, 0, len(items)+len(quoteItems)*2)
+		merged = append(merged, items[:insertAt]...)
+		for i, qi := range quoteItems {
+			if i > 0 {
+				merged = append(merged, map[string]interface{}{"text": " "})
+			}
+			merged = append(merged, qi)
+		}
+		if insertAt < len(items) {
+			if nextMap, ok := items[insertAt].(map[string]interface{}); ok {
+				if txt, ok := nextMap["text"].(string); ok && txt != "" && !strings.HasPrefix(txt, " ") && !strings.HasPrefix(txt, "\n") {
+					nextCopy := make(map[string]interface{}, len(nextMap))
+					for k, v := range nextMap {
+						nextCopy[k] = v
+					}
+					nextCopy["text"] = " " + txt
+					items[insertAt] = nextCopy
+				}
+			}
+			merged = append(merged, items[insertAt:]...)
+		}
+		items = merged
+	}
 	rawMap["items"] = items
 	delete(rawMap, "contextItems")
+	return true, nil
 }
 
 // HandleContextMentions resolves `@` mentions across LanguageServer, workspace files, conversations, and rules.
@@ -278,6 +690,9 @@ func (p *Proxy) HandleContextMentions(w http.ResponseWriter, r *http.Request) {
 				for _, item := range up.Items {
 					if item.File != nil && item.File.AbsoluteURI != "" {
 						fp := uriToFilePath(item.File.AbsoluteURI)
+						if !isRemoteURI(item.File.AbsoluteURI) && (strings.TrimSpace(fp) == "" || !isSafeSearchHitPath(fp, false)) {
+							continue
+						}
 						addResult(ContextMentionItem{
 							ID:        item.File.AbsoluteURI,
 							Type:      "file",
@@ -289,6 +704,9 @@ func (p *Proxy) HandleContextMentions(w http.ResponseWriter, r *http.Request) {
 						})
 					} else if item.Directory != nil && item.Directory.AbsoluteURI != "" {
 						fp := uriToFilePath(item.Directory.AbsoluteURI)
+						if !isRemoteURI(item.Directory.AbsoluteURI) && (strings.TrimSpace(fp) == "" || !isSafeSearchHitPath(fp, true)) {
+							continue
+						}
 						addResult(ContextMentionItem{
 							ID:        item.Directory.AbsoluteURI,
 							Type:      "directory",
@@ -303,7 +721,7 @@ func (p *Proxy) HandleContextMentions(w http.ResponseWriter, r *http.Request) {
 							ID:        item.Conversation.ID,
 							Type:      "conversation",
 							Label:     firstNonEmpty(item.Conversation.Title, item.Conversation.ID),
-							Detail:    "会话引用",
+							Detail:    LocalizeAPITextForLang(resolveRequestUILang(r), "会话引用"),
 							CascadeID: item.Conversation.ID,
 							ScopeItem: map[string]interface{}{"conversation": map[string]interface{}{"id": item.Conversation.ID, "title": item.Conversation.Title}},
 						})
@@ -322,31 +740,44 @@ func (p *Proxy) HandleContextMentions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Local workspace files & directories scan.
+	// Reserve slots for recent conversations when query is empty so non-empty repos do not crowd them out.
 	wsPath := p.resolveMentionWorkspacePath(r.Context(), req.CascadeID, req.WorkspaceURI)
 	if wsPath != "" {
-		for _, item := range scanWorkspaceMentions(r.Context(), wsPath, queryLower, req.Limit-len(results)) {
-			addResult(item)
+		wsLimit := req.Limit - len(results)
+		if queryLower == "" && req.Limit >= 8 {
+			reserve := 5
+			if req.Limit/4 < reserve {
+				reserve = req.Limit / 4
+			}
+			if wsLimit > reserve {
+				wsLimit -= reserve
+			}
+		}
+		if wsLimit > 0 {
+			for _, item := range scanWorkspaceMentions(r.Context(), wsPath, queryLower, wsLimit) {
+				addResult(item)
+			}
 		}
 	}
 
-	// 3. Matching recent conversations so user can reference another session via `@`.
+	// 3. Matching recent conversations (ordered newest-first) so user can reference another session via `@`.
 	if len(results) < req.Limit {
 		if port, token := p.ActiveUpstream(); port > 0 {
-			if titles, err := p.fetchTrajectoriesSummaryWithTitles(port, token); err == nil {
-				for cid, title := range titles {
-					if cid == "" || cid == req.CascadeID {
+			if recents, err := p.fetchRecentConversationSummaries(port, token); err == nil {
+				for _, conv := range recents {
+					if conv.ID == "" || conv.ID == req.CascadeID {
 						continue
 					}
-					if queryLower != "" && !strings.Contains(strings.ToLower(title), queryLower) && !strings.Contains(strings.ToLower(cid), queryLower) {
+					if queryLower != "" && !strings.Contains(strings.ToLower(conv.Title), queryLower) && !strings.Contains(strings.ToLower(conv.ID), queryLower) {
 						continue
 					}
 					addResult(ContextMentionItem{
-						ID:        cid,
+						ID:        conv.ID,
 						Type:      "conversation",
-						Label:     firstNonEmpty(title, cid),
-						Detail:    "历史会话",
-						CascadeID: cid,
-						ScopeItem: map[string]interface{}{"conversation": map[string]interface{}{"id": cid, "title": title}},
+						Label:     firstNonEmpty(conv.Title, conv.ID),
+						Detail:    LocalizeAPITextForLang(resolveRequestUILang(r), "历史会话"),
+						CascadeID: conv.ID,
+						ScopeItem: map[string]interface{}{"conversation": map[string]interface{}{"id": conv.ID, "title": conv.Title}},
 					})
 					if len(results) >= req.Limit {
 						break
@@ -437,7 +868,7 @@ func scanWorkspaceMentions(ctx context.Context, root, queryLower string, limit i
 	// Fast path via `git ls-files` inside git repositories.
 	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
 		cmdCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-		cmd := exec.CommandContext(cmdCtx, "git", "-C", root, "ls-files", "-z")
+		cmd := procutil.HideWindow(exec.CommandContext(cmdCtx, "git", "-C", root, "ls-files", "-z"))
 		outBytes, err := cmd.Output()
 		cancel()
 		if err == nil && len(outBytes) > 0 {
@@ -470,11 +901,19 @@ func scanWorkspaceMentions(ctx context.Context, root, queryLower string, limit i
 				if len(out) >= limit/3 && queryLower == "" {
 					break
 				}
+				absDir := filepath.Join(root, filepath.FromSlash(d))
+				if lfi, lerr := os.Lstat(absDir); lerr != nil || lfi.Mode()&os.ModeSymlink != 0 || !IsSafeFilePath(absDir) {
+					continue
+				}
 				addPath(d, true)
 			}
 			for _, f := range files {
 				if len(out) >= limit {
 					break
+				}
+				absFile := filepath.Join(root, filepath.FromSlash(f))
+				if lfi, lerr := os.Lstat(absFile); lerr != nil || lfi.Mode()&os.ModeSymlink != 0 || !IsSafeFilePath(absFile) {
+					continue
 				}
 				addPath(f, false)
 			}
@@ -568,15 +1007,30 @@ func (p *Proxy) HandleCascadeFork(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusBadGateway, "上游分叉响应解析失败")
 		return
 	}
-	cid, _ := resp["cascadeId"].(string)
+	cid, _ := resp["newCascadeId"].(string)
+	if cid == "" {
+		cid, _ = resp["cascadeId"].(string)
+	}
 	if cid == "" {
 		cid, _ = resp["cascade_id"].(string)
 	}
+	if cid != "" {
+		port, token := p.ActiveUpstream()
+		parentTitle := p.lookupCascadeTitle(req.CascadeID, port, token)
+		recordForkLineage(cid, req.CascadeID, parentTitle, req.StepIndex, req.CreateWorktree)
+		defaultBtwTracker.remove(cid)
+		ClearTrajectoryCache(cid)
+		defaultSummaryEnrichment.Invalidate(cid)
+		p.invalidateAllTrajectories()
+	}
 	p.notifyStreamTouch(cid)
 	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
-		"ok":        true,
-		"cascadeId": cid,
-		"raw":       resp,
+		"ok":             true,
+		"cascadeId":      cid,
+		"parentCascadeId": req.CascadeID,
+		"forkStepIndex":  req.StepIndex,
+		"createWorktree": req.CreateWorktree,
+		"raw":            resp,
 	})
 }
 
@@ -745,89 +1199,6 @@ func (p *Proxy) HandleWorktree(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// HandleCloneGitHubRepo clones a remote GitHub repository (`owner/repo` or URL) and optionally starts a session.
-func (p *Proxy) HandleCloneGitHubRepo(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req struct {
-		RepoSlug     string `json:"repoSlug"`
-		RepoURL      string `json:"repoUrl"`
-		ParentDir    string `json:"parentDir"`
-		ParentDirURI string `json:"parentDirUri"`
-		StartSession bool   `json:"startSession"`
-	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
-		writeRPCError(w, http.StatusBadRequest, "无效的请求体")
-		return
-	}
-	slug := normalizeGitHubSlug(firstNonEmpty(req.RepoSlug, req.RepoURL))
-	if slug == "" {
-		writeRPCError(w, http.StatusBadRequest, "请输入有效的 GitHub 仓库地址或 owner/repo")
-		return
-	}
-
-	parentDir := strings.TrimSpace(req.ParentDir)
-	if parentDir == "" && req.ParentDirURI != "" {
-		parentDir = uriToFilePath(req.ParentDirURI)
-	}
-	if parentDir == "" {
-		home, _ := os.UserHomeDir()
-		parentDir = filepath.Join(home, "Projects")
-	}
-	validParent, wsErr := validateWorkspaceDir(parentDir, false)
-	if wsErr != nil {
-		writeRPCError(w, http.StatusForbidden, wsErr.Error())
-		return
-	}
-	_ = os.MkdirAll(validParent, 0o755)
-	parentURI := filePathToURI(validParent)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
-	defer cancel()
-	body, status, err := p.callUpstreamRPC(ctx, "CloneGitHubRepo", map[string]interface{}{
-		"repoSlug":     slug,
-		"parentDirUri": parentURI,
-	})
-	if err != nil {
-		writeRPCError(w, status, err.Error())
-		return
-	}
-	if status != http.StatusOK {
-		writeRPCError(w, status, strings.TrimSpace(string(body)))
-		return
-	}
-	var cloned struct {
-		FolderURI string `json:"folderUri"`
-	}
-	_ = json.Unmarshal(body, &cloned)
-
-	p.invalidateProjectsCache()
-
-	cascadeID := ""
-	if req.StartSession && cloned.FolderURI != "" {
-		cBody, cStatus, cErr := p.callUpstreamRPC(ctx, "StartCascade", map[string]interface{}{
-			"workspaceUris": []string{cloned.FolderURI},
-		})
-		if cErr == nil && cStatus == http.StatusOK {
-			var started struct {
-				CascadeID string `json:"cascadeId"`
-			}
-			if json.Unmarshal(cBody, &started) == nil {
-				cascadeID = started.CascadeID
-			}
-		}
-	}
-
-	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
-		"ok":        true,
-		"folderUri": cloned.FolderURI,
-		"path":      uriToFilePath(cloned.FolderURI),
-		"cascadeId": cascadeID,
-	})
-}
-
 // HandleCreateProject registers a local folder path as an Antigravity workspace project
 // using ResolveFolder + CreateProject RPC (falling back to local ~/.gemini/config/projects JSON if offline).
 func (p *Proxy) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
@@ -850,50 +1221,67 @@ func (p *Proxy) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if _, wsErr := validateWorkspaceDir(cleanPath, true); wsErr != nil {
+	validPath, wsErr := validateWorkspaceDir(cleanPath, true)
+	if wsErr != nil {
 		writeRPCError(w, http.StatusForbidden, wsErr.Error())
-		return
-	}
-
-	folderURI := normalizeURI(filePathToURI(cleanPath))
-	if folderURI == "" {
-		writeRPCError(w, http.StatusBadRequest, "无法解析该路径的 URI")
-		return
-	}
-
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = filepath.Base(cleanPath)
-	}
-	if name == "" || name == "/" || name == "\\" || name == "." {
-		writeRPCError(w, http.StatusBadRequest, "无效的文件夹名称")
 		return
 	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
+	created, alreadyExists, statusCode, regErr := p.registerProjectFolder(ctx, validPath, req.Name)
+	if regErr != nil {
+		writeRPCError(w, statusCode, regErr.Error())
+		return
+	}
+
+	cascadeID := ""
+	port, _ := p.ActiveUpstream()
+	if req.StartSession && port > 0 {
+		cascadeID = p.startCascadeForProject(ctx, created.ID, created.URI)
+	}
+
+	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+		"ok":            true,
+		"alreadyExists": alreadyExists,
+		"project":       created,
+		"cascadeId":     cascadeID,
+	})
+}
+
+// registerProjectFolder ensures an existing local folder is registered in Antigravity's official project list
+// (via CreateProject RPC when upstream is connected, or ~/.gemini/config/projects JSON when offline).
+func (p *Proxy) registerProjectFolder(ctx context.Context, cleanPath, preferredName string) (ProjectItem, bool, int, error) {
+	cleanPath = filepath.Clean(cleanPath)
+	folderURI := normalizeURI(filePathToURI(cleanPath))
+	if folderURI == "" {
+		return ProjectItem{}, false, http.StatusBadRequest, fmt.Errorf("无法解析该路径的 URI")
+	}
+
+	name := strings.TrimSpace(preferredName)
+	if name == "" {
+		name = filepath.Base(cleanPath)
+	}
+	if name == "" || name == "/" || name == "\\" || name == "." {
+		return ProjectItem{}, false, http.StatusBadRequest, fmt.Errorf("无效的文件夹名称")
+	}
+
 	// Avoid creating duplicate entries if this folder is already registered.
 	if existing, err := p.GetProjects(); err == nil {
+		cleanResolved := evalSymlinksExistingPrefix(cleanPath)
 		for _, prj := range existing {
-			if normalizeURI(prj.URI) == folderURI || (prj.Path != "" && filepath.Clean(prj.Path) == cleanPath) {
-				cascadeID := ""
-				if req.StartSession {
-					cascadeID = p.startCascadeForProject(ctx, prj.ID, folderURI)
-				}
-				writeJSONStatus(w, http.StatusOK, map[string]interface{}{
-					"ok":            true,
-					"alreadyExists": true,
-					"project":       prj,
-					"cascadeId":     cascadeID,
-				})
-				return
+			if normalizeURI(prj.URI) == folderURI || (prj.Path != "" && (sameLocalPath(prj.Path, cleanPath) || sameLocalPath(evalSymlinksExistingPrefix(prj.Path), cleanResolved))) {
+				return prj, true, http.StatusOK, nil
 			}
 		}
 	}
 
 	port, _ := p.ActiveUpstream()
 	isGit, defaultBranch := p.detectProjectFolderType(ctx, port, cleanPath, folderURI)
+	if isGit && defaultBranch == "" {
+		defaultBranch = detectLocalGitBranch(ctx, cleanPath)
+	}
 
 	projectID := newUUIDv4()
 	var resourceObj map[string]interface{}
@@ -924,26 +1312,18 @@ func (p *Proxy) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
 		}
 		body, status, err := p.callUpstreamRPC(ctx, "CreateProject", payload)
 		if err != nil {
-			writeRPCError(w, status, err.Error())
-			return
+			return ProjectItem{}, false, status, err
 		}
 		if status != http.StatusOK {
-			writeRPCError(w, status, firstNonEmpty(strings.TrimSpace(string(body)), fmt.Sprintf("CreateProject failed (%d)", status)))
-			return
+			return ProjectItem{}, false, status, fmt.Errorf("%s", firstNonEmpty(strings.TrimSpace(string(body)), fmt.Sprintf("CreateProject failed (%d)", status)))
 		}
 	} else {
 		if err := writeFallbackGeminiProjectFile(projectID, name, resourceObj); err != nil {
-			writeRPCError(w, http.StatusInternalServerError, fmt.Sprintf("保存工作区配置失败: %v", err))
-			return
+			return ProjectItem{}, false, http.StatusInternalServerError, fmt.Errorf("保存工作区配置失败: %w", err)
 		}
 	}
 
 	p.invalidateProjectsCache()
-
-	cascadeID := ""
-	if req.StartSession && port > 0 {
-		cascadeID = p.startCascadeForProject(ctx, projectID, folderURI)
-	}
 
 	now := time.Now()
 	created := ProjectItem{
@@ -954,13 +1334,22 @@ func (p *Proxy) HandleCreateProject(w http.ResponseWriter, r *http.Request) {
 		IsWorkspace: false,
 		LastActive:  &now,
 	}
+	return created, false, http.StatusOK, nil
+}
 
-	writeJSONStatus(w, http.StatusOK, map[string]interface{}{
-		"ok":            true,
-		"alreadyExists": false,
-		"project":       created,
-		"cascadeId":     cascadeID,
-	})
+func detectLocalGitBranch(ctx context.Context, repoDir string) string {
+	bCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := procutil.HideWindow(exec.CommandContext(bCtx, "git", "-C", repoDir, "rev-parse", "--abbrev-ref", "HEAD"))
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	branch := strings.TrimSpace(string(out))
+	if branch == "" || branch == "HEAD" {
+		return ""
+	}
+	return branch
 }
 
 func normalizeLocalWorkspacePath(raw string) (string, error) {
@@ -970,8 +1359,12 @@ func normalizeLocalWorkspacePath(raw string) (string, error) {
 	if p == "" {
 		return "", fmt.Errorf("请输入电脑本地路径")
 	}
-	if strings.HasPrefix(p, "file://") {
+	if len(p) >= len("file://") && strings.EqualFold(p[:len("file://")], "file://") {
 		p = uriToPath(p)
+	}
+	p = stripWindowsLeadingSlashForOS(runtime.GOOS, p)
+	if runtime.GOOS == "windows" && isWindowsDriveRootPath(p) {
+		p = normalizeWindowsDriveRoot(p)
 	}
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
 		home, err := os.UserHomeDir()
@@ -1108,7 +1501,7 @@ func writeFallbackGeminiProjectFile(projectID, name string, resourceObj map[stri
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(projDir, projectID+".json"), append(raw, '\n'), 0o644)
+	return writeFileAtomic(filepath.Join(projDir, projectID+".json"), append(raw, '\n'), 0o644)
 }
 
 func newUUIDv4() string {

@@ -66,8 +66,53 @@ public struct TipsAndGesturesGuideView: View {
                         light: Color(red: 0.06, green: 0.73, blue: 0.51), // 浅色模式恢复清透翡翠绿
                         dark: Color(red: 0.35, green: 0.50, blue: 0.44) // 深色模式保持沉稳鼠尾草绿
                     ),
+                    title: String(localized: "工作区折叠分组与秒开新会话"),
+                    description: String(localized: "轻点工作区标题即可折叠或展开对应项目的会话，点击标题右侧「+」直接在该工作区发起新对话；长按工作区标题还可置顶工作区或一键收起全部。")
+                )
+                TipRow(
+                    icon: "arrow.up.arrow.down",
+                    badgeColor: badgeColor(
+                        light: .indigo,
+                        dark: Color(red: 0.42, green: 0.44, blue: 0.72)
+                    ),
+                    title: String(localized: "长按拖动排序与左缘工作区抽屉"),
+                    description: String(localized: "按住会话卡片或工作区标题触发原生震动后即可上下拖动排序（即使已弹出快捷菜单也可直接拖走）；从首页左侧边缘向右滑拉出工作区抽屉，非边缘右滑卡片则触发置顶。")
+                )
+                TipRow(
+                    icon: "folder.badge.gearshape",
+                    badgeColor: badgeColor(
+                        light: .teal,
+                        dark: Color(red: 0.34, green: 0.56, blue: 0.56)
+                    ),
                     title: String(localized: "点击左下角项目图标"),
-                    description: String(localized: "精准轻按卡片左下角的文件夹或气泡图标，一键聚合筛选该项目的所有会话；在聚合模式下，点击「新建对话」即可直接在该项目里新建对话。")
+                    description: String(localized: "精准轻按卡片左下角的文件夹或气泡图标，一键聚合筛选该项目的所有会话；在聚合模式下，下拉菜单可切换会话排序，点击「新建对话」即可直接在该项目里新建对话。")
+                )
+                TipRow(
+                    icon: "archivebox.fill",
+                    badgeColor: badgeColor(
+                        light: Color(red: 0.39, green: 0.45, blue: 0.55), // 浅色模式与左滑归档按钮一致的石板灰蓝
+                        dark: Color(red: 0.35, green: 0.40, blue: 0.47) // 深色模式保持沉稳低饱和石板灰蓝
+                    ),
+                    title: String(localized: "左滑归档会话"),
+                    description: String(localized: "向左轻扫会话卡片可一键归档，保持列表清爽；在聚合模式下选择「已归档」，即可随时找到已归档的会话。")
+                )
+                TipRow(
+                    icon: "desktopcomputer",
+                    badgeColor: badgeColor(
+                        light: .indigo,
+                        dark: Color(red: 0.38, green: 0.44, blue: 0.62)
+                    ),
+                    title: String(localized: "多主机快捷切换"),
+                    description: String(localized: "长按顶部「Multigravity」标题并下滑可添加或切换多台电脑网关；绑定 2 台及以上主机后，左右轻扫标题可快速轮换，列表上滑收拢后轻点居中主机名也可一键展开切换面板。")
+                )
+                TipRow(
+                    icon: "gearshape.fill",
+                    badgeColor: badgeColor(
+                        light: Color(red: 0.28, green: 0.52, blue: 0.78),
+                        dark: Color(red: 0.34, green: 0.48, blue: 0.64)
+                    ),
+                    title: String(localized: "长按设置导出诊断报告"),
+                    description: String(localized: "短按首页左上角齿轮打开设置；长按可一键生成脱敏的 .md 诊断报告（含近期崩溃与主线程卡死栈、文件传输记录、客户端与网关日志）并调起分享转发排障。")
                 )
             }
 
@@ -80,7 +125,16 @@ public struct TipsAndGesturesGuideView: View {
                         dark: Color(red: 0.32, green: 0.48, blue: 0.64) // 深色模式保持灰调柔蓝
                     ),
                     title: String(localized: "短按模型胶囊"),
-                    description: String(localized: "轻按输入框底部的模型胶囊，在已设定的首选与次选模型（如 Gemini / Claude）之间一键极速轮换。")
+                    description: String(localized: "轻按输入框上方的模型胶囊，在已设定的首选与次选模型（如 Gemini / Claude）之间一键极速轮换。")
+                )
+                TipRow(
+                    icon: "sparkles",
+                    badgeColor: badgeColor(
+                        light: .indigo,
+                        dark: Color(red: 0.42, green: 0.44, blue: 0.72) // 深色模式保持灰调靛蓝
+                    ),
+                    title: String(localized: "提示词建议胶囊"),
+                    description: String(localized: "短按建议胶囊可将其填入输入框方便修改；长按 1.2 秒待进度条走满后直接发送，提前松手即可取消防误触。")
                 )
                 TipRow(
                     icon: "hand.tap.fill",
@@ -107,7 +161,7 @@ public struct TipsAndGesturesGuideView: View {
                         dark: Color(red: 0.35, green: 0.44, blue: 0.50) // 深色模式保持蓝灰深青
                     ),
                     title: String(localized: "会话右上角工具与任务看板"),
-                    description: String(localized: "轻点秒开控制看板，随时查看当前 MCP 工具、系统技能与后台任务；长按可快捷切换全局权限模式（严格审批 / 沙箱 / 全自动）或开启旁路快问。")
+                    description: String(localized: "轻点秒开控制看板，随时查看当前 MCP 工具、技能、插件、定时与后台任务；长按可快捷切换当前对话权限模式（请求审批 / 智能自动 / 全自动）、复制会话 ID 或开启旁路提问。")
                 )
             }
 
@@ -125,11 +179,11 @@ public struct TipsAndGesturesGuideView: View {
                 TipRow(
                     icon: "mic.fill",
                     badgeColor: badgeColor(
-                        light: .pink,
+                        light: Color(red: 0.90, green: 0.34, blue: 0.30),
                         dark: Color(red: 0.65, green: 0.38, blue: 0.42) // 深色模式保持灰调干枯玫瑰
                     ),
                     title: String(localized: "双模语音交互"),
-                    description: String(localized: "空闲时轻按右下角麦克风开启实时全双工语音通话；长按则直接唤起系统高精度语音听写转文字。")
+                    description: String(localized: "在「设置 → 语音」中开启「实时语音对话」后，输入框为空且空闲时轻按右下角语音按钮开启实时全双工语音通话；按住说话可流式语音听写转文字，松手自动结束。")
                 )
             }
         }

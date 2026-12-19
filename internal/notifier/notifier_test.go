@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/i18n"
 	"antigravity-mobile/internal/proxy"
 )
 
@@ -225,6 +226,11 @@ func TestNotifierOnTrajectoryUpdate_RunningInteraction(t *testing.T) {
 }
 
 func TestNotifier_NotifyFailed(t *testing.T) {
+	prevLang := i18n.GetLang()
+	defer i18n.SetLang(prevLang)
+
+	// Default English
+	i18n.SetLang(i18n.LangEn)
 	sender := &mockSender{}
 	cfg := config.NotificationConfig{Enabled: true}
 	n := NewNotifierWithSender(cfg, sender)
@@ -238,11 +244,47 @@ func TestNotifier_NotifyFailed(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected 1 payload, got %d", len(got))
 	}
-	if got[0].Title != MsgTitleFailed {
-		t.Errorf("expected title %q, got %q", MsgTitleFailed, got[0].Title)
+	if got[0].Title != "❌ Antigravity Task Failed" {
+		t.Errorf("expected English title, got %q", got[0].Title)
 	}
 	if got[0].Level != "timeSensitive" {
 		t.Errorf("expected level timeSensitive, got %q", got[0].Level)
+	}
+
+	// Explicit Chinese
+	i18n.SetLang(i18n.LangZh)
+	senderZh := &mockSender{}
+	nZh := NewNotifierWithSender(cfg, senderZh)
+	if err := nZh.NotifyFailed("cas_fail_2", "Failed task", 5); err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	gotZh := senderZh.snapshot()
+	if len(gotZh) != 1 || gotZh[0].Title != MsgTitleFailed {
+		t.Errorf("expected Chinese title %q, got %+v", MsgTitleFailed, gotZh)
+	}
+
+	// Explicit Italian, Polish, Arabic, Ukrainian, Hebrew & Malay
+	for _, tc := range []struct {
+		lang      string
+		wantTitle string
+	}{
+		{i18n.LangIt, "❌ Attività Antigravity non riuscita"},
+		{i18n.LangPl, "❌ Zadanie Antigravity nie powiodło się"},
+		{i18n.LangAr, "❌ فشلت مهمة Antigravity"},
+		{i18n.LangUk, "❌ Помилка завдання Antigravity"},
+		{i18n.LangHe, "❌ משימת Antigravity נכשלה"},
+		{i18n.LangMs, "❌ Tugas Antigravity Gagal"},
+	} {
+		i18n.SetLang(tc.lang)
+		s := &mockSender{}
+		nl := NewNotifierWithSender(cfg, s)
+		if err := nl.NotifyFailed("cas_fail_"+tc.lang, "Failed task", 5); err != nil {
+			t.Fatalf("[%s] expected nil error, got: %v", tc.lang, err)
+		}
+		g := s.snapshot()
+		if len(g) != 1 || g[0].Title != tc.wantTitle {
+			t.Errorf("[%s] expected title %q, got %+v", tc.lang, tc.wantTitle, g)
+		}
 	}
 }
 

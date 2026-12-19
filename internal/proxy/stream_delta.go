@@ -2,14 +2,50 @@ package proxy
 
 import (
 	"fmt"
+	"hash/maphash"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
+const delta2MinBaseBytes = 128
+
+type deltaMsgBaseline struct {
+	text             string
+	thinking         string
+	textUTF16Len     int
+	thinkingUTF16Len int
+	nonTextHash      uint64
+}
+
+type deltaPlannerBaseline struct {
+	response            string
+	thinking            string
+	rawThinking         string
+	responseUTF16Len    int
+	thinkingUTF16Len    int
+	rawThinkingUTF16Len int
+	nonTextHash         uint64
+}
+
+// utf16Len returns the exact UTF-16 code unit length of s (matching JS .length,
+// Kotlin .length, and Swift .utf16.count in O(len(s))).
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
+}
+
 // streamDeltaState remembers what one WebSocket client has already been sent so that,
-// for clients that opt in with `delta=1`, "update" frames can carry only what changed.
+// for clients that opt in with `delta=1` or `delta=2`, "update" frames carry only what changed.
 //
 // Wire contract for delta frames (Type == "update", Delta == true):
 //   - Messages holds only new or modified messages; MessageIDs is the complete ordered ID list
@@ -17,12 +53,18 @@ import (
 //     IDs that are no longer listed.
 //   - Steps (non-messages-only clients) holds steps[StepsFrom:]; the client keeps its first
 //     StepsFrom steps, appends Steps, and truncates to TotalSteps.
+//   - When deltaVersion == 2 (`?delta=2`), pure prefix-appends on strings with len(prev) >= 128
+//     emit `*Append` + `*BaseLen` (UTF-16 code unit count) and omit the full string for both
+//     CascadeMessageItem (text/thinking) and TrajectoryStep.PlannerResponse (response/thinking/rawThinking).
 //
 // "init" frames are always complete and reset the client's baseline. All other fields are
 // sent in full on every frame. Not safe for concurrent use; owned by one stream goroutine.
 type streamDeltaState struct {
+	deltaVersion    int
 	msgSigs         map[string]uint64
 	stepSigs        []uint64
+	prevMsgs        map[string]deltaMsgBaseline
+	prevStepPlanner map[int]deltaPlannerBaseline
 	turnOutlineHash uint64
 	hasTurnOutline  bool
 }
@@ -40,7 +82,16 @@ func (h *fnv64) u8(b byte) {
 	*h = (*h ^ fnv64(b)) * fnv64(fnvPrime64)
 }
 
+var streamHashSeed = maphash.MakeSeed()
+
 func (h *fnv64) str(s string) {
+	if len(s) >= 32 {
+		v := (uint64(*h) ^ 0xff) * fnvPrime64
+		*h = fnv64(v)
+		h.num(len(s))
+		h.i64(int64(maphash.String(streamHashSeed, s)))
+		return
+	}
 	v := uint64(*h)
 	for i := 0; i < len(s); i++ {
 		v = (v ^ uint64(s[i])) * fnvPrime64
@@ -50,6 +101,13 @@ func (h *fnv64) str(s string) {
 }
 
 func (h *fnv64) bytes(b []byte) {
+	if len(b) >= 32 {
+		v := (uint64(*h) ^ 0xff) * fnvPrime64
+		*h = fnv64(v)
+		h.num(len(b))
+		h.i64(int64(maphash.Bytes(streamHashSeed, b)))
+		return
+	}
 	v := uint64(*h)
 	for i := 0; i < len(b); i++ {
 		v = (v ^ uint64(b[i])) * fnvPrime64
@@ -67,6 +125,10 @@ func (h *fnv64) flag(b bool) {
 }
 
 func (h *fnv64) num(n int) {
+	h.i64(int64(n))
+}
+
+func (h *fnv64) i64(n int64) {
 	v := uint64(*h)
 	u := uint64(n)
 	for i := 0; i < 8; i++ {
@@ -77,6 +139,39 @@ func (h *fnv64) num(n int) {
 }
 
 func byteToU64(b byte) uint64 { return uint64(b) }
+
+func hashWorkflowItem(h *fnv64, wf *WorkflowItem) {
+	if wf == nil {
+		h.u8(0)
+		return
+	}
+	h.u8(1)
+	h.str(wf.Description)
+	h.str(wf.ScriptPath)
+	h.str(wf.Script)
+	h.str(wf.Output)
+	h.str(wf.ResultJSON)
+	h.str(wf.Status)
+	h.str(wf.Duration)
+	h.num(len(wf.Logs))
+	for _, lg := range wf.Logs {
+		h.str(lg)
+	}
+	h.num(len(wf.Phases))
+	for i := range wf.Phases {
+		ph := &wf.Phases[i]
+		h.str(ph.Name)
+		h.str(ph.Status)
+		h.num(len(ph.Logs))
+		for _, lg := range ph.Logs {
+			h.str(lg)
+		}
+		h.num(len(ph.Subagents))
+		for j := range ph.Subagents {
+			hashSubagentItem(h, &ph.Subagents[j])
+		}
+	}
+}
 
 func hashSubagentItem(h *fnv64, sa *SubagentItem) {
 	if sa == nil {
@@ -89,19 +184,62 @@ func hashSubagentItem(h *fnv64, sa *SubagentItem) {
 	h.str(sa.Role)
 	h.str(sa.Prompt)
 	h.str(sa.ModelTier)
+	h.str(sa.RuntimeModel)
 	h.num(sa.StepIndex)
 	h.str(sa.Status)
 	h.num(sa.StepCount)
+	h.flag(sa.Waiting)
 	h.str(sa.Title)
 }
 
+func hashVoiceChatItem(h *fnv64, vc *VoiceChatItem) {
+	if vc == nil {
+		h.u8(0)
+		return
+	}
+	h.u8(1)
+	h.str(vc.StartedAt)
+	h.str(vc.StoppedAt)
+	h.num(vc.DurationSec)
+	h.str(vc.Summary)
+	h.flag(vc.SummaryPending)
+	h.num(len(vc.SummaryPoints))
+	for _, pt := range vc.SummaryPoints {
+		h.str(pt)
+	}
+	h.num(len(vc.Lines))
+	for i := range vc.Lines {
+		ln := &vc.Lines[i]
+		h.str(ln.Role)
+		h.str(ln.Text)
+		h.str(ln.Time)
+		h.num(ln.SpokenChars)
+	}
+}
+
 func hashMessageItem(m *CascadeMessageItem) uint64 {
+	return hashMessageItemMode(m, true)
+}
+
+func hashMessageItemNonText(m *CascadeMessageItem) uint64 {
+	return hashMessageItemMode(m, false)
+}
+
+func hashMessageItemMode(m *CascadeMessageItem, includeTextAndThinking bool) uint64 {
 	h := newFNV64()
 	h.str(m.ID)
 	h.str(m.Type)
 	h.str(m.Role)
-	h.str(m.Text)
-	h.str(m.Content)
+	if includeTextAndThinking {
+		h.str(m.Text)
+		h.str(m.Content)
+	} else {
+		contentMatchesText := m.Content == m.Text || m.Content == ""
+		h.flag(contentMatchesText)
+		if !contentMatchesText {
+			h.str(m.Content)
+		}
+	}
 	if m.StepIndex != nil {
 		h.u8(1)
 		h.num(*m.StepIndex)
@@ -114,18 +252,36 @@ func hashMessageItem(m *CascadeMessageItem) uint64 {
 		h.str(tn)
 	}
 	h.num(len(m.ToolDetails))
-	for _, td := range m.ToolDetails {
-		h.str(td.Name)
-		h.str(td.Summary)
-		h.str(td.Status)
-		h.str(td.Duration)
-		h.num(td.StepIndex)
+	for i := range m.ToolDetails {
+		hashToolDetailItem(&h, &m.ToolDetails[i])
 	}
-	h.str(m.Thinking)
+	if includeTextAndThinking {
+		h.str(m.Thinking)
+	}
 	h.str(m.ThinkingDuration)
+	h.num(len(m.ThinkingBlocks))
+	for i := range m.ThinkingBlocks {
+		hashThinkingBlockItem(&h, &m.ThinkingBlocks[i])
+	}
 	h.str(m.FocusText)
 	h.str(m.StartedAt)
 	hashStepPlanItem(&h, m.StepPlan)
+	if m.AnsweredQuestion != nil {
+		h.u8(1)
+		h.num(m.AnsweredQuestion.StepIndex)
+		h.num(len(m.AnsweredQuestion.Items))
+		for i := range m.AnsweredQuestion.Items {
+			aq := &m.AnsweredQuestion.Items[i]
+			h.str(aq.Question)
+			h.num(len(aq.Answers))
+			for _, a := range aq.Answers {
+				h.str(a)
+			}
+			h.str(aq.WriteIn)
+		}
+	} else {
+		h.u8(0)
+	}
 	h.num(len(m.Media))
 	for _, md := range m.Media {
 		h.str(md)
@@ -153,47 +309,32 @@ func hashMessageItem(m *CascadeMessageItem) uint64 {
 	h.str(m.Model)
 	h.str(m.ModelName)
 	hashSubagentItem(&h, m.Subagent)
-	if m.Workflow != nil {
-		h.u8(1)
-		h.str(m.Workflow.Description)
-		h.str(m.Workflow.ScriptPath)
-		h.str(m.Workflow.Script)
-		h.str(m.Workflow.Output)
-		h.str(m.Workflow.ResultJSON)
-		h.str(m.Workflow.Status)
-		h.str(m.Workflow.Duration)
-		h.num(len(m.Workflow.Logs))
-		for _, lg := range m.Workflow.Logs {
-			h.str(lg)
-		}
-		h.num(len(m.Workflow.Phases))
-		for i := range m.Workflow.Phases {
-			ph := &m.Workflow.Phases[i]
-			h.str(ph.Name)
-			h.str(ph.Status)
-			h.num(len(ph.Logs))
-			for _, lg := range ph.Logs {
-				h.str(lg)
-			}
-			h.num(len(ph.Subagents))
-			for j := range ph.Subagents {
-				hashSubagentItem(&h, &ph.Subagents[j])
-			}
-		}
-	} else {
-		h.u8(0)
-	}
+	hashWorkflowItem(&h, m.Workflow)
 	h.str(m.Timestamp)
+	h.str(m.CompletedAt)
+	h.i64(m.DurationMs)
 	h.str(m.ClientMessageID)
+	h.flag(m.IsScheduledTask)
+	hashVoiceChatItem(&h, m.VoiceChat)
 	return uint64(h)
 }
 
 func hashStep(s *TrajectoryStep) uint64 {
+	return hashStepMode(s, true)
+}
+
+func hashStepNonPlannerText(s *TrajectoryStep) uint64 {
+	return hashStepMode(s, false)
+}
+
+func hashStepMode(s *TrajectoryStep, includePlannerText bool) uint64 {
 	h := newFNV64()
 	h.str(s.Type)
 	h.str(s.Status)
 	h.str(s.Content)
 	h.str(s.Metadata.CreatedAt)
+	h.str(s.Metadata.StartedAt)
+	h.str(s.Metadata.CompletedAt)
 	h.str(s.Metadata.GeneratorModel)
 	h.str(s.Metadata.ToolSummary)
 	h.str(s.Metadata.ToolAction)
@@ -220,6 +361,18 @@ func hashStep(s *TrajectoryStep) uint64 {
 	} else {
 		h.u8(0)
 	}
+	if s.NotifyUser != nil {
+		h.u8(1)
+		h.str(s.NotifyUser.NotificationContent)
+		h.flag(s.NotifyUser.IsBlocking)
+		h.flag(s.NotifyUser.ShouldAutoProceed)
+		h.num(len(s.NotifyUser.ReviewAbsoluteUris))
+		for _, u := range s.NotifyUser.ReviewAbsoluteUris {
+			h.str(u)
+		}
+	} else {
+		h.u8(0)
+	}
 	if s.RunCommand != nil {
 		h.u8(1)
 		h.str(s.RunCommand.CommandLine)
@@ -227,6 +380,28 @@ func hashStep(s *TrajectoryStep) uint64 {
 		h.str(s.RunCommand.Cwd)
 		h.str(s.RunCommand.WaitMsBeforeAsync)
 		h.flag(s.RunCommand.IsDaemon)
+		h.flag(s.RunCommand.UserRejected)
+		if s.RunCommand.ExitCode != nil {
+			h.u8(1)
+			h.num(*s.RunCommand.ExitCode)
+		} else {
+			h.u8(0)
+		}
+		if s.RunCommand.CombinedOutput != nil {
+			h.str(s.RunCommand.CombinedOutput.Full)
+			h.str(s.RunCommand.CombinedOutput.Truncated)
+			h.num(s.RunCommand.CombinedOutput.NumLinesAbove)
+		}
+		if s.RunCommand.StdoutOutput != nil {
+			h.str(s.RunCommand.StdoutOutput.Full)
+			h.str(s.RunCommand.StdoutOutput.Truncated)
+		}
+		if s.RunCommand.StderrOutput != nil {
+			h.str(s.RunCommand.StderrOutput.Full)
+			h.str(s.RunCommand.StderrOutput.Truncated)
+		}
+		h.str(s.RunCommand.StdoutBuffer)
+		h.str(s.RunCommand.StderrBuffer)
 	} else {
 		h.u8(0)
 	}
@@ -294,8 +469,19 @@ func hashStep(s *TrajectoryStep) uint64 {
 	}
 	if s.PlannerResponse != nil {
 		h.u8(1)
-		h.str(s.PlannerResponse.Response)
-		h.str(s.PlannerResponse.Thinking)
+		if includePlannerText {
+			h.str(s.PlannerResponse.Response)
+			h.str(s.PlannerResponse.Thinking)
+			h.str(s.PlannerResponse.RawThinking)
+		}
+		h.str(s.PlannerResponse.ThinkingDuration)
+		h.num(len(s.PlannerResponse.ToolCalls))
+		for i := range s.PlannerResponse.ToolCalls {
+			tc := &s.PlannerResponse.ToolCalls[i]
+			h.str(tc.ID)
+			h.str(tc.Name)
+			h.str(tc.ArgumentsJson)
+		}
 	} else {
 		h.u8(0)
 	}
@@ -379,6 +565,22 @@ func hashStep(s *TrajectoryStep) uint64 {
 	} else {
 		h.u8(0)
 	}
+	if s.AskQuestion != nil {
+		h.u8(1)
+		h.num(len(s.AskQuestion.Questions))
+		for i := range s.AskQuestion.Questions {
+			q := &s.AskQuestion.Questions[i]
+			h.str(q.Question)
+			h.flag(q.IsMultiSelect)
+			h.num(len(q.SelectedOptionIDs))
+			for _, id := range q.SelectedOptionIDs {
+				h.str(id)
+			}
+			h.str(q.WriteInResponse)
+		}
+	} else {
+		h.u8(0)
+	}
 	if s.ErrorMessage != nil {
 		h.u8(1)
 		e := &s.ErrorMessage.Error
@@ -440,6 +642,39 @@ func hashStep(s *TrajectoryStep) uint64 {
 			h.str(ri.TitlePrefix)
 			h.str(ri.Markdown)
 			h.flag(ri.Hidden)
+			h.str(ri.AggregationKey)
+			h.num(len(ri.TitleParts))
+			for _, tp := range ri.TitleParts {
+				h.str(tp.Text)
+				if tp.File != nil {
+					h.str(tp.File.URI)
+					h.num(tp.File.StartLine)
+					h.num(tp.File.EndLine)
+				}
+				if tp.FileDiff != nil {
+					h.str(tp.FileDiff.URI)
+					if tp.FileDiff.DiffStats != nil {
+						h.num(tp.FileDiff.DiffStats.Additions)
+						h.num(tp.FileDiff.DiffStats.Deletions)
+					}
+				}
+			}
+			h.num(len(ri.ContentBlocks))
+			for _, cb := range ri.ContentBlocks {
+				h.str(cb.Markdown)
+				if cb.Terminal != nil {
+					h.str(cb.Terminal.Command)
+					h.str(cb.Terminal.Cwd)
+					h.str(cb.Terminal.Output)
+					h.num(cb.Terminal.NumLinesAbove)
+					if cb.Terminal.ExitCode != nil {
+						h.u8(1)
+						h.num(*cb.Terminal.ExitCode)
+					} else {
+						h.u8(0)
+					}
+				}
+			}
 		} else {
 			h.u8(0)
 		}
@@ -481,6 +716,7 @@ func hashTurnOutline(outline []TurnOutlineItem) uint64 {
 		h.str(it.ModelName)
 		h.str(it.Timestamp)
 		h.flag(it.IsVoiceTurn)
+		h.flag(it.IsScheduledTask)
 	}
 	return uint64(h)
 }
@@ -488,7 +724,22 @@ func hashTurnOutline(outline []TurnOutlineItem) uint64 {
 // apply records the payload as the client's new baseline and, for non-init payloads,
 // rewrites it into delta form.
 func (d *streamDeltaState) apply(p *StreamUpdatePayload) {
+	d.applyWithStepHashes(p, nil)
+}
+
+// applyWithStepHashes behaves like apply while reusing precomputed per-step FNV-64 hashes
+// (e.g. from trajCache.stepHashes) to avoid re-hashing unchanged closed steps on every frame.
+// Published msgSigs and stepSigs are treated as immutable snapshots (3-index capped slices)
+// so streamResumeStore can snapshot/restore them in O(1) without deep-copying per frame.
+func (d *streamDeltaState) applyWithStepHashes(p *StreamUpdatePayload, precomputedStepSigs []uint64) {
+	isInit := p.Type == "init"
+	isDelta2 := d.deltaVersion == 2
+
 	newMsgSigs := make(map[string]uint64, len(p.Messages))
+	var newPrevMsgs map[string]deltaMsgBaseline
+	if isDelta2 && len(p.Messages) > 0 {
+		newPrevMsgs = make(map[string]deltaMsgBaseline, len(p.Messages))
+	}
 	ids := make([]string, 0, len(p.Messages))
 	changed := make([]CascadeMessageItem, 0, 2)
 	for i := range p.Messages {
@@ -496,25 +747,242 @@ func (d *streamDeltaState) apply(p *StreamUpdatePayload) {
 		sig := hashMessageItem(m)
 		newMsgSigs[m.ID] = sig
 		ids = append(ids, m.ID)
-		if prev, ok := d.msgSigs[m.ID]; !ok || prev != sig {
-			changed = append(changed, *m)
+
+		// Fast path for unchanged messages: reuse the immutable previous delta=2 baseline in O(1)
+		// instead of running a second full hashMessageItemNonText pass over all unchanged messages.
+		if prevSig, ok := d.msgSigs[m.ID]; ok && prevSig == sig {
+			if isDelta2 {
+				if prevBase, hasPrev := d.prevMsgs[m.ID]; hasPrev {
+					newPrevMsgs[m.ID] = prevBase
+				} else if len(m.Text) >= delta2MinBaseBytes || len(m.Thinking) >= delta2MinBaseBytes {
+					newPrevMsgs[m.ID] = deltaMsgBaseline{
+						text:             m.Text,
+						thinking:         m.Thinking,
+						textUTF16Len:     utf16Len(m.Text),
+						thinkingUTF16Len: utf16Len(m.Thinking),
+						nonTextHash:      hashMessageItemNonText(m),
+					}
+				}
+			}
+			continue
+		}
+
+		var nonTextHash uint64
+		hasNonTextHash := false
+		storeNextBaseline := isDelta2 && (len(m.Text) >= delta2MinBaseBytes || len(m.Thinking) >= delta2MinBaseBytes)
+		if storeNextBaseline {
+			nonTextHash = hashMessageItemNonText(m)
+			hasNonTextHash = true
+		}
+
+		wire := *m
+		nextTextU16 := -1
+		nextThinkU16 := -1
+		if !isInit && isDelta2 {
+			if prevBase, hasPrev := d.prevMsgs[m.ID]; hasPrev {
+				if !hasNonTextHash {
+					nonTextHash = hashMessageItemNonText(m)
+				}
+				if nonTextHash == prevBase.nonTextHash {
+					textApp := len(prevBase.text) >= delta2MinBaseBytes &&
+						len(m.Text) > len(prevBase.text) &&
+						strings.HasPrefix(m.Text, prevBase.text) &&
+						(m.Content == m.Text || m.Content == "")
+					thinkApp := len(prevBase.thinking) >= delta2MinBaseBytes &&
+						len(m.Thinking) > len(prevBase.thinking) &&
+						strings.HasPrefix(m.Thinking, prevBase.thinking)
+					textOK := textApp || m.Text == prevBase.text
+					thinkOK := thinkApp || m.Thinking == prevBase.thinking
+					if textOK && thinkOK && (textApp || thinkApp) {
+						if textApp {
+							bl := prevBase.textUTF16Len
+							app := m.Text[len(prevBase.text):]
+							wire.TextAppend = app
+							wire.TextBaseLen = &bl
+							wire.Text = ""
+							wire.Content = ""
+							nextTextU16 = bl + utf16Len(app)
+						} else if m.Text == prevBase.text {
+							nextTextU16 = prevBase.textUTF16Len
+						}
+						if thinkApp {
+							bl := prevBase.thinkingUTF16Len
+							app := m.Thinking[len(prevBase.thinking):]
+							wire.ThinkingAppend = app
+							wire.ThinkingBaseLen = &bl
+							wire.Thinking = ""
+							nextThinkU16 = bl + utf16Len(app)
+						} else if m.Thinking == prevBase.thinking {
+							nextThinkU16 = prevBase.thinkingUTF16Len
+						}
+					}
+				}
+			}
+		}
+		if storeNextBaseline {
+			if nextTextU16 < 0 {
+				nextTextU16 = utf16Len(m.Text)
+			}
+			if nextThinkU16 < 0 {
+				nextThinkU16 = utf16Len(m.Thinking)
+			}
+			newPrevMsgs[m.ID] = deltaMsgBaseline{
+				text:             m.Text,
+				thinking:         m.Thinking,
+				textUTF16Len:     nextTextU16,
+				thinkingUTF16Len: nextThinkU16,
+				nonTextHash:      nonTextHash,
+			}
+		}
+		changed = append(changed, wire)
+	}
+
+	var newStepSigs []uint64
+	from := len(p.Steps)
+	if len(p.Steps) > 0 && len(precomputedStepSigs) == len(p.Steps) {
+		// Reuse immutable precomputed step hashes directly (zero hashing & zero allocation).
+		newStepSigs = precomputedStepSigs[:len(p.Steps):len(p.Steps)]
+		for i := range newStepSigs {
+			if i >= len(d.stepSigs) || d.stepSigs[i] != newStepSigs[i] {
+				from = i
+				break
+			}
+		}
+	} else {
+		newStepSigs = make([]uint64, len(p.Steps))
+		for i := range p.Steps {
+			newStepSigs[i] = hashStep(&p.Steps[i])
+			if from == len(p.Steps) && (i >= len(d.stepSigs) || d.stepSigs[i] != newStepSigs[i]) {
+				from = i
+			}
+		}
+		if len(newStepSigs) > 0 {
+			newStepSigs = newStepSigs[:len(newStepSigs):len(newStepSigs)]
 		}
 	}
 
-	newStepSigs := make([]uint64, len(p.Steps))
-	from := len(p.Steps)
-	for i := range p.Steps {
-		newStepSigs[i] = hashStep(&p.Steps[i])
-		if from == len(p.Steps) && (i >= len(d.stepSigs) || d.stepSigs[i] != newStepSigs[i]) {
-			from = i
+	var newPrevStepPlanner map[int]deltaPlannerBaseline
+	var wireSteps []TrajectoryStep
+	if isDelta2 && len(p.Steps) > 0 {
+		// Build next planner baseline via COW: retain unchanged prefix baselines [0..from-1],
+		// compute only changed tail [from..len-1] (or full scan on init).
+		scanStart := from
+		if isInit {
+			scanStart = 0
+		}
+		if !isInit && from == len(p.Steps) {
+			newPrevStepPlanner = d.prevStepPlanner
+		} else if !isInit && len(d.prevStepPlanner) > 0 {
+			newPrevStepPlanner = make(map[int]deltaPlannerBaseline, len(d.prevStepPlanner)+2)
+			for idx, base := range d.prevStepPlanner {
+				if idx < from {
+					newPrevStepPlanner[idx] = base
+				}
+			}
+		}
+		if !isInit && p.Steps != nil && from < len(p.Steps) {
+			wireSteps = make([]TrajectoryStep, len(p.Steps)-from)
+		}
+		for i := scanStart; i < len(p.Steps); i++ {
+			st := p.Steps[i]
+			pr := st.PlannerResponse
+			var nonTextHash uint64
+			hasHash := false
+			storePlannerBase := pr != nil && (len(pr.Response) >= delta2MinBaseBytes || len(pr.Thinking) >= delta2MinBaseBytes || len(pr.RawThinking) >= delta2MinBaseBytes)
+			if storePlannerBase {
+				nonTextHash = hashStepNonPlannerText(&st)
+				hasHash = true
+			}
+			nextRespU16, nextThinkU16, nextRawThinkU16 := -1, -1, -1
+			if wireSteps != nil {
+				if pr != nil {
+					if prevBase, hasPrev := d.prevStepPlanner[i]; hasPrev {
+						if !hasHash {
+							nonTextHash = hashStepNonPlannerText(&st)
+						}
+						if nonTextHash == prevBase.nonTextHash {
+							respApp := len(prevBase.response) >= delta2MinBaseBytes &&
+								len(pr.Response) > len(prevBase.response) &&
+								strings.HasPrefix(pr.Response, prevBase.response)
+							thinkApp := len(prevBase.thinking) >= delta2MinBaseBytes &&
+								len(pr.Thinking) > len(prevBase.thinking) &&
+								strings.HasPrefix(pr.Thinking, prevBase.thinking)
+							rawThinkApp := len(prevBase.rawThinking) >= delta2MinBaseBytes &&
+								len(pr.RawThinking) > len(prevBase.rawThinking) &&
+								strings.HasPrefix(pr.RawThinking, prevBase.rawThinking)
+							respOK := respApp || pr.Response == prevBase.response
+							thinkOK := thinkApp || pr.Thinking == prevBase.thinking
+							rawThinkOK := rawThinkApp || pr.RawThinking == prevBase.rawThinking
+							if respOK && thinkOK && rawThinkOK && (respApp || thinkApp || rawThinkApp) {
+								prCopy := *pr
+								if respApp {
+									bl := prevBase.responseUTF16Len
+									app := pr.Response[len(prevBase.response):]
+									prCopy.ResponseAppend = app
+									prCopy.ResponseBaseLen = &bl
+									prCopy.Response = ""
+									nextRespU16 = bl + utf16Len(app)
+								} else if pr.Response == prevBase.response {
+									nextRespU16 = prevBase.responseUTF16Len
+								}
+								if thinkApp {
+									bl := prevBase.thinkingUTF16Len
+									app := pr.Thinking[len(prevBase.thinking):]
+									prCopy.ThinkingAppend = app
+									prCopy.ThinkingBaseLen = &bl
+									prCopy.Thinking = ""
+									nextThinkU16 = bl + utf16Len(app)
+								} else if pr.Thinking == prevBase.thinking {
+									nextThinkU16 = prevBase.thinkingUTF16Len
+								}
+								if rawThinkApp {
+									bl := prevBase.rawThinkingUTF16Len
+									app := pr.RawThinking[len(prevBase.rawThinking):]
+									prCopy.RawThinkingAppend = app
+									prCopy.RawThinkingBaseLen = &bl
+									prCopy.RawThinking = ""
+									nextRawThinkU16 = bl + utf16Len(app)
+								} else if pr.RawThinking == prevBase.rawThinking {
+									nextRawThinkU16 = prevBase.rawThinkingUTF16Len
+								}
+								st.PlannerResponse = &prCopy
+							}
+						}
+					}
+				}
+				wireSteps[i-from] = st
+			}
+			if storePlannerBase {
+				if nextRespU16 < 0 {
+					nextRespU16 = utf16Len(pr.Response)
+				}
+				if nextThinkU16 < 0 {
+					nextThinkU16 = utf16Len(pr.Thinking)
+				}
+				if nextRawThinkU16 < 0 {
+					nextRawThinkU16 = utf16Len(pr.RawThinking)
+				}
+				if newPrevStepPlanner == nil {
+					newPrevStepPlanner = make(map[int]deltaPlannerBaseline, 4)
+				}
+				newPrevStepPlanner[i] = deltaPlannerBaseline{
+					response:            pr.Response,
+					thinking:            pr.Thinking,
+					rawThinking:         pr.RawThinking,
+					responseUTF16Len:    nextRespU16,
+					thinkingUTF16Len:    nextThinkU16,
+					rawThinkingUTF16Len: nextRawThinkU16,
+					nonTextHash:         nonTextHash,
+				}
+			}
 		}
 	}
 
 	outlineSig := hashTurnOutline(p.TurnOutline)
 	prevOutlineUnchanged := d.hasTurnOutline && d.turnOutlineHash == outlineSig
 
-	isInit := p.Type == "init"
 	d.msgSigs, d.stepSigs = newMsgSigs, newStepSigs
+	d.prevMsgs, d.prevStepPlanner = newPrevMsgs, newPrevStepPlanner
 	d.turnOutlineHash = outlineSig
 	d.hasTurnOutline = true
 	if isInit {
@@ -528,7 +996,11 @@ func (d *streamDeltaState) apply(p *StreamUpdatePayload) {
 		p.TurnOutline = nil
 	}
 	if p.Steps != nil {
-		p.Steps = p.Steps[from:]
+		if wireSteps != nil {
+			p.Steps = wireSteps
+		} else {
+			p.Steps = p.Steps[from:]
+		}
 		p.StepsFrom = &from
 	}
 }
@@ -542,21 +1014,22 @@ func hashStrings(parts ...string) uint64 {
 	return uint64(h)
 }
 
-func (d *streamDeltaState) clone() streamDeltaState {
-	var out streamDeltaState
-	if d.msgSigs != nil {
-		out.msgSigs = make(map[string]uint64, len(d.msgSigs))
-		for k, v := range d.msgSigs {
-			out.msgSigs[k] = v
-		}
+// snapshot returns an O(1) COW shallow copy of streamDeltaState. Safe because applyWithStepHashes
+// always replaces msgSigs and stepSigs with freshly published immutable maps/capped slices and
+// never mutates previously stored references in place.
+func (d *streamDeltaState) snapshot() streamDeltaState {
+	if d == nil {
+		return streamDeltaState{}
 	}
-	if d.stepSigs != nil {
-		out.stepSigs = make([]uint64, len(d.stepSigs))
-		copy(out.stepSigs, d.stepSigs)
+	out := *d
+	if len(out.stepSigs) > 0 {
+		out.stepSigs = out.stepSigs[:len(out.stepSigs):len(out.stepSigs)]
 	}
-	out.turnOutlineHash = d.turnOutlineHash
-	out.hasTurnOutline = d.hasTurnOutline
 	return out
+}
+
+func (d *streamDeltaState) clone() streamDeltaState {
+	return d.snapshot()
 }
 
 const (
@@ -570,6 +1043,8 @@ type streamResumeEntry struct {
 	omitMessages   bool
 	fingerprint    string
 	deltaState     streamDeltaState
+	stepsOffset    int
+	hasStepsOffset bool
 	savedAt        time.Time
 }
 
@@ -608,22 +1083,22 @@ func (s *streamResumeStore) save(
 	if prevRev > 0 {
 		delete(s.entries, prevRev)
 	}
-	if len(s.entries) >= maxStreamResumeEntries {
-		var oldestKey uint64
-		var oldestAt time.Time
-		for k, v := range s.entries {
-			if now.Sub(v.savedAt) > streamResumeTTL {
-				delete(s.entries, k)
-				continue
-			}
-			if oldestKey == 0 || v.savedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.savedAt
-			}
+	// Proactively prune expired baselines on every save (at most maxStreamResumeEntries=64)
+	// so disconnected sessions never pin full message/planner strings waiting for the cap.
+	var oldestKey uint64
+	var oldestAt time.Time
+	for k, v := range s.entries {
+		if now.Sub(v.savedAt) > streamResumeTTL {
+			delete(s.entries, k)
+			continue
 		}
-		if len(s.entries) >= maxStreamResumeEntries && oldestKey != 0 {
-			delete(s.entries, oldestKey)
+		if oldestKey == 0 || v.savedAt.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = v.savedAt
 		}
+	}
+	if len(s.entries) >= maxStreamResumeEntries && oldestKey != 0 {
+		delete(s.entries, oldestKey)
 	}
 	s.entries[rev] = &streamResumeEntry{
 		cascadeID:      cascadeID,
@@ -662,4 +1137,48 @@ func (s *streamResumeStore) lookup(
 	}
 	entry.savedAt = now
 	return entry.deltaState.clone(), entry.fingerprint, true
+}
+
+func (s *streamResumeStore) setStepsOffset(rev uint64, offset int) {
+	if rev == 0 {
+		return
+	}
+	s.mu.Lock()
+	if entry, ok := s.entries[rev]; ok {
+		entry.stepsOffset = offset
+		entry.hasStepsOffset = true
+	}
+	s.mu.Unlock()
+}
+
+func (s *streamResumeStore) lookupStepsOffset(rev uint64) (int, bool) {
+	if rev == 0 {
+		return 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry, ok := s.entries[rev]; ok && entry.hasStepsOffset {
+		return entry.stepsOffset, true
+	}
+	return 0, false
+}
+
+// sweepExpired deletes all stream resume entries older than streamResumeTTL.
+func (s *streamResumeStore) sweepExpired(now time.Time) int {
+	if s == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for k, v := range s.entries {
+		if v == nil || now.Sub(v.savedAt) > streamResumeTTL {
+			delete(s.entries, k)
+			removed++
+		}
+	}
+	return removed
 }

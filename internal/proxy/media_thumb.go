@@ -55,10 +55,18 @@ func compactTrajectoryMedia(data *upstreamTrajectoryResp) {
 		return
 	}
 	for i := range data.Trajectory.Steps {
-		ui := data.Trajectory.Steps[i].UserInput
-		if ui == nil {
-			continue
-		}
+		compactTrajectoryStepMedia(&data.Trajectory.Steps[i])
+	}
+}
+
+// compactTrajectoryStepMedia compacts large inline image payloads inside a single step.
+// Calling this per-step during streaming JSON decode keeps peak memory bounded even for
+// huge trajectories containing many full-resolution mobile image uploads or browser screenshots.
+func compactTrajectoryStepMedia(step *TrajectoryStep) {
+	if step == nil {
+		return
+	}
+	if ui := step.UserInput; ui != nil {
 		for j := range ui.Media {
 			m := &ui.Media[j]
 			// Without a uri the inline data is the only copy, so it has to stay.
@@ -84,6 +92,26 @@ func compactTrajectoryMedia(data *upstreamTrajectoryResp) {
 			}
 		}
 	}
+	if shot := step.CaptureBrowserScreenshot; shot != nil && len(shot.ImageBase64) > inlineMediaCompactThreshold {
+		rawB64 := shot.ImageBase64
+		hadDataPrefix := false
+		if strings.HasPrefix(rawB64, "data:") {
+			if comma := strings.IndexByte(rawB64, ','); comma >= 0 && comma+1 < len(rawB64) {
+				rawB64 = rawB64[comma+1:]
+				hadDataPrefix = true
+			}
+		}
+		if len(rawB64) > inlineMediaCompactThreshold {
+			key := "shot#" + shot.ScreenshotURI + "#" + strconv.Itoa(len(rawB64)) + "#" + rawB64[:64] + rawB64[len(rawB64)-64:]
+			if thumb := cachedMediaThumbnail(key, rawB64); thumb != "" {
+				if hadDataPrefix {
+					shot.ImageBase64 = "data:image/jpeg;base64," + thumb
+				} else {
+					shot.ImageBase64 = thumb
+				}
+			}
+		}
+	}
 }
 
 func cachedMediaThumbnail(key, b64 string) string {
@@ -101,28 +129,37 @@ func cachedMediaThumbnail(key, b64 string) string {
 	mediaThumbCache.flights[key] = fl
 	mediaThumbCache.Unlock()
 
-	mediaThumbSem <- struct{}{}
-	thumb := makeMediaThumbnail(b64)
-	<-mediaThumbSem
-
-	mediaThumbCache.Lock()
-	fl.thumb = thumb
-	delete(mediaThumbCache.flights, key)
-	if _, exists := mediaThumbCache.m[key]; !exists {
-		if mediaThumbCache.size == maxMediaThumbCacheEntries {
-			evictKey := mediaThumbCache.ring[mediaThumbCache.head]
-			delete(mediaThumbCache.m, evictKey)
-			mediaThumbCache.ring[mediaThumbCache.head] = key
-			mediaThumbCache.head = (mediaThumbCache.head + 1) % maxMediaThumbCacheEntries
-		} else {
-			idx := (mediaThumbCache.head + mediaThumbCache.size) % maxMediaThumbCacheEntries
-			mediaThumbCache.ring[idx] = key
-			mediaThumbCache.size++
+	var thumb string
+	built := false
+	defer func() {
+		mediaThumbCache.Lock()
+		fl.thumb = thumb
+		delete(mediaThumbCache.flights, key)
+		if built {
+			if _, exists := mediaThumbCache.m[key]; !exists {
+				if mediaThumbCache.size == maxMediaThumbCacheEntries {
+					evictKey := mediaThumbCache.ring[mediaThumbCache.head]
+					delete(mediaThumbCache.m, evictKey)
+					mediaThumbCache.ring[mediaThumbCache.head] = key
+					mediaThumbCache.head = (mediaThumbCache.head + 1) % maxMediaThumbCacheEntries
+				} else {
+					idx := (mediaThumbCache.head + mediaThumbCache.size) % maxMediaThumbCacheEntries
+					mediaThumbCache.ring[idx] = key
+					mediaThumbCache.size++
+				}
+				mediaThumbCache.m[key] = thumb
+			}
 		}
-		mediaThumbCache.m[key] = thumb
-	}
-	mediaThumbCache.Unlock()
-	close(fl.done)
+		mediaThumbCache.Unlock()
+		close(fl.done)
+	}()
+
+	mediaThumbSem <- struct{}{}
+	func() {
+		defer func() { <-mediaThumbSem }()
+		thumb = makeMediaThumbnail(b64)
+		built = true
+	}()
 	return thumb
 }
 
@@ -138,23 +175,31 @@ func newBase64Reader(b64 string) io.Reader {
 // mediaThumbMaxDim on either side, or "" if the image cannot be decoded or exceeds maxMediaDecodePixels.
 func makeMediaThumbnail(b64 string) string {
 	// 1. Stream header only through DecodeConfig to block decompression bombs without allocating raw []byte
-	cfg, _, err := image.DecodeConfig(newBase64Reader(b64))
+	cfg, format, err := image.DecodeConfig(newBase64Reader(b64))
 	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxMediaDecodePixels {
 		return ""
+	}
+	orient := 1
+	if format == "jpeg" {
+		orient = readJPEGEXIFOrientation(newBase64Reader(b64))
 	}
 	// 2. Stream full image decode without intermediate raw []byte copy
 	src, _, err := image.Decode(newBase64Reader(b64))
 	if err != nil {
 		return ""
 	}
+	outImg := downscaleImage(src, mediaThumbMaxDim)
+	if orient > 1 && orient <= 8 {
+		outImg = applyEXIFOrientation(outImg, orient)
+	}
 	var buf bytes.Buffer
-	if err := jpeg.Encode(&buf, downscaleImage(src, mediaThumbMaxDim), &jpeg.Options{Quality: mediaThumbJPEGQuality}); err != nil {
+	if err := jpeg.Encode(&buf, outImg, &jpeg.Options{Quality: mediaThumbJPEGQuality}); err != nil {
 		return ""
 	}
 	return base64.StdEncoding.EncodeToString(buf.Bytes())
 }
 
-// downscaleImage fits src into maxDim×maxDim, averaging a 2×2 sample grid per output pixel.
+// downscaleImage fits src into maxDim×maxDim using area-averaging and alpha-over-white compositing.
 func downscaleImage(src image.Image, maxDim int) image.Image {
 	b := src.Bounds()
 	sw, sh := b.Dx(), b.Dy()
@@ -175,28 +220,5 @@ func downscaleImage(src image.Image, maxDim int) image.Image {
 	if dh < 1 {
 		dh = 1
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
-	pix := dst.Pix
-	stride := dst.Stride
-	for y := 0; y < dh; y++ {
-		rowOff := y * stride
-		for x := 0; x < dw; x++ {
-			var r, g, bl, a uint32
-			for _, oy := range [2]int{1, 3} {
-				sy := b.Min.Y + (y*4+oy)*sh/(dh*4)
-				for _, ox := range [2]int{1, 3} {
-					sx := b.Min.X + (x*4+ox)*sw/(dw*4)
-					cr, cg, cb, ca := src.At(sx, sy).RGBA()
-					r, g, bl, a = r+cr, g+cg, bl+cb, a+ca
-				}
-			}
-			// Average of 4 16-bit premultiplied RGBA samples -> 8-bit: (sum / 4) >> 8 == sum >> 10
-			i := rowOff + x*4
-			pix[i+0] = uint8(r >> 10)
-			pix[i+1] = uint8(g >> 10)
-			pix[i+2] = uint8(bl >> 10)
-			pix[i+3] = uint8(a >> 10)
-		}
-	}
-	return dst
+	return downscaleImageArea(src, dw, dh)
 }

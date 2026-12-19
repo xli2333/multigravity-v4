@@ -7,53 +7,11 @@ public enum MathSymbolProcessor: Sendable {
     
     // MARK: - Symbol Dictionaries
     
-    /// Pre-sorted symbol mappings (longest key first to prevent prefix shadowing)
+    /// Pre-sorted symbol mappings (longest key first to prevent prefix shadowing).
+    /// Math alphabet commands (\mathcal, \mathscr, \mathbb, \mathbbm, \mathds, \mathfrak, \cal, \Bbb, \frak)
+    /// are handled by `replaceMathFontCommands` so braced, brace-less, multi-char, lowercase, and nested forms
+    /// stay consistent across inline/display/bare fallback paths.
     private static let symbolReplacements: [(pattern: String, replacement: String)] = [
-        // Blackboard bold (\mathbb & \mathbbm)
-        (#"\\mathbb\{A\}"#, "𝔸"), (#"\\mathbb\{B\}"#, "𝔹"), (#"\\mathbb\{C\}"#, "ℂ"), (#"\\mathbf\{C\}"#, "ℂ"),
-        (#"\\mathbb\{D\}"#, "𝔻"), (#"\\mathbb\{E\}"#, "𝔼"), (#"\\mathbb\{F\}"#, "𝔽"), (#"\\mathbb\{G\}"#, "𝔾"),
-        (#"\\mathbb\{H\}"#, "ℍ"), (#"\\mathbb\{I\}"#, "𝕀"), (#"\\mathbb\{J\}"#, "𝕁"), (#"\\mathbb\{K\}"#, "𝕂"),
-        (#"\\mathbb\{L\}"#, "𝕃"), (#"\\mathbb\{M\}"#, "𝕄"), (#"\\mathbb\{N\}"#, "ℕ"), (#"\\mathbf\{N\}"#, "ℕ"),
-        (#"\\mathbb\{O\}"#, "𝕆"), (#"\\mathbb\{P\}"#, "ℙ"), (#"\\mathbb\{Q\}"#, "ℚ"), (#"\\mathbf\{Q\}"#, "ℚ"),
-        (#"\\mathbb\{R\}"#, "ℝ"), (#"\\mathbf\{R\}"#, "ℝ"), (#"\\mathbb\{S\}"#, "𝕊"), (#"\\mathbb\{T\}"#, "𝕋"),
-        (#"\\mathbb\{U\}"#, "𝕌"), (#"\\mathbb\{V\}"#, "𝕍"), (#"\\mathbb\{W\}"#, "𝕎"), (#"\\mathbb\{X\}"#, "𝕏"),
-        (#"\\mathbb\{Y\}"#, "𝕐"), (#"\\mathbb\{Z\}"#, "ℤ"), (#"\\mathbf\{Z\}"#, "ℤ"),
-        (#"\\mathbb\{0\}"#, "𝟘"), (#"\\mathbb\{1\}"#, "𝟙"), (#"\\mathbbm\{1\}"#, "𝟙"), (#"\\mathbb\{k\}"#, "𝕜"),
-        
-        // Calligraphic (\mathcal) - full A..Z
-        (#"\\mathcal\{A\}"#, "𝒜"), (#"\\mathcal\{B\}"#, "ℬ"), (#"\\mathcal\{C\}"#, "𝒞"), (#"\\mathcal\{D\}"#, "𝒟"),
-        (#"\\mathcal\{E\}"#, "ℰ"), (#"\\mathcal\{F\}"#, "ℱ"), (#"\\mathcal\{G\}"#, "𝒢"), (#"\\mathcal\{H\}"#, "ℋ"),
-        (#"\\mathcal\{I\}"#, "ℐ"), (#"\\mathcal\{J\}"#, "𝒥"), (#"\\mathcal\{K\}"#, "𝒦"), (#"\\mathcal\{L\}"#, "ℒ"),
-        (#"\\mathcal\{M\}"#, "ℳ"), (#"\\mathcal\{N\}"#, "𝒩"), (#"\\mathcal\{O\}"#, "𝒪"), (#"\\mathcal\{P\}"#, "𝒫"),
-        (#"\\mathcal\{Q\}"#, "𝒬"), (#"\\mathcal\{R\}"#, "ℛ"), (#"\\mathcal\{S\}"#, "𝒮"), (#"\\mathcal\{T\}"#, "𝒯"),
-        (#"\\mathcal\{U\}"#, "𝒰"), (#"\\mathcal\{V\}"#, "𝒱"), (#"\\mathcal\{W\}"#, "𝒲"), (#"\\mathcal\{X\}"#, "𝒳"),
-        (#"\\mathcal\{Y\}"#, "𝒴"), (#"\\mathcal\{Z\}"#, "𝒵"),
-        
-        // Script (\mathscr) - full A..Z
-        (#"\\mathscr\{A\}"#, "𝒜"), (#"\\mathscr\{B\}"#, "ℬ"), (#"\\mathscr\{C\}"#, "𝒞"), (#"\\mathscr\{D\}"#, "𝒟"),
-        (#"\\mathscr\{E\}"#, "ℰ"), (#"\\mathscr\{F\}"#, "ℱ"), (#"\\mathscr\{G\}"#, "𝒢"), (#"\\mathscr\{H\}"#, "ℋ"),
-        (#"\\mathscr\{I\}"#, "ℐ"), (#"\\mathscr\{J\}"#, "𝒥"), (#"\\mathscr\{K\}"#, "𝒦"), (#"\\mathscr\{L\}"#, "ℒ"),
-        (#"\\mathscr\{M\}"#, "ℳ"), (#"\\mathscr\{N\}"#, "𝒩"), (#"\\mathscr\{O\}"#, "𝒪"), (#"\\mathscr\{P\}"#, "𝒫"),
-        (#"\\mathscr\{Q\}"#, "𝒬"), (#"\\mathscr\{R\}"#, "ℛ"), (#"\\mathscr\{S\}"#, "𝒮"), (#"\\mathscr\{T\}"#, "𝒯"),
-        (#"\\mathscr\{U\}"#, "𝒰"), (#"\\mathscr\{V\}"#, "𝒱"), (#"\\mathscr\{W\}"#, "𝒲"), (#"\\mathscr\{X\}"#, "𝒳"),
-        (#"\\mathscr\{Y\}"#, "𝒴"), (#"\\mathscr\{Z\}"#, "𝒵"),
-        
-        // Fraktur (\mathfrak) - A..Z, a..z
-        (#"\\mathfrak\{A\}"#, "𝔄"), (#"\\mathfrak\{B\}"#, "𝔅"), (#"\\mathfrak\{C\}"#, "ℭ"), (#"\\mathfrak\{D\}"#, "𝔇"),
-        (#"\\mathfrak\{E\}"#, "𝔈"), (#"\\mathfrak\{F\}"#, "𝔉"), (#"\\mathfrak\{G\}"#, "𝔊"), (#"\\mathfrak\{H\}"#, "ℌ"),
-        (#"\\mathfrak\{I\}"#, "ℑ"), (#"\\mathfrak\{J\}"#, "𝔍"), (#"\\mathfrak\{K\}"#, "𝔎"), (#"\\mathfrak\{L\}"#, "𝔏"),
-        (#"\\mathfrak\{M\}"#, "𝔐"), (#"\\mathfrak\{N\}"#, "𝔑"), (#"\\mathfrak\{O\}"#, "𝔒"), (#"\\mathfrak\{P\}"#, "𝔓"),
-        (#"\\mathfrak\{Q\}"#, "𝔔"), (#"\\mathfrak\{R\}"#, "ℜ"), (#"\\mathfrak\{S\}"#, "𝔖"), (#"\\mathfrak\{T\}"#, "𝔗"),
-        (#"\\mathfrak\{U\}"#, "𝔘"), (#"\\mathfrak\{V\}"#, "𝔙"), (#"\\mathfrak\{W\}"#, "𝔚"), (#"\\mathfrak\{X\}"#, "𝔛"),
-        (#"\\mathfrak\{Y\}"#, "𝔜"), (#"\\mathfrak\{Z\}"#, "ℨ"),
-        (#"\\mathfrak\{a\}"#, "𝔞"), (#"\\mathfrak\{b\}"#, "𝔟"), (#"\\mathfrak\{c\}"#, "𝔠"), (#"\\mathfrak\{d\}"#, "𝔡"),
-        (#"\\mathfrak\{e\}"#, "𝔢"), (#"\\mathfrak\{f\}"#, "𝔣"), (#"\\mathfrak\{g\}"#, "𝔤"), (#"\\mathfrak\{h\}"#, "𝔥"),
-        (#"\\mathfrak\{i\}"#, "𝔦"), (#"\\mathfrak\{j\}"#, "𝔧"), (#"\\mathfrak\{k\}"#, "𝔨"), (#"\\mathfrak\{l\}"#, "𝔩"),
-        (#"\\mathfrak\{m\}"#, "𝔪"), (#"\\mathfrak\{n\}"#, "𝔫"), (#"\\mathfrak\{o\}"#, "𝔬"), (#"\\mathfrak\{p\}"#, "𝔭"),
-        (#"\\mathfrak\{q\}"#, "𝔮"), (#"\\mathfrak\{r\}"#, "𝔯"), (#"\\mathfrak\{s\}"#, "𝔰"), (#"\\mathfrak\{t\}"#, "𝔱"),
-        (#"\\mathfrak\{u\}"#, "𝔲"), (#"\\mathfrak\{v\}"#, "𝔳"), (#"\\mathfrak\{w\}"#, "𝔴"), (#"\\mathfrak\{x\}"#, "𝔵"),
-        (#"\\mathfrak\{y\}"#, "𝔶"), (#"\\mathfrak\{z\}"#, "𝔷"),
-        
         // Delimiters, Brackets & Norms
         (#"\\langle"#, "⟨"),
         (#"\\rangle"#, "⟩"),
@@ -489,6 +447,338 @@ public enum MathSymbolProcessor: Sendable {
         "log", "ln", "lg", "sin", "cos", "tan", "cot", "sec", "csc", "Pr"
     ]
     
+    // MARK: - Math Alphabet Unicode Maps (\mathcal, \mathscr, \mathbb, \mathfrak, \cal, \Bbb, \frak)
+
+    private enum MathFontStyle {
+        case script
+        case blackboard
+        case fraktur
+    }
+
+    private static let calligraphicCharMap: [Character: String] = [
+        "A": "𝒜", "B": "ℬ", "C": "𝒞", "D": "𝒟", "E": "ℰ", "F": "ℱ", "G": "𝒢", "H": "ℋ",
+        "I": "ℐ", "J": "𝒥", "K": "𝒦", "L": "ℒ", "M": "ℳ", "N": "𝒩", "O": "𝒪", "P": "𝒫",
+        "Q": "𝒬", "R": "ℛ", "S": "𝒮", "T": "𝒯", "U": "𝒰", "V": "𝒱", "W": "𝒲", "X": "𝒳",
+        "Y": "𝒴", "Z": "𝒵",
+        "a": "𝒶", "b": "𝒷", "c": "𝒸", "d": "𝒹", "e": "ℯ", "f": "𝒻", "g": "ℊ", "h": "𝒽",
+        "i": "𝒾", "j": "𝒿", "k": "𝓀", "l": "𝓁", "m": "𝓂", "n": "𝓃", "o": "ℴ", "p": "𝓅",
+        "q": "𝓆", "r": "𝓇", "s": "𝓈", "t": "𝓉", "u": "𝓊", "v": "𝓋", "w": "𝓌", "x": "𝓍",
+        "y": "𝓎", "z": "𝓏"
+    ]
+
+    private static let blackboardCharMap: [Character: String] = [
+        "A": "𝔸", "B": "𝔹", "C": "ℂ", "D": "𝔻", "E": "𝔼", "F": "𝔽", "G": "𝔾", "H": "ℍ",
+        "I": "𝕀", "J": "𝕁", "K": "𝕂", "L": "𝕃", "M": "𝕄", "N": "ℕ", "O": "𝕆", "P": "ℙ",
+        "Q": "ℚ", "R": "ℝ", "S": "𝕊", "T": "𝕋", "U": "𝕌", "V": "𝕍", "W": "𝕎", "X": "𝕏",
+        "Y": "𝕐", "Z": "ℤ",
+        "a": "𝕒", "b": "𝕓", "c": "𝕔", "d": "𝕕", "e": "𝕖", "f": "𝕗", "g": "𝕘", "h": "𝕙",
+        "i": "𝕚", "j": "𝕛", "k": "𝕜", "l": "𝕝", "m": "𝕞", "n": "𝕟", "o": "𝕠", "p": "𝕡",
+        "q": "𝕢", "r": "𝕣", "s": "𝕤", "t": "𝕥", "u": "𝕦", "v": "𝕧", "w": "𝕨", "x": "𝕩",
+        "y": "𝕪", "z": "𝕫",
+        "0": "𝟘", "1": "𝟙", "2": "𝟚", "3": "𝟛", "4": "𝟜", "5": "𝟝", "6": "𝟞", "7": "𝟟",
+        "8": "𝟠", "9": "𝟡"
+    ]
+
+    private static let frakturCharMap: [Character: String] = [
+        "A": "𝔄", "B": "𝔅", "C": "ℭ", "D": "𝔇", "E": "𝔈", "F": "𝔉", "G": "𝔊", "H": "ℌ",
+        "I": "ℑ", "J": "𝔍", "K": "𝔎", "L": "𝔏", "M": "𝔐", "N": "𝔑", "O": "𝔒", "P": "𝔓",
+        "Q": "𝔔", "R": "ℜ", "S": "𝔖", "T": "𝔗", "U": "𝔘", "V": "𝔙", "W": "𝔚", "X": "𝔛",
+        "Y": "𝔜", "Z": "ℨ",
+        "a": "𝔞", "b": "𝔟", "c": "𝔠", "d": "𝔡", "e": "𝔢", "f": "𝔣", "g": "𝔤", "h": "𝔥",
+        "i": "𝔦", "j": "𝔧", "k": "𝔨", "l": "𝔩", "m": "𝔪", "n": "𝔫", "o": "𝔬", "p": "𝔭",
+        "q": "𝔮", "r": "𝔯", "s": "𝔰", "t": "𝔱", "u": "𝔲", "v": "𝔳", "w": "𝔴", "x": "𝔵",
+        "y": "𝔶", "z": "𝔷"
+    ]
+
+    private static func mathFontStyle(for cmdName: String) -> MathFontStyle? {
+        switch cmdName {
+        case "mathcal", "mathscr", "mathbfcal", "cal":
+            return .script
+        case "mathbb", "mathbbm", "mathbbmss", "mathbbmtt", "mathds", "Bbb":
+            return .blackboard
+        case "mathfrak", "frak":
+            return .fraktur
+        default:
+            return nil
+        }
+    }
+
+    private static func isGroupSwitchFontCommand(_ cmdName: String) -> Bool {
+        cmdName == "cal" || cmdName == "Bbb" || cmdName == "frak"
+    }
+
+    private static func isAsciiLetter(_ ch: Character) -> Bool {
+        ch.isASCII && ch.isLetter
+    }
+
+    private static func isAsciiAlphaNumBase(_ ch: Character) -> Bool {
+        guard let first = ch.unicodeScalars.first, first.isASCII else { return false }
+        let v = first.value
+        return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39)
+    }
+
+    private static func mapCharForMathFont(_ ch: Character, style: MathFontStyle) -> String {
+        guard let firstScalar = ch.unicodeScalars.first, firstScalar.isASCII else {
+            return String(ch)
+        }
+        let base = Character(firstScalar)
+        let mapped: String?
+        switch style {
+        case .script: mapped = calligraphicCharMap[base]
+        case .blackboard: mapped = blackboardCharMap[base]
+        case .fraktur: mapped = frakturCharMap[base]
+        }
+        guard let mapped else { return String(ch) }
+        if ch.unicodeScalars.count == 1 {
+            return mapped
+        }
+        var out = mapped
+        for scalar in ch.unicodeScalars.dropFirst() {
+            out.unicodeScalars.append(scalar)
+        }
+        return out
+    }
+
+    private static func findMatchingCloseBrace(in chars: [Character], openIdx: Int) -> Int? {
+        guard openIdx >= 0, openIdx < chars.count, chars[openIdx] == "{" else { return nil }
+        var depth = 0
+        var k = openIdx
+        while k < chars.count {
+            if chars[k] == "\\" && k + 1 < chars.count {
+                k += 2
+                continue
+            }
+            if chars[k] == "{" {
+                depth += 1
+            } else if chars[k] == "}" {
+                depth -= 1
+                if depth == 0 { return k }
+            }
+            k += 1
+        }
+        return nil
+    }
+
+    private static func styleMathFontText(_ inner: String, style: MathFontStyle) -> String {
+        guard !inner.isEmpty else { return "" }
+        let chars = Array(inner)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(inner.count * 2)
+        var k = 0
+        while k < n {
+            let ch = chars[k]
+            if ch == "\\" {
+                if k + 1 < n && isAsciiLetter(chars[k + 1]) {
+                    var end = k + 1
+                    while end < n && isAsciiLetter(chars[end]) { end += 1 }
+                    out.append(contentsOf: chars[k..<end])
+                    k = end
+                } else if k + 1 < n {
+                    out.append(chars[k])
+                    out.append(chars[k + 1])
+                    k += 2
+                } else {
+                    out.append(ch)
+                    k += 1
+                }
+                continue
+            }
+            if ch == "_" || ch == "^" {
+                out.append(ch)
+                k += 1
+                while k < n && (chars[k] == " " || chars[k] == "\t") {
+                    out.append(chars[k])
+                    k += 1
+                }
+                if k < n && chars[k] == "{" {
+                    if let closeIdx = findMatchingCloseBrace(in: chars, openIdx: k) {
+                        out.append(contentsOf: chars[k...closeIdx])
+                        k = closeIdx + 1
+                        continue
+                    }
+                } else if k < n {
+                    if chars[k] == "\\" && k + 1 < n && isAsciiLetter(chars[k + 1]) {
+                        var end = k + 1
+                        while end < n && isAsciiLetter(chars[end]) { end += 1 }
+                        out.append(contentsOf: chars[k..<end])
+                        k = end
+                    } else {
+                        out.append(chars[k])
+                        k += 1
+                    }
+                    continue
+                }
+                continue
+            }
+            out.append(contentsOf: mapCharForMathFont(ch, style: style))
+            k += 1
+        }
+        return out
+    }
+
+    /// Transforms math alphabet commands (`\mathcal`, `\mathscr`, `\mathbb`, `\mathbbm`, `\mathds`,
+    /// `\mathfrak`, `\mathbfcal`, `\cal`, `\Bbb`, `\frak`) into Unicode mathematical glyphs,
+    /// supporting braced (`\mathcal{L}`, `\mathcal {L}`), brace-less (`\mathcal L`), multi-char (`\mathcal{AB}`),
+    /// lowercase (`\mathcal{a}`), nested braces (`\mathcal{L_{total}}`), and group-switch (`{\cal L}`) forms.
+    private static func replaceMathFontCommands(_ input: String, isMathMode: Bool, depth: Int = 0) -> String {
+        guard input.contains("\\"), depth < 8 else { return input }
+        let chars = Array(input)
+        let n = chars.count
+        var out = ""
+        out.reserveCapacity(input.count)
+        var i = 0
+
+        while i < n {
+            // Group-switch form: {\cal L}, {\Bbb R}, {\frak g}
+            if chars[i] == "{" {
+                var p = i + 1
+                while p < n && (chars[p] == " " || chars[p] == "\t") { p += 1 }
+                if p < n && chars[p] == "\\" && p + 1 < n && isAsciiLetter(chars[p + 1]) {
+                    var cmdEnd = p + 1
+                    while cmdEnd < n && isAsciiLetter(chars[cmdEnd]) { cmdEnd += 1 }
+                    let switchCmd = String(chars[(p + 1)..<cmdEnd])
+                    if isGroupSwitchFontCommand(switchCmd),
+                       let style = mathFontStyle(for: switchCmd),
+                       (cmdEnd >= n || chars[cmdEnd] != "{"),
+                       let closeIdx = findMatchingCloseBrace(in: chars, openIdx: i) {
+                        var contentStart = cmdEnd
+                        while contentStart < closeIdx && (chars[contentStart] == " " || chars[contentStart] == "\t") {
+                            contentStart += 1
+                        }
+                        var contentEnd = closeIdx
+                        while contentEnd > contentStart && (chars[contentEnd - 1] == " " || chars[contentEnd - 1] == "\t") {
+                            contentEnd -= 1
+                        }
+                        let rawInner = contentStart < contentEnd ? String(chars[contentStart..<contentEnd]) : ""
+                        let resolvedInner = rawInner.contains("\\")
+                            ? replaceMathFontCommands(rawInner, isMathMode: isMathMode, depth: depth + 1)
+                            : rawInner
+                        let styled = styleMathFontText(resolvedInner, style: style)
+                        if isMathMode && i > 0 && (chars[i - 1] == "_" || chars[i - 1] == "^") {
+                            out.append("{")
+                            out.append(contentsOf: styled)
+                            out.append("}")
+                        } else {
+                            out.append(contentsOf: styled)
+                        }
+                        i = closeIdx + 1
+                        continue
+                    }
+                }
+                out.append(chars[i])
+                i += 1
+                continue
+            }
+
+            if chars[i] == "\\" && i + 1 < n {
+                if !isAsciiLetter(chars[i + 1]) {
+                    out.append(chars[i])
+                    out.append(chars[i + 1])
+                    i += 2
+                    continue
+                }
+                var j = i + 1
+                while j < n && isAsciiLetter(chars[j]) { j += 1 }
+                let cmdName = String(chars[(i + 1)..<j])
+                guard let style = mathFontStyle(for: cmdName) else {
+                    out.append(contentsOf: chars[i..<j])
+                    i = j
+                    continue
+                }
+
+                var argStart = j
+                while argStart < n && (chars[argStart] == " " || chars[argStart] == "\t") {
+                    argStart += 1
+                }
+                guard argStart < n else {
+                    out.append(contentsOf: chars[i..<j])
+                    i = j
+                    continue
+                }
+
+                if chars[argStart] == "{" {
+                    if let closeIdx = findMatchingCloseBrace(in: chars, openIdx: argStart) {
+                        var contentStart = argStart + 1
+                        while contentStart < closeIdx && (chars[contentStart] == " " || chars[contentStart] == "\t") {
+                            contentStart += 1
+                        }
+                        var contentEnd = closeIdx
+                        while contentEnd > contentStart && (chars[contentEnd - 1] == " " || chars[contentEnd - 1] == "\t") {
+                            contentEnd -= 1
+                        }
+                        let rawInner = contentStart < contentEnd ? String(chars[contentStart..<contentEnd]) : ""
+                        let resolvedInner = rawInner.contains("\\")
+                            ? replaceMathFontCommands(rawInner, isMathMode: isMathMode, depth: depth + 1)
+                            : rawInner
+                        let styled = styleMathFontText(resolvedInner, style: style)
+                        if isMathMode && i > 0 && (chars[i - 1] == "_" || chars[i - 1] == "^") {
+                            out.append("{")
+                            out.append(contentsOf: styled)
+                            out.append("}")
+                        } else {
+                            out.append(contentsOf: styled)
+                        }
+                        i = closeIdx + 1
+                        continue
+                    }
+                    out.append(contentsOf: chars[i..<j])
+                    i = j
+                    continue
+                }
+
+                let argChar = chars[argStart]
+                if argChar == "\\" || argChar == "}" || argChar == "\n" || argChar == "\r" {
+                    out.append(contentsOf: chars[i..<j])
+                    i = j
+                    continue
+                }
+
+                if isAsciiAlphaNumBase(argChar) {
+                    if !isMathMode {
+                        let nextIsAsciiLetter = (argStart + 1 < n) && isAsciiLetter(chars[argStart + 1])
+                        if nextIsAsciiLetter {
+                            out.append(contentsOf: chars[i..<j])
+                            i = j
+                            continue
+                        }
+                    }
+                    let styled = mapCharForMathFont(argChar, style: style)
+                    if isMathMode && i > 0 && (chars[i - 1] == "_" || chars[i - 1] == "^") {
+                        out.append("{")
+                        out.append(contentsOf: styled)
+                        out.append("}")
+                    } else {
+                        out.append(contentsOf: styled)
+                    }
+                    i = argStart + 1
+                    continue
+                }
+
+                if isMathMode && !argChar.isWhitespace && argChar != "_" && argChar != "^" {
+                    let styled = mapCharForMathFont(argChar, style: style)
+                    if i > 0 && (chars[i - 1] == "_" || chars[i - 1] == "^") {
+                        out.append("{")
+                        out.append(contentsOf: styled)
+                        out.append("}")
+                    } else {
+                        out.append(contentsOf: styled)
+                    }
+                    i = argStart + 1
+                    continue
+                }
+
+                out.append(contentsOf: chars[i..<j])
+                i = j
+                continue
+            }
+
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
     /// Performs a single-pass scan replacing LaTeX \commands with Unicode symbols.
     private static func replaceSymbolsSinglePass(_ input: String) -> String {
         guard input.contains("\\") else { return input }
@@ -543,13 +833,10 @@ public enum MathSymbolProcessor: Sendable {
     
     // Preserves grouping braces when \text{...} is directly attached to _ or ^ without outer braces (e.g., _\text{主语} -> _{主语})
     private static let subSupTextWrapperRegex = try? NSRegularExpression(
-        pattern: #"([_^])\\(?:text|textbf|textit|textrm|textsf|texttt|textsc|mathrm|mathbf|mathit|mathsf|mathtt|mathbbm|operatorname\*?|pmb|boldsymbol|bm|bold|emph|mbox|hbox)\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}"#
+        pattern: #"([_^])\\(?:text|textbf|textit|textrm|textsf|texttt|textsc|mathrm|mathbf|mathit|mathsf|mathtt|operatorname\*?|pmb|boldsymbol|bm|bold|emph|mbox|hbox)\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}"#
     )
     private static let textWrapperRegex = try? NSRegularExpression(
-        pattern: #"\\(?:text|textbf|textit|textrm|textsf|texttt|textsc|mathrm|mathbf|mathit|mathsf|mathtt|mathbbm|operatorname\*?|pmb|boldsymbol|bm|bold|emph|mbox|hbox)\{([^{}]*)\}"#
-    )
-    private static let fontFallbackRegex = try? NSRegularExpression(
-        pattern: #"\\(?:mathcal|mathscr|mathbb|mathfrak|mathbbm)\{([^{}]*)\}"#
+        pattern: #"\\(?:text|textbf|textit|textrm|textsf|texttt|textsc|mathrm|mathbf|mathit|mathsf|mathtt|operatorname\*?|pmb|boldsymbol|bm|bold|emph|mbox|hbox|ce|pu)\{([^{}]*)\}"#
     )
     private static let colorWrapperRegex = try? NSRegularExpression(
         pattern: #"\\(?:textcolor|color)\{[^{}]*\}\{([^{}]*)\}|\\color\{[^{}]*\}"#
@@ -601,10 +888,55 @@ public enum MathSymbolProcessor: Sendable {
         pattern: #"\\boxed\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}"#
     )
     private static let mathEnvRegex = try? NSRegularExpression(
-        pattern: #"\\(?:begin|end)\{(?:aligned|align\*?|matrix|bmatrix|pmatrix|vmatrix|Vmatrix|Bmatrix|cases|split|gather\*?| multline\*?|array|equation\*?|subequations)\}(?:\{[^{}]*\})?"#
+        pattern: #"\\(?:begin|end)\{(?:aligned|align\*?|matrix|bmatrix|pmatrix|vmatrix|Vmatrix|Bmatrix|cases|split|gather\*?|multline\*?|array|equation\*?|subequations)\}(?:\{[^{}]*\})?"#
     )
     private static let mathTagRegex = try? NSRegularExpression(pattern: #"\\tag\*?\{([^{}]*)\}"#)
-    private static let mathLabelRegex = try? NSRegularExpression(pattern: #"\\label\{([^{}]*)\}"#)
+    private static let mathLabelRegex = try? NSRegularExpression(pattern: #"[ \t]*\\label\s*\{([^{}]*)\}"#)
+
+    private static let subequationsEnvRegex = try? NSRegularExpression(pattern: #"\\(?:begin|end)\{subequations\}"#)
+    private static let eqrefRegex = try? NSRegularExpression(pattern: #"\\eqref\{([^{}]*)\}"#)
+    private static let mathbbAliasRegex = try? NSRegularExpression(pattern: #"\\(?:mathbbm(?:ss|tt)?|mathds)(?![A-Za-z])"#)
+    private static let mathbfcalAliasRegex = try? NSRegularExpression(pattern: #"\\mathbfcal(?![A-Za-z])"#)
+
+    /// Strips KaTeX-unsupported equation metadata and normalizes common AMS environments before passing LaTeX to KaTeX.
+    public static func sanitizeForKaTeX(_ latex: String) -> String {
+        var s = LaTeXDocumentConverter.stripSingleOuterMathDelimiter(latex, allowSingleDollar: false)
+        guard !s.isEmpty else { return "" }
+        if s.contains("\\label"), let regex = mathLabelRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+        }
+        if s.contains("subequations"), let regex = subequationsEnvRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: "")
+        }
+        if s.contains("multline") {
+            s = s.replacingOccurrences(of: #"\begin{multline}"#, with: #"\begin{gather}"#)
+                .replacingOccurrences(of: #"\end{multline}"#, with: #"\end{gather}"#)
+                .replacingOccurrences(of: #"\begin{multline*}"#, with: #"\begin{gather*}"#)
+                .replacingOccurrences(of: #"\end{multline*}"#, with: #"\end{gather*}"#)
+        }
+        if s.contains("flalign") {
+            s = s.replacingOccurrences(of: #"\begin{flalign}"#, with: #"\begin{align}"#)
+                .replacingOccurrences(of: #"\end{flalign}"#, with: #"\end{align}"#)
+                .replacingOccurrences(of: #"\begin{flalign*}"#, with: #"\begin{align*}"#)
+                .replacingOccurrences(of: #"\end{flalign*}"#, with: #"\end{align*}"#)
+        }
+        if s.contains("eqnarray") {
+            s = s.replacingOccurrences(of: #"\begin{eqnarray*}"#, with: #"\begin{aligned}"#)
+                .replacingOccurrences(of: #"\end{eqnarray*}"#, with: #"\end{aligned}"#)
+                .replacingOccurrences(of: #"\begin{eqnarray}"#, with: #"\begin{aligned}"#)
+                .replacingOccurrences(of: #"\end{eqnarray}"#, with: #"\end{aligned}"#)
+        }
+        if (s.contains(#"\mathbbm"#) || s.contains(#"\mathds"#)), let regex = mathbbAliasRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: #"\\mathbb"#)
+        }
+        if s.contains(#"\mathbfcal"#), let regex = mathbfcalAliasRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: #"\\mathcal"#)
+        }
+        if s.contains(#"\eqref"#), let regex = eqrefRegex {
+            s = regex.stringByReplacingMatches(in: s, range: NSRange(location: 0, length: (s as NSString).length), withTemplate: #"(\\text{$1})"#)
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     private static let negatedOpRegex = try? NSRegularExpression(
         pattern: #"\\not\s*(\\(?:in|equiv|sim|approx|cong|subset|subseteq|supset|supseteq|parallel|mid)\b|=)"#
     )
@@ -653,51 +985,15 @@ public enum MathSymbolProcessor: Sendable {
             }
         }
         
-        // 3. Process display math blocks: $$...$$ and \[...\]
-        if let displayBlockRegex = Self.displayBlockRegex {
-            protectedText = replaceRegexMatches(in: protectedText, regex: displayBlockRegex) { matchText in
-                var content = matchText
-                if content.hasPrefix("$$") && content.hasSuffix("$$") && content.count >= 4 {
-                    content = String(content.dropFirst(2).dropLast(2))
-                } else if content.hasPrefix(#"\["#) && content.hasSuffix(#"\]"#) && content.count >= 4 {
-                    content = String(content.dropFirst(2).dropLast(2))
-                }
-                content = content.trimmingCharacters(in: .whitespacesAndNewlines)
-                content = content.replacingOccurrences(of: #"\\\\"#, with: "\n")
-                return cleanMathExpression(content)
-            }
-        }
-        
-        // 4. Process inline math: $...$ and \(...\)
-        if let inlineMathRegex = Self.inlineMathRegex {
-            protectedText = replaceRegexMatches(in: protectedText, regex: inlineMathRegex) { matchText in
-                var inner = matchText
-                if inner.hasPrefix("$") && inner.hasSuffix("$") && inner.count >= 2 {
-                    inner = String(inner.dropFirst().dropLast())
-                } else if inner.hasPrefix(#"\("#) && inner.hasSuffix(#"\)"#) && inner.count >= 4 {
-                    inner = String(inner.dropFirst(2).dropLast(2))
-                }
-                return cleanMathExpression(inner)
-            }
+        // 3. Process inline & display math spans with currency-safe single-pass scanner
+        protectedText = replaceInlineMathSpans(in: protectedText) { inner, _ in
+            cleanMathExpression(inner)
         }
         
         // 5. Transform standalone LaTeX constructs & symbol commands in bare prose
         // CRITICAL: Never run bare _ or ^ subscript/superscript replacements on prose outside math blocks!
         if protectedText.contains("\\") {
-            protectedText = unwrapTextAndFontCommands(protectedText)
-            protectedText = replaceUnderOverBraces(protectedText)
-            protectedText = replaceExtensibleArrows(protectedText)
-            protectedText = replaceStructuralMathCommands(protectedText)
-            protectedText = cleanSizingAndDelimiters(protectedText, isMathMode: false)
-            protectedText = replaceSymbolsSinglePass(protectedText)
-            if let fontFallbackRegex = Self.fontFallbackRegex {
-                protectedText = fontFallbackRegex.stringByReplacingMatches(
-                    in: protectedText,
-                    range: NSRange(location: 0, length: (protectedText as NSString).length),
-                    withTemplate: "$1"
-                )
-            }
-            protectedText = replaceBareOperatorLimits(protectedText)
+            protectedText = processBareLatex(protectedText)
         }
         
         // 6. Restore inline code spans
@@ -900,7 +1196,16 @@ public enum MathSymbolProcessor: Sendable {
         }
         if let fracRegex = Self.fracRegex {
             for _ in 0..<3 {
-                let next = fracRegex.stringByReplacingMatches(in: str, range: NSRange(location: 0, length: (str as NSString).length), withTemplate: "$1 / $2")
+                let nsStr = str as NSString
+                let matches = fracRegex.matches(in: str, range: NSRange(location: 0, length: nsStr.length))
+                guard !matches.isEmpty else { break }
+                var next = str
+                for match in matches.reversed() {
+                    let num = nsStr.substring(with: match.range(at: 1))
+                    let den = nsStr.substring(with: match.range(at: 2))
+                    let rep = "\(formatFractionPart(num)) / \(formatFractionPart(den))"
+                    next = (next as NSString).replacingCharacters(in: match.range, with: rep)
+                }
                 if next == str { break }
                 str = next
             }
@@ -1077,7 +1382,10 @@ public enum MathSymbolProcessor: Sendable {
     
     private static func cleanArrowLabel(_ label: String) -> String {
         var s = unwrapTextAndFontCommands(label.trimmingCharacters(in: .whitespacesAndNewlines))
+        s = replaceMathFontCommands(s, isMathMode: true)
+        if s.contains("\\") { s = unwrapTextAndFontCommands(s) }
         s = replaceSymbolsSinglePass(s)
+        if s.contains("\\") { s = replaceMathFontCommands(s, isMathMode: true) }
         s = s.replacingOccurrences(of: "{", with: "").replacingOccurrences(of: "}", with: "")
         s = s.replacingOccurrences(of: "[ \\t]+", with: " ", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1151,8 +1459,12 @@ public enum MathSymbolProcessor: Sendable {
     public static func cleanMathExpression(_ input: String) -> String {
         var str = input
         
-        // 1. Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \textcolor{...}{...}
+        // 1. Unwrap \text{...}, \mathrm{...}, \mathbf{...}, \textcolor{...}{...} and resolve math alphabet commands
         str = unwrapTextAndFontCommands(str)
+        str = replaceMathFontCommands(str, isMathMode: true)
+        if str.contains("\\") {
+            str = unwrapTextAndFontCommands(str)
+        }
         
         // 2. Underbrace & Overbrace: \underbrace{a}_{b} -> a〔b〕
         str = replaceUnderOverBraces(str)
@@ -1188,14 +1500,10 @@ public enum MathSymbolProcessor: Sendable {
         // 6. Bracket & sizing cleanups
         str = cleanSizingAndDelimiters(str, isMathMode: true)
         
-        // 7. Replace LaTeX symbols using single-pass scanner
+        // 7. Replace LaTeX symbols using single-pass scanner, then clean any remaining math font commands (e.g. \mathcal \alpha, \mathcal \hat{L})
         str = replaceSymbolsSinglePass(str)
-        if let fontFallbackRegex = Self.fontFallbackRegex {
-            str = fontFallbackRegex.stringByReplacingMatches(
-                in: str,
-                range: NSRange(location: 0, length: (str as NSString).length),
-                withTemplate: "$1"
-            )
+        if str.contains("\\") {
+            str = replaceMathFontCommands(str, isMathMode: true)
         }
         
         // 8. Convert superscripts: ^{...} and ^x
@@ -1261,6 +1569,654 @@ public enum MathSymbolProcessor: Sendable {
         }
         
         return str.trimmingCharacters(in: .whitespaces)
+    }
+    
+    // MARK: - Inline Math Segmentation & Complexity Detection
+    
+    public enum InlineMathSegment: Equatable, Sendable {
+        case text(String)
+        case math(latex: String, isDisplay: Bool)
+    }
+    
+    private static let complexMathCommands: [String] = [
+        #"\frac"#, #"\dfrac"#, #"\tfrac"#, #"\cfrac"#, #"\over"#,
+        #"\binom"#, #"\dbinom"#, #"\tbinom"#, #"\choose"#,
+        #"\sqrt"#, #"\begin{"#, #"\underbrace"#, #"\overbrace"#,
+        #"\overset"#, #"\underset"#, #"\stackrel"#, #"\substack"#,
+        #"\xrightarrow"#, #"\xleftarrow"#, #"\xRightarrow"#, #"\xLeftarrow"#,
+        #"\xleftrightarrow"#, #"\xLeftrightarrow"#, #"\xmapsto"#,
+        #"\boxed"#, #"\cancel"#, #"\bcancel"#, #"\xcancel"#,
+        #"\ce{"#, #"\pu{"#, #"\widehat"#, #"\widetilde"#,
+        #"\overrightarrow"#, #"\overline"#, #"\underline"#,
+        #"\hat{"#, #"\vec{"#, #"\bar{"#, #"\tilde{"#, #"\dot{"#, #"\ddot{"#,
+        #"\color{"#, #"\textcolor{"#, #"\colorbox{"#,
+        #"\sum_"#, #"\sum^"#, #"\prod_"#, #"\prod^"#, #"\int_"#, #"\int^"#,
+        #"\iint"#, #"\iiint"#, #"\oint"#, #"\lim_"#, #"\limsup_"#, #"\liminf_"#,
+        #"\argmax_"#, #"\argmin_"#, #"\bigcup_"#, #"\bigcap_"#, #"\bigoplus_"#, #"\bigotimes_"#
+    ]
+    
+    private static let richMathFontCommandRegex = try? NSRegularExpression(
+        pattern: #"\\(?:mathcal|mathscr|mathbbm?(?:ss|tt)?|mathds|mathfrak|mathbfcal|cal|Bbb|frak)(?![A-Za-z])"#
+    )
+
+    /// Determines whether an inline LaTeX expression benefits from full KaTeX 2D typesetting
+    /// instead of lightweight inline Unicode text.
+    public static func needsRichMathRendering(_ latex: String) -> Bool {
+        let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        for cmd in complexMathCommands {
+            if trimmed.contains(cmd) { return true }
+        }
+        if trimmed.contains("\\"), let fontRegex = Self.richMathFontCommandRegex {
+            let ns = trimmed as NSString
+            if fontRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil {
+                return true
+            }
+        }
+        // Combined sub + sup on the same expression (e.g. x_i^2, A_{ij}^{(k)}, \sum_{i} x_i^2)
+        if trimmed.contains("_") && trimmed.contains("^") {
+            return true
+        }
+        // Subscripts/superscripts wrapping \text/\mathrm (e.g. \theta_{\text{max}}, L_\text{loss}) look much cleaner via KaTeX
+        if trimmed.contains(#"_\text"#) || trimmed.contains(#"_{\text"#) || trimmed.contains(#"^\text"#) || trimmed.contains(#"^{\text"#) ||
+           trimmed.contains(#"_\mathrm"#) || trimmed.contains(#"_{\mathrm"#) || trimmed.contains(#"^\mathrm"#) || trimmed.contains(#"^{\mathrm"#) {
+            return true
+        }
+        // Check for unmappable multi-character sub/superscript groups (e.g., x_{i,j}, \theta_{\text{max}}, \mathbb{R}^{d \times d})
+        if trimmed.contains("^{") || trimmed.contains("_{") {
+            let cleaned = unwrapTextAndFontCommands(trimmed)
+            if let supGroupRegex = Self.supGroupRegex {
+                let ns = cleaned as NSString
+                for m in supGroupRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                    let inner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                    if inner.contains("\\") || inner.contains("{") || !inner.allSatisfy({ superscriptDict[$0] != nil || $0 == " " || $0 == "," }) {
+                        return true
+                    }
+                }
+            }
+            if let subGroupRegex = Self.subGroupRegex {
+                let ns = cleaned as NSString
+                for m in subGroupRegex.matches(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                    let inner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespaces)
+                    if inner.contains("\\") || inner.contains("{") || !inner.allSatisfy({ subscriptDict[$0] != nil || $0 == " " || $0 == "," }) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+    
+    /// Returns true if the expression contains explicit color directives that should preserve original colors.
+    public static func hasExplicitColor(_ latex: String) -> Bool {
+        latex.contains(#"\color"#) || latex.contains(#"\textcolor"#) || latex.contains(#"\colorbox"#) || latex.contains(#"\fcolorbox"#)
+    }
+
+    /// A single KaTeX-renderable chunk of an inline or display formula.
+    /// Long inline formulas are split at safe top-level binary/relation/comma boundaries so narrow
+    /// mobile viewports wrap naturally instead of clipping off the right edge.
+    public struct InlineMathChunk: Equatable {
+        public let renderLatex: String
+        public let fallbackText: String
+        public let isDisplay: Bool
+    }
+
+    /// All valid inline math segments extracted by `splitInlineMathPreservingCodeSpans` (which
+    /// already filters out currency, shell variables, and code spans) should render through KaTeX
+    /// for uniform Computer Modern typography; syntax errors fall back cleanly to Unicode.
+    public static func shouldRenderInlineKaTeX(_ latex: String) -> Bool {
+        !latex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static let breakableBinRelCommands: Set<String> = [
+        "pm", "mp", "times", "cdot", "oplus", "otimes", "cup", "cap",
+        "le", "leq", "leqslant", "ge", "geq", "geqslant", "ne", "neq",
+        "approx", "equiv", "sim", "simeq", "cong", "propto", "triangleq", "coloneqq",
+        "to", "rightarrow", "Rightarrow", "leftrightarrow", "Leftrightarrow",
+        "implies", "iff", "mapsto", "in", "notin", "subset", "subseteq", "supset", "supseteq",
+        "land", "lor", "wedge", "vee",
+        "longrightarrow", "Longrightarrow", "longleftrightarrow", "Longleftrightarrow"
+    ]
+
+    private static let nonSplittableTopLevelCommands: Set<String> = [
+        "over", "choose", "atop",
+        "displaystyle", "textstyle", "scriptstyle", "scriptscriptstyle",
+        "bf", "it", "rm", "sf", "tt", "cal", "Bbb", "frak", "boldmath",
+        "color", "textcolor", "colorbox", "fcolorbox"
+    ]
+
+    /// Splits a long inline LaTeX expression at safe depth-0 binary operators, relations, or commas
+    /// (never inside `{...}`, `(...)`, `[...]`, `\{...\}`, `\left...\right`, or `\begin...\end`).
+    /// Non-final chunks ending in a binary/relation operator receive a trailing empty group `{}`
+    /// for KaTeX rendering so TeX preserves natural binary/relation spacing on both sides.
+    public static func splitBreakableInlineLatex(
+        _ latex: String,
+        minTotalLen: Int = 22,
+        minChunkLen: Int = 10,
+        minTailLen: Int = 5
+    ) -> [InlineMathChunk] {
+        let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        func singleChunk() -> [InlineMathChunk] {
+            [InlineMathChunk(renderLatex: trimmed, fallbackText: cleanMathExpression(trimmed), isDisplay: false)]
+        }
+        let chars = Array(trimmed)
+        let n = chars.count
+        if n < minTotalLen || hasExplicitColor(trimmed) {
+            return singleChunk()
+        }
+
+        var prevWasOperand = false
+        var braceDepth = 0
+        var escapedBraceDepth = 0
+        var parenDepth = 0
+        var bracketDepth = 0
+        var leftRightDepth = 0
+        var envDepth = 0
+
+        var candidates: [(endIdx: Int, needsEmptyGroup: Bool)] = []
+
+        func atTopLevel() -> Bool {
+            braceDepth == 0 && escapedBraceDepth == 0 && parenDepth == 0
+                && bracketDepth == 0 && leftRightDepth == 0 && envDepth == 0
+        }
+
+        func consumeLeftRightDelim(from startIdx: Int) -> Int {
+            var j = startIdx
+            while j < n && chars[j].isWhitespace { j += 1 }
+            guard j < n else { return j }
+            if chars[j] == "\\" {
+                guard j + 1 < n else { return n }
+                if chars[j + 1].isLetter {
+                    var k = j + 2
+                    while k < n && chars[k].isLetter { k += 1 }
+                    return k
+                }
+                return j + 2
+            }
+            return j + 1
+        }
+
+        var i = 0
+        while i < n {
+            let ch = chars[i]
+            if ch.isWhitespace {
+                i += 1
+                continue
+            }
+            if ch == "\\" {
+                guard i + 1 < n else { break }
+                let next = chars[i + 1]
+                if !next.isLetter {
+                    switch next {
+                    case "{":
+                        escapedBraceDepth += 1
+                        prevWasOperand = false
+                    case "}":
+                        escapedBraceDepth -= 1
+                        if escapedBraceDepth < 0 { return singleChunk() }
+                        prevWasOperand = true
+                    default:
+                        prevWasOperand = (next != "," && next != ";" && next != ":")
+                    }
+                    i += 2
+                    continue
+                }
+                var k = i + 2
+                while k < n && chars[k].isLetter { k += 1 }
+                let cmd = String(chars[(i + 1)..<k])
+                switch cmd {
+                case "left":
+                    leftRightDepth += 1
+                    i = consumeLeftRightDelim(from: k)
+                    prevWasOperand = false
+                    continue
+                case "right":
+                    leftRightDepth -= 1
+                    if leftRightDepth < 0 { return singleChunk() }
+                    i = consumeLeftRightDelim(from: k)
+                    prevWasOperand = true
+                    continue
+                case "begin":
+                    envDepth += 1
+                    prevWasOperand = false
+                    i = k
+                    continue
+                case "end":
+                    envDepth -= 1
+                    if envDepth < 0 { return singleChunk() }
+                    prevWasOperand = true
+                    i = k
+                    continue
+                default:
+                    break
+                }
+                if atTopLevel() && nonSplittableTopLevelCommands.contains(cmd) {
+                    return singleChunk()
+                }
+                if atTopLevel() && breakableBinRelCommands.contains(cmd) && prevWasOperand {
+                    var afterWs = k
+                    while afterWs < n && chars[afterWs].isWhitespace { afterWs += 1 }
+                    let hasScript = afterWs < n && (chars[afterWs] == "_" || chars[afterWs] == "^")
+                    if !hasScript {
+                        candidates.append((endIdx: k, needsEmptyGroup: true))
+                    }
+                    prevWasOperand = false
+                } else {
+                    prevWasOperand = true
+                }
+                i = k
+                continue
+            }
+
+            switch ch {
+            case "{":
+                braceDepth += 1
+                prevWasOperand = false
+            case "}":
+                braceDepth -= 1
+                if braceDepth < 0 { return singleChunk() }
+                prevWasOperand = true
+            case "(":
+                parenDepth += 1
+                prevWasOperand = false
+            case ")":
+                parenDepth -= 1
+                if parenDepth < 0 { return singleChunk() }
+                prevWasOperand = true
+            case "[":
+                bracketDepth += 1
+                prevWasOperand = false
+            case "]":
+                bracketDepth -= 1
+                if bracketDepth < 0 { return singleChunk() }
+                prevWasOperand = true
+            case "+", "-":
+                if atTopLevel() && prevWasOperand {
+                    candidates.append((endIdx: i + 1, needsEmptyGroup: true))
+                }
+                prevWasOperand = false
+            case "=", "<", ">":
+                if atTopLevel() && prevWasOperand {
+                    let nextCh: Character? = (i + 1 < n) ? chars[i + 1] : nil
+                    if nextCh != "=" && nextCh != "<" && nextCh != ">" {
+                        candidates.append((endIdx: i + 1, needsEmptyGroup: true))
+                    }
+                }
+                prevWasOperand = false
+            case ",", ";":
+                if atTopLevel() && prevWasOperand {
+                    candidates.append((endIdx: i + 1, needsEmptyGroup: false))
+                }
+                prevWasOperand = false
+            case ":":
+                let nextCh: Character? = (i + 1 < n) ? chars[i + 1] : nil
+                prevWasOperand = (nextCh == "=")
+            default:
+                prevWasOperand = true
+            }
+            i += 1
+        }
+
+        if !atTopLevel() || candidates.isEmpty {
+            return singleChunk()
+        }
+
+        var chunks: [InlineMathChunk] = []
+        var chunkStart = 0
+        for cand in candidates {
+            guard cand.endIdx > chunkStart else { continue }
+            let rawSlice = String(chars[chunkStart..<cand.endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let remaining = String(chars[cand.endIdx..<n]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawSlice.count >= minChunkLen && remaining.count >= minTailLen {
+                let renderLatex = cand.needsEmptyGroup ? "\(rawSlice) {}" : rawSlice
+                let cleaned = cleanMathExpression(rawSlice)
+                let fb = cleaned.isEmpty ? "" : "\(cleaned) "
+                chunks.append(InlineMathChunk(renderLatex: renderLatex, fallbackText: fb, isDisplay: false))
+                chunkStart = cand.endIdx
+            }
+        }
+        if chunks.isEmpty {
+            return singleChunk()
+        }
+        let tail = String(chars[chunkStart..<n]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty {
+            chunks.append(InlineMathChunk(renderLatex: tail, fallbackText: cleanMathExpression(tail), isDisplay: false))
+        }
+        return chunks.count <= 1 ? singleChunk() : chunks
+    }
+
+    public static func inlineKaTeXChunks(_ latex: String, isDisplay: Bool) -> [InlineMathChunk] {
+        let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if isDisplay {
+            let normalized = trimmed.replacingOccurrences(of: #"\\\\"#, with: "\n")
+            return [InlineMathChunk(renderLatex: trimmed, fallbackText: cleanMathExpression(normalized), isDisplay: true)]
+        }
+        return splitBreakableInlineLatex(trimmed)
+    }
+
+    /// Quick check returning all inline KaTeX formula chunks to prefetch/render for a Markdown string.
+    public static func complexInlineFormulas(in text: String) -> [(latex: String, isDisplay: Bool)] {
+        guard text.contains("$") || text.contains(#"\("#) || text.contains(#"\["#) else { return [] }
+        let segments = splitInlineMathPreservingCodeSpans(in: text)
+        var seen = Set<String>()
+        var result: [(latex: String, isDisplay: Bool)] = []
+        for seg in segments {
+            if case .math(let latex, let isDisplay) = seg {
+                let trimmed = latex.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if isDisplay || shouldRenderInlineKaTeX(trimmed) {
+                    for chunk in inlineKaTeXChunks(trimmed, isDisplay: isDisplay) {
+                        let key = "\(chunk.isDisplay ? "D" : "I"):\(chunk.renderLatex)"
+                        if seen.insert(key).inserted {
+                            result.append((chunk.renderLatex, chunk.isDisplay))
+                        }
+                    }
+                }
+            }
+        }
+        return result
+    }
+    
+    /// Transforms bare LaTeX commands outside math delimiters without touching `$` or `_`/`^` prose.
+    public static func processBareLatex(_ text: String) -> String {
+        guard text.contains("\\") else { return text }
+        var out = unwrapTextAndFontCommands(text)
+        out = replaceMathFontCommands(out, isMathMode: false)
+        if out.contains("\\") {
+            out = unwrapTextAndFontCommands(out)
+        }
+        out = replaceUnderOverBraces(out)
+        out = replaceExtensibleArrows(out)
+        out = replaceStructuralMathCommands(out)
+        out = cleanSizingAndDelimiters(out, isMathMode: false)
+        out = replaceSymbolsSinglePass(out)
+        if out.contains("\\") {
+            out = replaceMathFontCommands(out, isMathMode: false)
+        }
+        out = replaceBareOperatorLimits(out)
+        return out
+    }
+    
+    /// Splits inline text into alternating text and math segments while leaving inline code spans untouched.
+    public static func splitInlineMathPreservingCodeSpans(in text: String) -> [InlineMathSegment] {
+        guard text.contains("$") || text.contains(#"\("#) || text.contains(#"\["#) else {
+            return text.isEmpty ? [] : [.text(text)]
+        }
+        let chars = Array(text)
+        let n = chars.count
+        var segments: [InlineMathSegment] = []
+        var buffer = ""
+        var i = 0
+        
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                segments.append(.text(buffer))
+                buffer = ""
+            }
+        }
+        
+        func isEscaped(_ idx: Int) -> Bool {
+            var count = 0
+            var k = idx - 1
+            while k >= 0 && chars[k] == "\\" {
+                count += 1
+                k -= 1
+            }
+            return (count % 2) == 1
+        }
+        
+        func isLikelyCurrencyOrShellVar(_ inner: String, afterCloseIdx: Int) -> Bool {
+            let nextChar: Character? = (afterCloseIdx < n) ? chars[afterCloseIdx] : nil
+            if let nc = nextChar, nc.isASCII && nc.isNumber { return true }
+            if let first = inner.first, first.isASCII && first.isNumber {
+                let hasSpace = inner.contains(" ") || inner.contains("\t")
+                let hasMathSignal = inner.contains { ch in
+                    ch == "\\" || ch == "^" || ch == "_" || ch == "{" || ch == "}" ||
+                    ch == "=" || ch == "<" || ch == ">" || ch == "+" || ch == "-" ||
+                    ch == "*" || ch == "/" || ch == "×" || ch == "÷" || ch == "±"
+                }
+                if hasSpace && !hasMathSignal { return true }
+            }
+            if nextChar == "{" || nextChar == "_" { return true }
+            let hasLatexCommand = inner.contains("\\")
+            if let nc = nextChar, nc.isASCII && nc.isLetter {
+                var k = afterCloseIdx
+                while k < n && chars[k].isASCII && (chars[k].isLetter || chars[k].isNumber || chars[k] == "_") {
+                    k += 1
+                }
+                let token = String(chars[afterCloseIdx..<k])
+                let lowerToken = token.lowercased()
+                let isEnglishMathSuffix = lowerToken == "s" || lowerToken == "th" || lowerToken == "st" || lowerToken == "nd" || lowerToken == "rd"
+                if !hasLatexCommand && !isEnglishMathSuffix {
+                    return true
+                }
+            }
+            if !hasLatexCommand {
+                if let last = inner.last, last == "/" || last == ":" || last == "=" || last == "\"" || last == "'" {
+                    return true
+                }
+                // ${VAR}/... parameter expansion form
+                if inner.hasPrefix("{"), let closeBrace = inner.firstIndex(of: "}") {
+                    let afterBrace = inner.index(after: closeBrace)
+                    if afterBrace < inner.endIndex {
+                        let namePart = String(inner[inner.index(after: inner.startIndex)..<closeBrace])
+                        if let first = namePart.first, first.isASCII && (first.isLetter || first == "_") {
+                            return true
+                        }
+                    }
+                }
+                // Leading uppercase env var (e.g. $HOME/bin or $HOME与$PATH) without math operators
+                let innerChars = Array(inner)
+                var envEnd = 0
+                while envEnd < innerChars.count {
+                    let c = innerChars[envEnd]
+                    let valid = envEnd == 0
+                        ? (c.isASCII && (c.isUppercase || c == "_"))
+                        : (c.isASCII && (c.isUppercase || c.isNumber || c == "_"))
+                    if !valid { break }
+                    envEnd += 1
+                }
+                if envEnd >= 2 && envEnd < innerChars.count {
+                    let sep = innerChars[envEnd]
+                    let isEnvSep = sep.isWhitespace || sep == "/" || sep == ":" || sep == "," || sep == ";" || sep == "=" || sep == "\"" || sep == "'" || !sep.isASCII
+                    let hasMathOp = inner.contains { $0 == "^" || $0 == "<" || $0 == ">" || $0 == "+" || $0 == "×" || $0 == "÷" || $0 == "±" }
+                    if isEnvSep && !hasMathOp {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+        
+        while i < n {
+            let ch = chars[i]
+            
+            // Preserve inline code spans `...` or ``...``
+            if ch == "`" {
+                var tickCount = 0
+                while i + tickCount < n && chars[i + tickCount] == "`" { tickCount += 1 }
+                var closeIdx = -1
+                var j = i + tickCount
+                while j < n {
+                    if chars[j] == "`" {
+                        var run = 0
+                        while j + run < n && chars[j + run] == "`" { run += 1 }
+                        if run == tickCount {
+                            closeIdx = j + run
+                            break
+                        }
+                        j += run
+                    } else {
+                        j += 1
+                    }
+                }
+                if closeIdx != -1 {
+                    buffer.append(contentsOf: chars[i..<closeIdx])
+                    i = closeIdx
+                    continue
+                }
+                buffer.append(contentsOf: chars[i..<(i + tickCount)])
+                i += tickCount
+                continue
+            }
+            
+            // Escaped dollar \$
+            if ch == "\\" && i + 1 < n && chars[i + 1] == "$" {
+                buffer.append("\\$")
+                i += 2
+                continue
+            }
+            
+            // \( ... \) inline math
+            if ch == "\\" && i + 1 < n && chars[i + 1] == "(" && !isEscaped(i) {
+                var closeIdx = -1
+                var j = i + 2
+                while j < n - 1 {
+                    if chars[j] == "\\" && chars[j + 1] == ")" && !isEscaped(j) {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if closeIdx > i + 2 {
+                    let inner = String(chars[(i + 2)..<closeIdx])
+                    if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        flushBuffer()
+                        segments.append(.math(latex: inner, isDisplay: false))
+                        i = closeIdx + 2
+                        continue
+                    }
+                }
+            }
+            
+            // \[ ... \] display math inside paragraph/blockquote
+            if ch == "\\" && i + 1 < n && chars[i + 1] == "[" && !isEscaped(i) {
+                var closeIdx = -1
+                var j = i + 2
+                while j < n - 1 {
+                    if chars[j] == "\\" && chars[j + 1] == "]" && !isEscaped(j) {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if closeIdx > i + 2 {
+                    let inner = String(chars[(i + 2)..<closeIdx])
+                    if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        flushBuffer()
+                        segments.append(.math(latex: inner, isDisplay: true))
+                        i = closeIdx + 2
+                        continue
+                    }
+                }
+            }
+            
+            // $$ ... $$ display math inside paragraph/blockquote
+            if ch == "$" && i + 1 < n && chars[i + 1] == "$" && !isEscaped(i) {
+                var closeIdx = -1
+                var j = i + 2
+                while j < n - 1 {
+                    if chars[j] == "$" && chars[j + 1] == "$" && !isEscaped(j) {
+                        closeIdx = j
+                        break
+                    }
+                    j += 1
+                }
+                if closeIdx > i + 2 {
+                    let inner = String(chars[(i + 2)..<closeIdx])
+                    if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        flushBuffer()
+                        segments.append(.math(latex: inner, isDisplay: true))
+                        i = closeIdx + 2
+                        continue
+                    }
+                }
+            }
+            
+            // $ ... $ single-line inline math
+            if ch == "$" && !isEscaped(i) && (i + 1 < n && chars[i + 1] != "$") {
+                let prevIsAlphaNum: Bool = {
+                    guard i > 0 else { return false }
+                    let p = chars[i - 1]
+                    return p.isASCII && (p.isLetter || p.isNumber)
+                }()
+                let next = chars[i + 1]
+                if !prevIsAlphaNum && !next.isWhitespace {
+                    var closeIdx = -1
+                    var j = i + 1
+                    while j < n {
+                        if chars[j] == "\n" { break }
+                        if chars[j] == "$" && !isEscaped(j) {
+                            if j + 1 < n && chars[j + 1] == "$" { break }
+                            if j > i + 1 && !chars[j - 1].isWhitespace {
+                                let candidate = String(chars[(i + 1)..<j])
+                                if !isLikelyCurrencyOrShellVar(candidate, afterCloseIdx: j + 1) {
+                                    closeIdx = j
+                                }
+                            }
+                            break
+                        }
+                        j += 1
+                    }
+                    if closeIdx > i + 1 {
+                        let inner = String(chars[(i + 1)..<closeIdx])
+                        if !inner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            flushBuffer()
+                            segments.append(.math(latex: inner, isDisplay: false))
+                            i = closeIdx + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            
+            buffer.append(ch)
+            i += 1
+        }
+        flushBuffer()
+        return segments
+    }
+    
+    private static func replaceInlineMathSpans(in text: String, transform: (String, Bool) -> String) -> String {
+        let segments = splitInlineMathPreservingCodeSpans(in: text)
+        var out = ""
+        out.reserveCapacity(text.count)
+        for seg in segments {
+            switch seg {
+            case .text(let s):
+                out.append(s)
+            case .math(let latex, let isDisplay):
+                let normalized = isDisplay ? latex.replacingOccurrences(of: #"\\\\"#, with: "\n") : latex
+                out.append(transform(normalized, isDisplay))
+            }
+        }
+        return out
+    }
+    
+    private static func formatFractionPart(_ raw: String) -> String {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return "" }
+        if t.count <= 2 { return t }
+        let needsParen = t.contains { ch in
+            ch == "+" || ch == "-" || ch == "=" || ch == "/" || ch.isWhitespace
+        }
+        guard needsParen else { return t }
+        if t.hasPrefix("(") && t.hasSuffix(")") {
+            var depth = 0
+            var wrapped = true
+            for (idx, ch) in t.enumerated() {
+                if ch == "(" { depth += 1 }
+                else if ch == ")" { depth -= 1 }
+                if depth == 0 && idx < t.count - 1 {
+                    wrapped = false
+                    break
+                }
+            }
+            if wrapped && depth == 0 { return t }
+        }
+        return "(\(t))"
     }
     
     // MARK: - Regex Helper

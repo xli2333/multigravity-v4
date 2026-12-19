@@ -16,6 +16,7 @@ public struct CockpitDashboardView: View {
     public let isLoadingTokenHistory: Bool
     public let onLoadTokenHistory: ((Bool) async -> Void)?
     public let onSwitch: ((String) async throws -> Void)?
+    public let onClaimBankedReset: ((String, String) async throws -> Void)?
     public let onRefresh: (() async throws -> Void)?
     public let onAppearFetch: (() async -> Void)?
     public let enableSwitchButton: Bool
@@ -25,6 +26,11 @@ public struct CockpitDashboardView: View {
     @State private var switchingAccountId: String? = nil
     @State private var pendingSwitch: CockpitAccountQuota? = nil
     @State private var showSwitchConfirm: Bool = false
+    @State private var isClaimingBankedReset: Bool = false
+    @State private var pendingBankedReset: BankedQuotaReset? = nil
+    @State private var pendingBankedResetTotalCount: Int = 0
+    @State private var pendingBankedResetRequestId: String = ""
+    @State private var showBankedResetConfirm: Bool = false
     @State private var isRefreshing: Bool = false
     @State private var isSavingPoster: Bool = false
     @State private var showSharePosterSheet: Bool = false
@@ -44,6 +50,7 @@ public struct CockpitDashboardView: View {
         isLoadingTokenHistory: Bool = false,
         onLoadTokenHistory: ((Bool) async -> Void)? = nil,
         onSwitch: ((String) async throws -> Void)? = nil,
+        onClaimBankedReset: ((String, String) async throws -> Void)? = nil,
         onRefresh: (() async throws -> Void)? = nil,
         onAppearFetch: (() async -> Void)? = nil,
         enableSwitchButton: Bool = true,
@@ -54,6 +61,7 @@ public struct CockpitDashboardView: View {
         self.isLoadingTokenHistory = isLoadingTokenHistory
         self.onLoadTokenHistory = onLoadTokenHistory
         self.onSwitch = onSwitch
+        self.onClaimBankedReset = onClaimBankedReset
         self.onRefresh = onRefresh
         self.onAppearFetch = onAppearFetch
         self.enableSwitchButton = enableSwitchButton
@@ -94,6 +102,22 @@ public struct CockpitDashboardView: View {
                     activeAccountHeaderStrip(for: current)
                     dualGaugeGrid(for: current)
                     telemetryStrip(for: current)
+
+                    let bankedResets = current.activeBankedResets
+                    if !bankedResets.isEmpty {
+                        BankedResetsVaultSectionView(
+                            resets: bankedResets,
+                            isClaiming: isClaimingBankedReset,
+                            onTapUseReset: { target, totalCount in
+                                pendingBankedReset = target
+                                pendingBankedResetTotalCount = totalCount
+                                pendingBankedResetRequestId = UUID().uuidString.lowercased()
+                                showBankedResetConfirm = true
+                            }
+                        )
+                        .padding(12)
+                        .agCard(cornerRadius: 14)
+                    }
                 } else {
                     emptyQuotaPlaceholder
                 }
@@ -151,6 +175,28 @@ public struct CockpitDashboardView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .alert(
+            String(localized: "确认核销 1 张备用重置券？"),
+            isPresented: $showBankedResetConfirm
+        ) {
+            Button(String(localized: "取消"), role: .cancel) {
+                pendingBankedReset = nil
+            }
+            Button(String(localized: "确认重置"), role: .destructive) {
+                if let target = pendingBankedReset {
+                    let reqId = pendingBankedResetRequestId
+                    pendingBankedReset = nil
+                    Task { await performClaimBankedReset(target, requestId: reqId) }
+                }
+            }
+        } message: {
+            if let target = pendingBankedReset {
+                let bucketsDesc = target.formattedBuckets ?? target.resolvedTitle
+                Text(String(localized: "将消耗 1 张重置券（当前共 \(pendingBankedResetTotalCount) 张可用），立即把「\(bucketsDesc)」恢复至 100%。核销后不可撤销。"))
+            } else {
+                Text(String(localized: "核销后将立即重置对应额度池，操作不可撤销。"))
+            }
+        }
         .sheet(item: $paceDetailItem) { item in
             WeeklyPaceDetailSheet(item: item)
                 .presentationDetents([.fraction(0.48), .medium])
@@ -182,6 +228,29 @@ public struct CockpitDashboardView: View {
     }
 
     // MARK: - Top Header
+
+    private func performClaimBankedReset(_ target: BankedQuotaReset, requestId: String) async {
+        guard !isClaimingBankedReset else { return }
+        isClaimingBankedReset = true
+        defer { isClaimingBankedReset = false }
+        do {
+            if let onClaimBankedReset {
+                try await onClaimBankedReset(target.resetId, requestId)
+            } else if let baseURL = settings.serverURL {
+                let updated = try await APIClient.shared.claimBankedQuotaReset(
+                    baseURL: baseURL,
+                    resetId: target.resetId,
+                    requestId: requestId
+                )
+                quotaResponse = updated
+                ModelPickerQuotaCache.shared.account = updated.currentAccount
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        } catch {
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            errorMessage = error.localizedDescription
+        }
+    }
 
     private var headerBar: some View {
         HStack(alignment: .center, spacing: 8) {

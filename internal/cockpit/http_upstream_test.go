@@ -21,7 +21,7 @@ func TestQueryLiveUserEmail_HTTPFallback(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"userStatus":{"email":"ag242@example.com"}}`))
+		_, _ = w.Write([]byte(`{"userStatus":{"email":"agy1532@example.com"}}`))
 	}))
 	defer srv.Close()
 
@@ -42,7 +42,7 @@ func TestQueryLiveUserEmail_HTTPFallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected HTTP fallback to succeed, got err: %v", err)
 	}
-	if email != "ag242@example.com" {
-		t.Fatalf("expected ag242@example.com, got %q", email)
+	if email != "agy1532@example.com" {
+		t.Fatalf("expected agy1532@example.com, got %q", email)
 	}
 }

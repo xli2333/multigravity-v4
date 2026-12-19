@@ -1,9 +1,9 @@
 import Foundation
 
-private struct EmptyBody: Encodable {}
+private nonisolated struct EmptyBody: Encodable, Sendable {}
 
 /// 网关统一错误体 {"error": "..."}。
-private struct GatewayErrorBody: Decodable { let error: String? }
+private nonisolated struct GatewayErrorBody: Decodable, Sendable { let error: String? }
 
 extension APIClient {
     // MARK: - 改动 diff / Git / 搜索 / 导出
@@ -22,6 +22,7 @@ extension APIClient {
         request.httpBody = try JSONEncoder().encode(body)
         request.timeoutInterval = timeout
 
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         let data: Data
         let response: URLResponse
         do {
@@ -34,7 +35,7 @@ extension APIClient {
         }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
-                NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil)
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data, response: http)
             }
             let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error
                 ?? String(data: data, encoding: .utf8)
@@ -74,32 +75,84 @@ extension APIClient {
         }
     }
 
-    /// 刷新网关的升级自检结果（GET /gateway/status 的 compat 字段）。失败时保持上一次的结果不变。
+    /// 刷新网关的升级自检结果（GET /gateway/status 的 compat / cloud_conversations 字段）。
+    /// 返回 true 表示收到 HTTP 200 且上游已连接（可进入 30s 冷却）；失败或上游未连接时返回 false 以便尽快重试。
     @MainActor
-    public func refreshGatewayCompat(baseURL: URL) async {
+    @discardableResult
+    public func refreshGatewayCompat(baseURL: URL) async -> Bool {
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         var request = URLRequest(url: baseURL.appendingPathComponent("gateway/status"))
         request.httpMethod = "GET"
         request.timeoutInterval = 8
         guard let (data, response) = try? await transport.send(request: request),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return }
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+        guard GatewayRuntimeState.shared.epoch == reqEpoch else { return false }
         GatewayCompatStore.shared.update(GatewayCompat.fromStatusData(data))
+        var isConnected = false
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            isConnected = (json["status"] as? String)?.lowercased() == "connected"
+            if let activeId = GatewayProfileStore.shared.activeProfileId {
+                let gwId = json["gateway_id"] as? String
+                let gwName = json["gateway_name"] as? String
+                let plat = json["platform"] as? String
+                GatewayProfileStore.shared.backfillGatewayMetadata(
+                    profileId: activeId,
+                    gatewayId: gwId,
+                    gatewayName: gwName,
+                    platform: plat
+                )
+                if let plat, !plat.isEmpty, AppSettings.shared.gatewayPlatform != plat {
+                    AppSettings.shared.gatewayPlatform = plat
+                }
+            }
+        }
+        return isConnected
     }
 
-    /// 手机端 "/" 菜单（系统命令 + 技能）。
-    public func fetchSlashCommands(baseURL: URL) async throws -> [SlashCommandOption] {
+    private struct SlashCommandsRequest: Encodable {
+        let cascadeId: String?
+        let workspaceUri: String?
+        let projectId: String?
+    }
+
+    /// 手机端 "/" 菜单（系统命令 + 技能）；携带会话或工作区作用域以便多机 Hub 精准路由至对应节点。
+    public func fetchSlashCommands(
+        baseURL: URL,
+        cascadeId: String? = nil,
+        workspaceUri: String? = nil,
+        projectId: String? = nil
+    ) async throws -> [SlashCommandOption] {
+        let req = SlashCommandsRequest(
+            cascadeId: (cascadeId?.isEmpty == false) ? cascadeId : nil,
+            workspaceUri: (workspaceUri?.isEmpty == false) ? workspaceUri : nil,
+            projectId: (projectId?.isEmpty == false) ? projectId : nil
+        )
         let resp: SlashCommandsResponse = try await gatewayPost(
             path: "gateway/slash-commands",
-            body: EmptyBody(),
+            body: req,
             baseURL: baseURL,
             failurePrefix: String(localized: "获取斜杠命令失败")
         )
         return resp.commands
     }
 
-    public func fetchCascadeChanges(cascadeId: String, fromStepIndex: Int? = nil, baseURL: URL) async throws -> CascadeChangesResponse {
+    public func fetchCascadeChanges(
+        cascadeId: String,
+        fromStepIndex: Int? = nil,
+        summaryOnly: Bool? = nil,
+        offset: Int? = nil,
+        limit: Int? = nil,
+        baseURL: URL
+    ) async throws -> CascadeChangesResponse {
         try await gatewayPost(
             path: "gateway/cascade/changes",
-            body: CascadeChangesRequest(cascadeId: cascadeId, fromStepIndex: fromStepIndex),
+            body: CascadeChangesRequest(
+                cascadeId: cascadeId,
+                fromStepIndex: fromStepIndex,
+                summaryOnly: summaryOnly,
+                offset: offset,
+                limit: limit
+            ),
             baseURL: baseURL,
             timeout: 30,
             failurePrefix: String(localized: "获取本会话改动失败")
@@ -122,6 +175,16 @@ extension APIClient {
             path: "gateway/git/status",
             body: GitCascadeRequest(cascadeId: cascadeId),
             baseURL: baseURL,
+            failurePrefix: String(localized: "获取 Git 状态失败")
+        )
+    }
+
+    public func fetchGitStatus(workspaceUri: String, baseURL: URL) async throws -> GitStatusResponse {
+        try await gatewayPost(
+            path: "gateway/git/status",
+            body: GitCascadeRequest(cascadeId: "", workspaceUri: workspaceUri),
+            baseURL: baseURL,
+            timeout: 8,
             failurePrefix: String(localized: "获取 Git 状态失败")
         )
     }
@@ -216,20 +279,64 @@ extension APIClient {
 
     // MARK: - Swarm 蜂群协同接口
 
-    /// 获取当前会话关联的 Swarm 蜂群快照（/gateway/swarm?cascadeId=...）。
-    public func fetchSwarmSnapshot(cascadeId: String, baseURL: URL) async throws -> SwarmSnapshot {
+    /// 获取当前会话关联的 Swarm 蜂群快照（/gateway/swarm?cascadeId=...），支持尾部窗口分页与增量轮询。
+    public func fetchSwarmSnapshot(
+        cascadeId: String,
+        afterSeq: Int? = nil,
+        beforeSeq: Int? = nil,
+        limit: Int? = nil,
+        baseURL: URL
+    ) async throws -> SwarmSnapshot {
+        guard let snap = try await fetchSwarmSnapshotIfModified(
+            cascadeId: cascadeId,
+            afterSeq: afterSeq,
+            beforeSeq: beforeSeq,
+            limit: limit,
+            etag: nil,
+            baseURL: baseURL
+        ) else {
+            throw APIError.serverError(statusCode: 304, message: "Not Modified")
+        }
+        return snap
+    }
+
+    /// 带 ETag 协商的 Swarm 快照拉取；未变更（HTTP 304）时返回 nil 以避免大蜂群冗余传输与重绘。
+    public func fetchSwarmSnapshotIfModified(
+        cascadeId: String,
+        afterSeq: Int? = nil,
+        beforeSeq: Int? = nil,
+        limit: Int? = nil,
+        etag: String? = nil,
+        baseURL: URL
+    ) async throws -> SwarmSnapshot? {
         var components = URLComponents(url: baseURL.appendingPathComponent("gateway/swarm"), resolvingAgainstBaseURL: false)
-        components?.queryItems = [URLQueryItem(name: "cascadeId", value: cascadeId)]
+        var queryItems = [URLQueryItem(name: "cascadeId", value: cascadeId)]
+        if let afterSeq, afterSeq > 0 {
+            queryItems.append(URLQueryItem(name: "afterSeq", value: String(afterSeq)))
+        }
+        if let beforeSeq, beforeSeq > 0 {
+            queryItems.append(URLQueryItem(name: "beforeSeq", value: String(beforeSeq)))
+        }
+        if let limit, limit > 0 {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        components?.queryItems = queryItems
         guard let url = components?.url else { throw APIError.invalidURL }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 15
+        if let etag, !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await transport.send(request: request)
         } catch {
             throw APIError.networkError(error.localizedDescription)
+        }
+        if let http = response as? HTTPURLResponse, http.statusCode == 304 {
+            return nil
         }
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             let code = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -291,14 +398,36 @@ extension APIClient {
         }
     }
 
-    /// 安装指定插件并可选自动恢复会话（POST /gateway/plugins/install）。
-    public func installPlugin(id: String, conversationId: String? = nil, autoResume: Bool = true, baseURL: URL) async throws -> PluginInstallResponse {
+    /// 安装或升级指定插件并可选自动恢复会话（POST /gateway/plugins/install）。
+    public func installPlugin(id: String, conversationId: String? = nil, autoResume: Bool = true, isUpgrade: Bool = false, baseURL: URL) async throws -> PluginInstallResponse {
         try await gatewayPost(
             path: "gateway/plugins/install",
-            body: PluginInstallRequest(pluginId: id, cascadeId: conversationId, autoResume: autoResume),
+            body: PluginInstallRequest(pluginId: id, cascadeId: conversationId, autoResume: autoResume, isUpgrade: isUpgrade ? true : nil),
             baseURL: baseURL,
-            timeout: 30,
-            failurePrefix: String(localized: "安装插件失败")
+            timeout: 60,
+            failurePrefix: isUpgrade ? String(localized: "更新失败") : String(localized: "安装插件失败")
+        )
+    }
+
+    /// 忽略指定的插件更新提示（Antigravity 2.41+，POST /gateway/plugins/updates/dismiss）。
+    public func dismissPluginUpdates(ids: [String], baseURL: URL) async throws {
+        let _: DismissPluginUpdatesResponse = try await gatewayPost(
+            path: "gateway/plugins/updates/dismiss",
+            body: DismissPluginUpdatesRequest(ids: ids),
+            baseURL: baseURL,
+            timeout: 15,
+            failurePrefix: String(localized: "操作失败")
+        )
+    }
+
+    /// 撤销插件权限授权（Antigravity 2.35+，POST /gateway/plugins/grants/revoke）。
+    public func revokePluginPermissionGrant(_ item: PluginPermissionGrantItem, baseURL: URL) async throws {
+        let _: RevokePluginPermissionGrantResponse = try await gatewayPost(
+            path: "gateway/plugins/grants/revoke",
+            body: RevokePluginPermissionGrantRequest(grant: item.grant, scope: item.scope, projectId: item.projectId),
+            baseURL: baseURL,
+            timeout: 15,
+            failurePrefix: String(localized: "撤销插件授权失败")
         )
     }
 
@@ -339,13 +468,17 @@ extension APIClient {
         )
     }
 
-    /// 获取定时任务日志（GET /gateway/automations/logs?sidecarId=...&tail=...）。
-    public func fetchAutomationLogs(sidecarId: String, tail: Int = 200, baseURL: URL) async throws -> AutomationLogsResponse {
+    /// 获取定时任务日志（GET /gateway/automations/logs?sidecarId=...&tail=...&file=...）。
+    public func fetchAutomationLogs(sidecarId: String, tail: Int = 200, file: String? = nil, baseURL: URL) async throws -> AutomationLogsResponse {
         var comps = URLComponents(url: baseURL.appendingPathComponent("gateway/automations/logs"), resolvingAgainstBaseURL: false)
-        comps?.queryItems = [
+        var items = [
             URLQueryItem(name: "sidecarId", value: sidecarId),
             URLQueryItem(name: "tail", value: String(tail))
         ]
+        if let file, !file.isEmpty {
+            items.append(URLQueryItem(name: "file", value: file))
+        }
+        comps?.queryItems = items
         guard let url = comps?.url else {
             throw APIError.invalidURL
         }
@@ -388,6 +521,7 @@ extension APIClient {
         }
         request.timeoutInterval = timeout
 
+        let reqEpoch = GatewayRuntimeState.shared.epoch
         let data: Data
         let response: URLResponse
         do {
@@ -400,7 +534,7 @@ extension APIClient {
         }
         guard (200...299).contains(http.statusCode) else {
             if http.statusCode == 401 {
-                NotificationCenter.default.post(name: .deviceTokenRevoked, object: nil)
+                postTokenRevokedIfCurrentEpoch(reqEpoch, url: request.url, data: data, response: http)
             }
             let msg = (try? JSONDecoder().decode(GatewayErrorBody.self, from: data))?.error
                 ?? String(data: data, encoding: .utf8)
@@ -443,6 +577,268 @@ extension APIClient {
             path: "gateway/workflow-templates",
             baseURL: baseURL,
             failurePrefix: String(localized: "重置 Workflow 模板失败")
+        )
+    }
+
+    /// 获取新建对话 2×2 快捷指令配置（GET /gateway/launchpad-shortcuts）。
+    public func fetchLaunchpadShortcuts(baseURL: URL) async throws -> LaunchpadShortcutsResponse {
+        try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/launchpad-shortcuts",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "获取快捷指令配置失败")
+        )
+    }
+
+    /// 保存新建对话 2×2 快捷指令配置（PUT /gateway/launchpad-shortcuts）。
+    public func saveLaunchpadShortcuts(_ items: [LaunchpadShortcutItem], customized: Bool, baseURL: URL) async throws -> LaunchpadShortcutsResponse {
+        let body = try JSONEncoder().encode(LaunchpadShortcutsUpdateRequest(customized: customized, items: items))
+        return try await gatewayJSONRequest(
+            method: "PUT",
+            path: "gateway/launchpad-shortcuts",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存快捷指令配置失败")
+        )
+    }
+
+    /// 重置新建对话 2×2 快捷指令为智能推荐（DELETE /gateway/launchpad-shortcuts）。
+    public func resetLaunchpadShortcuts(baseURL: URL) async throws -> LaunchpadShortcutsResponse {
+        try await gatewayJSONRequest(
+            method: "DELETE",
+            path: "gateway/launchpad-shortcuts",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "重置快捷指令配置失败")
+        )
+    }
+
+    /// 获取当前账号跨端保存的首选/次选常用模型（GET /gateway/model-preferences）。
+    public func fetchModelPreferences(baseURL: URL) async throws -> ModelPreferencesResponse {
+        try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/model-preferences",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "获取常用模型配置失败")
+        )
+    }
+
+    /// 跨端持久化保存当前账号的首选/次选常用模型（PUT /gateway/model-preferences）。
+    public func saveModelPreferences(
+        favoriteModel1: String,
+        favoriteModel2: String,
+        ifUnset: Bool = false,
+        baseURL: URL
+    ) async throws -> ModelPreferencesResponse {
+        let body = try JSONEncoder().encode(
+            ModelPreferencesUpdateRequest(
+                favoriteModel1: favoriteModel1,
+                favoriteModel2: favoriteModel2,
+                ifUnset: ifUnset ? true : nil
+            )
+        )
+        return try await gatewayJSONRequest(
+            method: "PUT",
+            path: "gateway/model-preferences",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存常用模型配置失败")
+        )
+    }
+
+    public func saveOrchestratorExecutorModel(
+        _ orchestratorExecutorModel: String,
+        baseURL: URL
+    ) async throws -> ModelPreferencesResponse {
+        let body = try JSONEncoder().encode(
+            ModelPreferencesUpdateRequest(
+                favoriteModel1: nil,
+                favoriteModel2: nil,
+                orchestratorExecutorModel: orchestratorExecutorModel,
+                ifUnset: nil
+            )
+        )
+        return try await gatewayJSONRequest(
+            method: "PUT",
+            path: "gateway/model-preferences",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存编排执行模型失败")
+        )
+    }
+
+    // MARK: - 文件传输限额 (/gateway/file-limits)
+
+    public struct FileTransferLimits: Codable, Equatable, Sendable {
+        public let maxPreviewMB: Int
+        public let maxDownloadMB: Int
+        public let maxUploadMB: Int
+        public let updatedAtMs: Int64?
+
+        public init(
+            maxPreviewMB: Int = 20,
+            maxDownloadMB: Int = 0,
+            maxUploadMB: Int = ShareExtensionHandoff.defaultMaxUploadMB,
+            updatedAtMs: Int64? = nil
+        ) {
+            self.maxPreviewMB = maxPreviewMB
+            self.maxDownloadMB = maxDownloadMB
+            self.maxUploadMB = ShareExtensionHandoff.normalizedMaxUploadMB(maxUploadMB)
+            self.updatedAtMs = updatedAtMs
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case maxPreviewMB
+            case maxDownloadMB
+            case maxUploadMB
+            case updatedAtMs
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.maxPreviewMB = try c.decodeIfPresent(Int.self, forKey: .maxPreviewMB) ?? 20
+            self.maxDownloadMB = try c.decodeIfPresent(Int.self, forKey: .maxDownloadMB) ?? 0
+            let rawUpload = try c.decodeIfPresent(Int.self, forKey: .maxUploadMB) ?? ShareExtensionHandoff.defaultMaxUploadMB
+            self.maxUploadMB = ShareExtensionHandoff.normalizedMaxUploadMB(rawUpload)
+            self.updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+        }
+    }
+
+    private struct FileTransferLimitsPatch: Encodable {
+        let maxPreviewMB: Int?
+        let maxDownloadMB: Int?
+        let maxUploadMB: Int?
+    }
+
+    /// 读取网关持久化的大文件在线预览/下载/上传上限（GET /gateway/file-limits）。
+    public func fetchFileTransferLimits(baseURL: URL) async throws -> FileTransferLimits {
+        let limits: FileTransferLimits = try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/file-limits",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "获取文件传输限额失败")
+        )
+        ShareExtensionHandoff.saveConfiguredMaxUploadMB(limits.maxUploadMB)
+        return limits
+    }
+
+    /// 更新网关持久化的大文件在线预览/下载/上传上限（POST /gateway/file-limits）。
+    public func updateFileTransferLimits(
+        maxPreviewMB: Int? = nil,
+        maxDownloadMB: Int? = nil,
+        maxUploadMB: Int? = nil,
+        baseURL: URL
+    ) async throws -> FileTransferLimits {
+        let body = try JSONEncoder().encode(
+            FileTransferLimitsPatch(
+                maxPreviewMB: maxPreviewMB,
+                maxDownloadMB: maxDownloadMB,
+                maxUploadMB: maxUploadMB
+            )
+        )
+        let limits: FileTransferLimits = try await gatewayJSONRequest(
+            method: "POST",
+            path: "gateway/file-limits",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存文件传输限额失败")
+        )
+        ShareExtensionHandoff.saveConfiguredMaxUploadMB(limits.maxUploadMB)
+        return limits
+    }
+
+    // MARK: - Roaming UI Preferences (/gateway/ui-preferences)
+
+    public struct RoamingUIPreferences: Codable, Sendable, Equatable {
+        public let showToolDetails: Bool
+        public let showRunningTasksExpanded: Bool
+        public let showAlwaysContextMeter: Bool
+        public let newChatLaunchpadEnabled: Bool
+        public let weeklyPaceCursor: Bool
+        public let modelPickerQuotaEnabled: Bool
+        public let modelPickerQuotaWindow: String
+        public let showInputBarPermissionChip: Bool
+        public let confirmBeforeStop: Bool?
+        public let groupByWorkspace: Bool
+        public let selectedQuotaBucket: String
+        public let cockpitEmailMasked: Bool
+        public let shareCardSkinId: String
+        public let displayCurrency: String?
+        public let appLanguage: String
+        public let updatedAtMs: Int64
+    }
+
+    public struct RoamingUIPreferencesPatch: Encodable, Sendable {
+        public var showToolDetails: Bool?
+        public var showRunningTasksExpanded: Bool?
+        public var showAlwaysContextMeter: Bool?
+        public var newChatLaunchpadEnabled: Bool?
+        public var weeklyPaceCursor: Bool?
+        public var modelPickerQuotaEnabled: Bool?
+        public var modelPickerQuotaWindow: String?
+        public var showInputBarPermissionChip: Bool?
+        public var confirmBeforeStop: Bool?
+        public var groupByWorkspace: Bool?
+        public var selectedQuotaBucket: String?
+        public var cockpitEmailMasked: Bool?
+        public var shareCardSkinId: String?
+        public var displayCurrency: String?
+        public var appLanguage: String?
+        public var ifUnsetOnly: Bool?
+
+        public init(
+            showToolDetails: Bool? = nil,
+            showRunningTasksExpanded: Bool? = nil,
+            showAlwaysContextMeter: Bool? = nil,
+            newChatLaunchpadEnabled: Bool? = nil,
+            weeklyPaceCursor: Bool? = nil,
+            modelPickerQuotaEnabled: Bool? = nil,
+            modelPickerQuotaWindow: String? = nil,
+            showInputBarPermissionChip: Bool? = nil,
+            confirmBeforeStop: Bool? = nil,
+            groupByWorkspace: Bool? = nil,
+            selectedQuotaBucket: String? = nil,
+            cockpitEmailMasked: Bool? = nil,
+            shareCardSkinId: String? = nil,
+            displayCurrency: String? = nil,
+            appLanguage: String? = nil,
+            ifUnsetOnly: Bool? = nil
+        ) {
+            self.showToolDetails = showToolDetails
+            self.showRunningTasksExpanded = showRunningTasksExpanded
+            self.showAlwaysContextMeter = showAlwaysContextMeter
+            self.newChatLaunchpadEnabled = newChatLaunchpadEnabled
+            self.weeklyPaceCursor = weeklyPaceCursor
+            self.modelPickerQuotaEnabled = modelPickerQuotaEnabled
+            self.modelPickerQuotaWindow = modelPickerQuotaWindow
+            self.showInputBarPermissionChip = showInputBarPermissionChip
+            self.confirmBeforeStop = confirmBeforeStop
+            self.groupByWorkspace = groupByWorkspace
+            self.selectedQuotaBucket = selectedQuotaBucket
+            self.cockpitEmailMasked = cockpitEmailMasked
+            self.shareCardSkinId = shareCardSkinId
+            self.displayCurrency = displayCurrency
+            self.appLanguage = appLanguage
+            self.ifUnsetOnly = ifUnsetOnly
+        }
+    }
+
+    public func fetchUIPreferences(baseURL: URL) async throws -> RoamingUIPreferences {
+        try await gatewayJSONRequest(
+            method: "GET",
+            path: "gateway/ui-preferences",
+            baseURL: baseURL,
+            failurePrefix: String(localized: "读取漫游偏好失败")
+        )
+    }
+
+    public func updateUIPreferences(_ patch: RoamingUIPreferencesPatch, baseURL: URL) async throws -> RoamingUIPreferences {
+        let body = try JSONEncoder().encode(patch)
+        return try await gatewayJSONRequest(
+            method: "POST",
+            path: "gateway/ui-preferences",
+            bodyData: body,
+            baseURL: baseURL,
+            failurePrefix: String(localized: "保存漫游偏好失败")
         )
     }
 }

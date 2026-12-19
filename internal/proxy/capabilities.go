@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -25,6 +27,22 @@ import (
 //
 // 读不到二进制（Linux 无头/daemon 模式、权限不足等）时一律视为「未知」：不隐藏任何入口。
 
+// FeatureVoiceCall identifies real-time full-duplex voice (/voice/ws).
+// Unlike RPC-based entries in Features, its availability depends on the runtime backend mode
+// (e.g. agy CLI `remote-control serve` sets SubclientType="cli" and returns HTTP 404 for /voice/*).
+const (
+	FeatureVoiceCall    = "voice_call"
+	FeatureEnvironments = "environments"
+)
+
+type voiceRelayProbeResult int
+
+const (
+	voiceRelayUnknown voiceRelayProbeResult = iota
+	voiceRelayEnabled
+	voiceRelayDisabled
+)
+
 // Feature groups the language_server RPCs one user-visible capability depends on.
 type Feature struct {
 	// ID is the stable identifier clients use to hide entries ("search", "slash", ...).
@@ -44,7 +62,7 @@ var Features = []Feature{
 	{ID: "changes", RPCs: []string{"GetRevertPreview"}},
 	{ID: "revert", RPCs: []string{"GetRevertPreview", "RevertToCascadeStep"}},
 	{ID: "slash", RPCs: []string{"GetSlashCommands"}},
-	{ID: "models", RPCs: []string{"GetAvailableModels", "JetboxWriteState"}}, // 网关有内置列表兜底，客户端不据此隐藏
+	{ID: "models", RPCs: []string{"GetAvailableModels", "JetboxWriteState", "GetMendelFlags"}}, // 网关有内置列表兜底，客户端不据此隐藏
 	{ID: "queue", RPCs: []string{"DeleteAgentMessage"}},
 	{ID: "subagents", RPCs: []string{"ForceStopCascadeTree"}}, // 只影响「关停子代理」按钮；查看子代理只依赖核心接口
 	{ID: "tasks", RPCs: []string{"CancelCascadeSteps", "ForceStopCascadeTree"}},
@@ -55,20 +73,43 @@ var Features = []Feature{
 	{ID: "chapters", RPCs: []string{"GetChapterTitles"}},
 	{ID: "github", RPCs: []string{"GetGitHubPullRequests"}},
 	{ID: "background_tasks", RPCs: []string{"ListBackgroundTasks"}},
-	{ID: "plugins", RPCs: []string{"GetAllPlugins", "InstallCascadePlugin", "ListPluginAuthProviders"}},
+	{ID: "plugins", RPCs: []string{"GetAllPlugins", "InstallCustomization", "DeletePlugin", "ListPluginAuthProviders"}},
+	{ID: "plugin_updates", RPCs: []string{"GetMarketplacePluginUpdates", "DismissMarketplacePluginUpdates"}},
+	{ID: "plugin_grants", RPCs: []string{"ListPluginPermissionGrants", "RevokePluginPermissionGrant"}},
+	{ID: "marketplace", RPCs: []string{"SearchMarketplace", "GetMarketplaceFeatured", "GetMarketplaceBundles"}},
+	{ID: "plugin_auth", RPCs: []string{"StartPluginAuthSignIn", "SignOutPluginAuthProvider", "SetDefaultPluginAuthAccount", "SetPluginAuthAccountLabel"}},
+	{ID: "mcp_oauth", RPCs: []string{"StartMcpOAuthSignIn", "CompleteMcpOAuth", "DisconnectMcpOAuth"}},
 	{ID: "automations", RPCs: []string{"GetSidecars", "GetSidecarEvents", "ManageSidecar", "ResolveSidecarConfig"}},
 	{ID: "context_meter", RPCs: []string{"GetCascadeTrajectoryGeneratorMetadata"}},
+	{ID: "trajectory_steps", RPCs: []string{"GetCascadeTrajectorySteps"}}, // 长会话单包被上游截断时按 stepOffset 分页补齐，缺失不影响常规会话
 	{ID: "live_summaries", RPCs: []string{"JetboxSubscribeToSummaries"}}, // 网关自带轮询兜底，缺失不影响列表功能
+	{ID: "remote_control_locations", RPCs: []string{"SubscribeToRemoteControlLocations"}}, // MGY_INCLUDE_REMOTE_CONTROL=1 时用于映射对端设备显示名
 	{ID: "context_mentions", RPCs: []string{"GetMatchingContextScopeItems"}},
 	{ID: "worktree_fork", RPCs: []string{"ForkConversation", "CreateWorktree", "CheckoutWorktree", "GetWorktreeDiff", "DeleteWorktree", "CloneGitHubRepo"}},
-	{ID: "permissions", RPCs: []string{"GetPermissionSettings", "UpdatePermissionSettings"}},
-	{ID: "terminals", RPCs: []string{"ListTerminals", "CreateTerminal", "StreamTerminalOutput", "SendTerminalInput", "CloseTerminal", "SendStepsToBackground"}},
-	{ID: "subagent_collab", RPCs: []string{"SendAgentMessage", "GetAgentTeamMetadata", "SkipBrowserSubagent", "GetBrowserOpenConversation", "GetAllBrowserWhitelistedUrls", "AddToBrowserWhitelist"}},
+	{ID: "worktree_pr", RPCs: []string{"UpdatePRForWorktree"}},
+	{ID: "permissions", RPCs: []string{"JetboxWriteState", "UpdatePermissionSettings"}},
+	{ID: "terminals", RPCs: []string{"ListTerminals", "CreateTerminal", "StreamTerminalOutput", "SendTerminalInput", "CloseTerminal"}},
+	{ID: "subagent_collab", RPCs: []string{"SendAgentMessage", "GetAgentTeamMetadata", "SkipBrowserSubagent"}},
 	{ID: "audio_narration", RPCs: []string{"StreamAudioTranscription", "SendAudioChunk", "EndAudioSession", "StartNarration", "SendNarrationTurn", "EndNarration"}},
 	{ID: "mcp_apps", RPCs: []string{"ToggleMcpServer", "RefreshMcpServers", "LaunchMcpApp", "GetMcpAppResource", "CallMcpAppTool"}},
-	{ID: "memories_rules", RPCs: []string{"GetAllRules", "GetCascadeMemories", "UpdateCascadeMemory", "DeleteCascadeMemory", "GetKnowledgeItems"}},
+	{ID: "memories_rules", RPCs: []string{"GetAllRules"}},
 	{ID: "git_discard", RPCs: []string{"DiscardFileChanges"}},
 	{ID: "workspace_trust", RPCs: []string{"GetProjectTrustStatus", "SetWorkspaceTrust"}},
+	{ID: "desktop_update", RPCs: []string{"GetUpdateStatus", "ApplyUpdate", "GetChangelog"}},
+	{ID: "code_search", RPCs: []string{"SearchCode", "SearchFiles"}},
+	{ID: "artifact_snapshots", RPCs: []string{"GetArtifactSnapshots"}},
+	{ID: "environments", RPCs: []string{"ListEnvironments"}},
+	{ID: "cloud_conversations", RPCs: []string{"GetConversationMetadata", "ListProjects"}},
+	{ID: "cloud_files", RPCs: []string{"ReadFile"}}, // 云端会话远端文件读取（缺失时自动回退 StatUri / GetArtifactSnapshots）
+	{ID: "ai_assist", RPCs: []string{"GetModelResponse"}},
+	{ID: "ai_assist_stream", RPCs: []string{"StreamModelResponse"}},
+	{ID: "gemini_api_key", RPCs: []string{"GetGeminiApiKeyStatus", "SetGeminiApiKey"}},
+	{ID: "admin_controls", RPCs: []string{"FetchAdminControls"}},
+	{ID: "banked_resets", RPCs: []string{"ClaimBankedQuotaReset"}},
+	{ID: "native_memory", RPCs: []string{"ListNativeMemories", "GetNativeMemory", "PutNativeMemory", "DeleteNativeMemory", "ClearNativeMemories"}},
+	{ID: "project_archive", RPCs: []string{"SetProjectArchived"}},
+	{ID: "remote_tools", RPCs: []string{"CreateProject", "UpdateAgentRemoteSession", "UploadRemoteSkill", "DeleteRemoteSkill", "ListRemotePlugins", "DisconnectRemotePlugin", "SetDefaultRemotePlugin"}},
+	{ID: "suggested_user_input", RPCs: []string{"GetSuggestedUserInput"}},
 }
 
 // Compatibility is the result of comparing the running language_server with what the gateway needs.
@@ -214,29 +255,202 @@ var lookupProcessDetails = inspector.LookupProcessDetails
 // scanMethods is a seam for tests.
 var scanMethods = scanBinaryMethods
 
+// probeVoiceRelay is a seam for tests.
+var probeVoiceRelay = defaultProbeVoiceRelay
+
+func defaultProbeVoiceRelay(client *http.Client, port int, csrfToken string) voiceRelayProbeResult {
+	if client == nil || port <= 0 {
+		return voiceRelayUnknown
+	}
+	for _, scheme := range []string{"https", "http"} {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s://127.0.0.1:%d/voice/health", scheme, port), nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+		if csrfToken != "" {
+			req.Header.Set("x-codeium-csrf-token", csrfToken)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode == http.StatusNotFound {
+			return voiceRelayDisabled
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return voiceRelayEnabled
+		}
+		return voiceRelayUnknown
+	}
+	return voiceRelayUnknown
+}
+
+func applyVoiceRelayProbe(c *Compatibility, probe voiceRelayProbeResult) {
+	if probe != voiceRelayDisabled {
+		return
+	}
+	// An explicit HTTP 404 on /voice/health proves real-time voice relay is disabled on this
+	// backend even when the binary cannot be inspected; all other features remain permissive.
+	c.Checked = true
+	for _, id := range c.Unavailable {
+		if id == FeatureVoiceCall {
+			return
+		}
+	}
+	c.Unavailable = append(append([]string(nil), c.Unavailable...), FeatureVoiceCall)
+}
+
 type compatState struct {
 	mu      sync.RWMutex
 	current Compatibility
-	key     string // identity of the instance the result belongs to
+	methods map[string]bool // scanned methods from language_server binary (nil when unknown)
+	key     string          // identity of the instance the result belongs to
 	ready   bool
+}
+
+func cloneCompatibility(v Compatibility) Compatibility {
+	if len(v.Unavailable) > 0 {
+		v.Unavailable = append([]string(nil), v.Unavailable...)
+	}
+	if len(v.MissingRPCs) > 0 {
+		v.MissingRPCs = append([]string(nil), v.MissingRPCs...)
+	}
+	return v
 }
 
 func (c *compatState) get() (Compatibility, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return c.current, c.ready
+	return cloneCompatibility(c.current), c.ready
 }
 
 func (c *compatState) set(key string, v Compatibility) {
+	c.setWithMethods(key, v, nil)
+}
+
+func (c *compatState) setWithMethods(key string, v Compatibility, methods map[string]bool) {
 	c.mu.Lock()
-	c.current, c.key, c.ready = v, key, true
+	var copied map[string]bool
+	if len(methods) > 0 {
+		copied = make(map[string]bool, len(methods))
+		for k, val := range methods {
+			copied[k] = val
+		}
+	}
+	c.current, c.methods, c.key, c.ready = cloneCompatibility(v), copied, key, true
 	c.mu.Unlock()
+}
+
+func (c *compatState) hasMethod(method string) (known bool, present bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready || len(c.methods) == 0 {
+		return false, false
+	}
+	return true, c.methods[method]
+}
+
+// hasUpstreamLSRPC reports whether the inspected language_server binary exposes method.
+// Returns known=false when binary inspection was unavailable.
+func (p *Proxy) hasUpstreamLSRPC(method string) (known bool, present bool) {
+	if p == nil {
+		return false, false
+	}
+	return p.compat.hasMethod(method)
+}
+
+func (c *compatState) setFeatureUnavailable(featureID string, unavailable bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cur := cloneCompatibility(c.current)
+	if !c.ready {
+		cur = unknownCompatibility("")
+	}
+	idx := -1
+	for i, id := range cur.Unavailable {
+		if id == featureID {
+			idx = i
+			break
+		}
+	}
+	if unavailable {
+		if idx >= 0 && cur.Checked {
+			return false
+		}
+		cur.Checked = true
+		if idx < 0 {
+			cur.Unavailable = append(cur.Unavailable, featureID)
+		}
+		c.current = cur
+		c.ready = true
+		return true
+	}
+	if idx < 0 {
+		return false
+	}
+	next := make([]string, 0, len(cur.Unavailable)-1)
+	next = append(next, cur.Unavailable[:idx]...)
+	next = append(next, cur.Unavailable[idx+1:]...)
+	cur.Unavailable = next
+	c.current = cur
+	return true
 }
 
 func (c *compatState) hasKey(key string) bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.ready && c.key == key
+}
+
+func (c *compatState) isFeatureUnavailable(featureID string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.ready {
+		return false
+	}
+	for _, id := range c.current.Unavailable {
+		if id == featureID {
+			return true
+		}
+	}
+	return false
+}
+
+// markVoiceRelayDisabled records that the active backend returned HTTP 404 for /voice/ws,
+// so subsequent /gateway/status checks immediately inform clients without waiting for a restart.
+func (p *Proxy) markVoiceRelayDisabled() {
+	p.compat.setFeatureUnavailable(FeatureVoiceCall, true)
+}
+
+// markVoiceRelayEnabled clears any cached voice_call unavailability after a successful /voice/ws dial.
+func (p *Proxy) markVoiceRelayEnabled() {
+	p.compat.setFeatureUnavailable(FeatureVoiceCall, false)
+}
+
+// markEnvironmentsUnavailable records that the active backend returned unimplemented for
+// ListEnvironments (expected on local desktop Antigravity 2.38+ language_server).
+func (p *Proxy) markEnvironmentsUnavailable() {
+	p.compat.setFeatureUnavailable(FeatureEnvironments, true)
+}
+
+// markEnvironmentsAvailable clears any cached environments unavailability after a successful call.
+func (p *Proxy) markEnvironmentsAvailable() {
+	p.compat.setFeatureUnavailable(FeatureEnvironments, false)
+}
+
+func (p *Proxy) isEnvironmentsUnavailable() bool {
+	if p == nil {
+		return false
+	}
+	return p.compat.isFeatureUnavailable(FeatureEnvironments)
 }
 
 // refreshCompatibility inspects the instance (once per PID/version/binary) and stores the verdict.
@@ -259,21 +473,35 @@ func (p *Proxy) refreshCompatibility(info inspector.InstanceInfo) {
 		return
 	}
 
+	voiceProbe := voiceRelayUnknown
+	if info.Port > 0 {
+		voiceProbe = probeVoiceRelay(p.shortClient, info.Port, info.CSRFToken)
+	}
+
 	if details.ExecutablePath == "" || stamp == "" {
-		p.compat.set(key, unknownCompatibility(version))
-		slog.Info("[Compat] 无法定位 language_server 二进制，跳过升级自检（所有功能按可用处理）", "version", version)
+		result := unknownCompatibility(version)
+		applyVoiceRelayProbe(&result, voiceProbe)
+		p.compat.set(key, result)
+		if voiceProbe == voiceRelayDisabled {
+			slog.Info("[Compat] ℹ️  无法定位 language_server 二进制，但探测到上游未启用实时语音中继（/voice/health 返回 404，常见于 agy CLI 模式）", "version", version)
+		} else {
+			slog.Info("[Compat] 无法定位 language_server 二进制，跳过升级自检（所有功能按可用处理）", "version", version)
+		}
 		return
 	}
 
 	start := time.Now()
 	methods, err := scanMethods(details.ExecutablePath)
 	if err != nil {
-		p.compat.set(key, unknownCompatibility(version))
+		result := unknownCompatibility(version)
+		applyVoiceRelayProbe(&result, voiceProbe)
+		p.compat.set(key, result)
 		slog.Warn("[Compat] 读取 language_server 方法清单失败，跳过升级自检", "err", err)
 		return
 	}
 	result := evaluateCompatibility(methods, version)
-	p.compat.set(key, result)
+	applyVoiceRelayProbe(&result, voiceProbe)
+	p.compat.setWithMethods(key, result, methods)
 
 	label := version
 	if label == "" {
@@ -282,6 +510,9 @@ func (p *Proxy) refreshCompatibility(info inspector.InstanceInfo) {
 	switch {
 	case !result.CoreOK:
 		slog.Error(fmt.Sprintf("[Compat] ❌ Antigravity %s 缺少核心接口，网关与它不兼容: %s（需要升级 mgy）", label, strings.Join(result.MissingRPCs, ", ")))
+	case len(result.MissingRPCs) == 0 && voiceProbe == voiceRelayDisabled:
+		slog.Info(fmt.Sprintf("[Compat] ℹ️  Antigravity %s：依赖的 %d 个 RPC 接口均存在，但上游未启用实时语音中继（/voice/health 返回 404，常见于 agy CLI 模式）；移动端仍可使用长按语音听写（扫描耗时 %s）",
+			label, countFeatureRPCs(), time.Since(start).Round(time.Millisecond)))
 	case len(result.Unavailable) > 0:
 		slog.Warn(fmt.Sprintf("[Compat] ⚠️ Antigravity %s 缺少部分接口，相关功能已在客户端隐藏: %s（缺少 %s）",
 			label, strings.Join(result.Unavailable, ", "), strings.Join(result.MissingRPCs, ", ")))

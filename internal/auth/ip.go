@@ -1,15 +1,210 @@
 package auth
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+
+	"antigravity-mobile/internal/e2ee"
 )
+
+var (
+	trustedProxyMu    sync.RWMutex
+	trustedProxyCIDRs []*net.IPNet
+)
+
+// ParseTrustedProxyCIDRs parses a comma- or whitespace-separated list of IP addresses
+// and CIDR ranges (e.g. "192.168.50.10, 10.0.0.0/24, fd00::1"). Bare IPv4/IPv6 addresses
+// are normalized to /32 and /128 masks respectively.
+func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	tokens := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	cidrs := make([]*net.IPNet, 0, len(tokens))
+	for _, tok := range tokens {
+		entry := strings.Trim(strings.TrimSpace(tok), "[]")
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, network, err := net.ParseCIDR(entry)
+			if err != nil {
+				return nil, fmt.Errorf("invalid trusted proxy CIDR %q: %w", tok, err)
+			}
+			cidrs = append(cidrs, network)
+			continue
+		}
+		ip := net.ParseIP(entry)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid trusted proxy IP %q", tok)
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			cidrs = append(cidrs, &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)})
+		} else {
+			cidrs = append(cidrs, &net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)})
+		}
+	}
+	return cidrs, nil
+}
+
+// SetTrustedProxyCIDRs installs the list of proxy/connector CIDRs trusted to supply
+// forwarded client IP headers (CF-Connecting-IP/CF-Ray, X-Forwarded-For, X-Real-IP).
+func SetTrustedProxyCIDRs(cidrs []*net.IPNet) {
+	cp := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		if c != nil {
+			cp = append(cp, c)
+		}
+	}
+	trustedProxyMu.Lock()
+	trustedProxyCIDRs = cp
+	trustedProxyMu.Unlock()
+}
+
+// IsTrustedProxyAddr reports whether remoteAddr (host:port or bare IP) matches any
+// configured MGY_TRUSTED_PROXY_CIDRS entry.
+func IsTrustedProxyAddr(remoteAddr string) bool {
+	ip := net.ParseIP(CleanIP(remoteAddr))
+	if ip == nil {
+		return false
+	}
+	trustedProxyMu.RLock()
+	cidrs := trustedProxyCIDRs
+	trustedProxyMu.RUnlock()
+	for _, cidr := range cidrs {
+		if cidr != nil && cidr.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
 
 // NetworkAddresses holds detected network IPs suitable for pairing.
 type NetworkAddresses struct {
 	LANIPv4 string
+}
+
+type lanInterfaceCandidate struct {
+	name  string
+	flags net.Flags
+	ips   []net.IP
+}
+
+// isVirtualNetworkInterface checks whether an interface is a virtual adapter
+// (e.g. TUN/TAP, Clash, FlClash, sing-box, Tailscale, ZeroTier, VM, Docker/container bridges, etc.).
+func isVirtualNetworkInterface(name string) bool {
+	n := strings.ToLower(strings.TrimSpace(name))
+	prefixes := []string{
+		"br-", "veth", "virbr", "lxcbr", "incusbr", "cni", "flannel", "cali", "calico", "cilium", "podman",
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	keywords := []string{
+		"utun", "tun", "tap", "wintun", "bridge", "vmenet", "anpi", "awdl", "llw",
+		"clash", "sing-box", "singbox", "tailscale", "zerotier", "vmware",
+		"virtual", "vbox", "vethernet", "hyper-v", "bluetooth", "蓝牙", "藍牙",
+		"docker", "wg", "wireguard", "npcap", "teredo",
+	}
+	for _, kw := range keywords {
+		if strings.Contains(n, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPhysicalNICName checks whether an interface looks like a primary physical network card.
+func isPhysicalNICName(name string) bool {
+	n := strings.ToLower(name)
+	for _, kw := range []string{"wlan", "wi-fi", "wifi", "以太网", "乙太網路", "イーサネット", "ethernet", "en0", "en1", "eth0", "eth1"} {
+		if strings.Contains(n, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPrivateOrLANIPv4 verifies that an IPv4 is a valid RFC 1918 private address:
+// - 10.0.0.0/8
+// - 172.16.0.0/12
+// - 192.168.0.0/16
+// Explicitly rejects APIPA (169.254.x.x) and Fake-IP / Benchmark (198.18.0.0/15).
+func isPrivateOrLANIPv4(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	// Reject Loopback (127.0.0.0/8)
+	if ip4[0] == 127 {
+		return false
+	}
+	// Reject APIPA link-local (169.254.0.0/16)
+	if ip4[0] == 169 && ip4[1] == 254 {
+		return false
+	}
+	// Reject Benchmark / Proxy Fake-IP (198.18.0.0/15)
+	if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
+		return false
+	}
+	// 10.0.0.0/8
+	if ip4[0] == 10 {
+		return true
+	}
+	// 172.16.0.0/12
+	if ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31 {
+		return true
+	}
+	// 192.168.0.0/16
+	if ip4[0] == 192 && ip4[1] == 168 {
+		return true
+	}
+	return false
+}
+
+func selectLANIPv4(candidates []lanInterfaceCandidate) string {
+	var physicalNICs []lanInterfaceCandidate
+	var otherNICs []lanInterfaceCandidate
+
+	for _, c := range candidates {
+		if c.flags&net.FlagUp == 0 || c.flags&net.FlagRunning == 0 || c.flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isVirtualNetworkInterface(c.name) || len(c.ips) == 0 {
+			continue
+		}
+		if isPhysicalNICName(c.name) {
+			physicalNICs = append(physicalNICs, c)
+		} else {
+			otherNICs = append(otherNICs, c)
+		}
+	}
+
+	// Priority 1: Scan physical NICs (Wi-Fi, Ethernet, en0, eth0)
+	// Priority 2: Scan other non-virtual running NICs
+	for _, group := range [][]lanInterfaceCandidate{physicalNICs, otherNICs} {
+		for _, item := range group {
+			for _, ip := range item.ips {
+				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+					continue
+				}
+				if ip4 := ip.To4(); ip4 != nil && isPrivateOrLANIPv4(ip4) {
+					return ip4.String()
+				}
+			}
+		}
+	}
+
+	return ""
 }
 
 // DetectNetworkAddresses discovers local network IPv4 address.
@@ -31,82 +226,9 @@ func DetectNetworkAddresses() NetworkAddresses {
 		return result
 	}
 
-	// isVirtualNetworkInterface checks whether an interface is a virtual adapter
-	// (e.g. TUN/TAP, Clash, FlClash, sing-box, Tailscale, ZeroTier, VM, Docker, etc.).
-	isVirtualNetworkInterface := func(name string) bool {
-		n := strings.ToLower(name)
-		keywords := []string{
-			"utun", "tun", "tap", "wintun", "bridge", "vmenet", "anpi", "awdl", "llw",
-			"clash", "sing-box", "singbox", "tailscale", "zerotier", "vmware",
-			"virtual", "vbox", "vethernet", "hyper-v", "bluetooth", "蓝牙",
-			"docker", "wg", "wireguard", "npcap", "teredo",
-		}
-		for _, kw := range keywords {
-			if strings.Contains(n, kw) {
-				return true
-			}
-		}
-		return false
-	}
-
-	// isPhysicalNICName checks whether an interface looks like a primary physical network card.
-	isPhysicalNICName := func(name string) bool {
-		n := strings.ToLower(name)
-		for _, kw := range []string{"wlan", "wi-fi", "wifi", "以太网", "ethernet", "en0", "en1", "eth0", "eth1"} {
-			if strings.Contains(n, kw) {
-				return true
-			}
-		}
-		return false
-	}
-
-	// isPrivateOrLANIPv4 verifies that an IPv4 is a valid RFC 1918 private address:
-	// - 10.0.0.0/8
-	// - 172.16.0.0/12
-	// - 192.168.0.0/16
-	// Explicitly rejects APIPA (169.254.x.x) and Fake-IP / Benchmark (198.18.0.0/15).
-	isPrivateOrLANIPv4 := func(ip net.IP) bool {
-		ip4 := ip.To4()
-		if ip4 == nil {
-			return false
-		}
-		// Reject Loopback (127.0.0.0/8)
-		if ip4[0] == 127 {
-			return false
-		}
-		// Reject APIPA link-local (169.254.0.0/16)
-		if ip4[0] == 169 && ip4[1] == 254 {
-			return false
-		}
-		// Reject Benchmark / Proxy Fake-IP (198.18.0.0/15)
-		if ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19) {
-			return false
-		}
-		// 10.0.0.0/8
-		if ip4[0] == 10 {
-			return true
-		}
-		// 172.16.0.0/12
-		if ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31 {
-			return true
-		}
-		// 192.168.0.0/16
-		if ip4[0] == 192 && ip4[1] == 168 {
-			return true
-		}
-		return false
-	}
-
-	type ifaceInfo struct {
-		iface net.Interface
-		addrs []net.Addr
-	}
-
-	var physicalNICs []ifaceInfo
-	var otherNICs []ifaceInfo
-
+	candidates := make([]lanInterfaceCandidate, 0, len(interfaces))
 	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		if isVirtualNetworkInterface(iface.Name) {
@@ -116,44 +238,23 @@ func DetectNetworkAddresses() NetworkAddresses {
 		if err != nil || len(addrs) == 0 {
 			continue
 		}
-		info := ifaceInfo{iface: iface, addrs: addrs}
-		if isPhysicalNICName(iface.Name) {
-			physicalNICs = append(physicalNICs, info)
-		} else {
-			otherNICs = append(otherNICs, info)
-		}
-	}
-
-	// Priority 1: Scan physical NICs (Wi-Fi, Ethernet, en0, eth0)
-	// Priority 2: Scan other non-virtual NICs
-	candidateGroups := [][]ifaceInfo{physicalNICs, otherNICs}
-
-	for _, group := range candidateGroups {
-		for _, item := range group {
-			for _, addr := range item.addrs {
-				var ip net.IP
-				switch v := addr.(type) {
-				case *net.IPNet:
-					ip = v.IP
-				case *net.IPAddr:
-					ip = v.IP
-				}
-
-				if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-					continue
-				}
-
-				// IPv4
-				if ip4 := ip.To4(); ip4 != nil {
-					if result.LANIPv4 == "" && isPrivateOrLANIPv4(ip4) {
-						result.LANIPv4 = ip4.String()
-					}
-					continue
-				}
+		ips := make([]net.IP, 0, len(addrs))
+		for _, addr := range addrs {
+			switch v := addr.(type) {
+			case *net.IPNet:
+				ips = append(ips, v.IP)
+			case *net.IPAddr:
+				ips = append(ips, v.IP)
 			}
 		}
+		candidates = append(candidates, lanInterfaceCandidate{
+			name:  iface.Name,
+			flags: iface.Flags,
+			ips:   ips,
+		})
 	}
 
+	result.LANIPv4 = selectLANIPv4(candidates)
 	return result
 }
 
@@ -163,6 +264,7 @@ func IsLoopbackAddr(remoteAddr string) bool {
 	if err != nil {
 		host = remoteAddr
 	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
 }
@@ -173,6 +275,7 @@ func IsPrivateLANAddr(remoteAddr string) bool {
 	if err != nil {
 		host = remoteAddr
 	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return false
@@ -246,43 +349,64 @@ func IsListenAddrLoopback(host string) bool {
 // ExtractClientIP resolves the real client IP address from an incoming HTTP request.
 // It prioritizes CleanIP(r.RemoteAddr) (which carries the true client IP
 // when using AdaptiveListener with PROXY protocol or direct socket connections).
-// If r.RemoteAddr is a loopback address, it also checks trusted reverse-proxy
-// headers (CF-Connecting-IP, X-Real-IP, X-Forwarded-For) as a fallback.
+// If r.RemoteAddr is a loopback address, matches MGY_TRUSTED_PROXY_CIDRS, or the request arrived
+// over an authenticated in-process relay_v1 transport, it honors trusted proxy headers
+// (CF-Connecting-IP with CF-Ray, rightmost untrusted X-Forwarded-For, and X-Real-IP).
 func ExtractClientIP(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	ip := CleanIP(r.RemoteAddr)
+	isGenuineRelay := e2ee.IsRelayTransport(r.Context()) && !e2ee.IsForcedE2EEExternalTransport(r.Context())
+	isTrustedProxy := IsTrustedProxyAddr(ip)
 
 	// Forwarded-for headers are client-controlled unless a trusted hop wrote them, so they are only
-	// honoured when the socket peer is loopback (our own tunnel connector / local proxy).
-	if IsLoopbackAddr(ip) || ip == "localhost" || ip == "" {
+	// honoured when the socket peer is loopback, an explicitly configured trusted proxy/connector
+	// CIDR (MGY_TRUSTED_PROXY_CIDRS), or arrived over an authenticated in-process relay_v1 stream.
+	isTrustedHop := IsLoopbackAddr(ip) || ip == "localhost" || ip == "" || isGenuineRelay || isTrustedProxy
+	if isTrustedHop {
 		cfIP := CleanIP(strings.TrimSpace(r.Header.Get("CF-Connecting-IP")))
 		hasCFRay := strings.TrimSpace(r.Header.Get("CF-Ray")) != ""
 		fwd := strings.TrimSpace(r.Header.Get("X-Forwarded-For"))
 		realIP := strings.TrimSpace(r.Header.Get("X-Real-IP"))
 
-		// Authoritative Cloudflare Tunnel requests carry CF-Ray (or have no competing local proxy XFF/X-Real-IP).
-		// Behind a non-CF local reverse proxy (which appends X-Forwarded-For without CF-Ray), ignore client-forged CF-Connecting-IP.
+		// Authoritative Cloudflare Tunnel / CF-fronted relay requests carry CF-Ray (or on loopback/trusted proxy have no competing XFF/X-Real-IP).
+		// Behind a non-CF local reverse proxy or direct VPS relay (which appends X-Forwarded-For without CF-Ray), ignore client-forged CF-Connecting-IP.
 		if hasCFRay {
 			if cfIP != "" && net.ParseIP(cfIP) != nil {
 				return cfIP
 			}
-			return ip
+			if !isGenuineRelay {
+				return ip
+			}
 		}
-		if cfIP != "" && net.ParseIP(cfIP) != nil && fwd == "" && realIP == "" {
+		if !isGenuineRelay && cfIP != "" && net.ParseIP(cfIP) != nil && fwd == "" && realIP == "" {
 			return cfIP
 		}
 
-		// Prefer the rightmost X-Forwarded-For entry (appended by our nearest local reverse proxy)
-		// before X-Real-IP (which proxies such as Caddy/Traefik pass through untouched from clients).
+		// Walk X-Forwarded-For right-to-left: skip intermediate hops that are themselves trusted
+		// proxies/loopback (chained reverse proxies), returning the first untrusted client IP.
+		// Fall back to the rightmost valid IP if all entries are trusted hops.
 		if fwd != "" {
 			parts := strings.Split(fwd, ",")
+			rightmostValid := ""
 			for i := len(parts) - 1; i >= 0; i-- {
 				candidate := CleanIP(strings.TrimSpace(parts[i]))
-				if candidate != "" && net.ParseIP(candidate) != nil {
+				if candidate == "" || net.ParseIP(candidate) == nil {
+					continue
+				}
+				if rightmostValid == "" {
+					rightmostValid = candidate
+				}
+				if !IsLoopbackAddr(candidate) && !IsTrustedProxyAddr(candidate) {
 					return candidate
 				}
 			}
+			if rightmostValid != "" {
+				return rightmostValid
+			}
 		}
-		if realIP != "" {
+		if !isGenuineRelay && realIP != "" {
 			c := CleanIP(realIP)
 			if net.ParseIP(c) != nil {
 				return c

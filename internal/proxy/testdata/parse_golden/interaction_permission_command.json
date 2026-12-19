@@ -31,8 +31,10 @@
         "toolDetails": [
           {
             "name": "run_command",
-            "status": "done",
-            "stepIndex": 1
+            "status": "waiting",
+            "stepIndex": 1,
+            "kind": "terminal",
+            "prefix": "Run"
           }
         ]
       }
@@ -46,6 +48,12 @@
       "title": "Allow executing this command?",
       "target": "rm -rf x",
       "action": "run_command",
+      "approvalPreview": {
+        "riskLevel": "high",
+        "riskReasons": [
+          "destructive_delete"
+        ]
+      },
       "options": [
         {
           "id": "1",

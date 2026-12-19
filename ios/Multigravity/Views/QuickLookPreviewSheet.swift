@@ -1,12 +1,14 @@
 import SwiftUI
 import QuickLook
 import QuickLookThumbnailing
+import SafariServices
 import WebKit
 import Photos
 import LinkPresentation
 import AVKit
 import AVFoundation
 import Combine
+import CryptoKit
 
 // MARK: - Native QuickLook Presentation Sheet (PPTX, DOCX, XLSX, PDF, KEY, SVG, Images, Videos)
 
@@ -14,10 +16,12 @@ public struct QuickLookPreviewSheet: View {
     public let url: URL
     public let title: String
     public let onDismiss: () -> Void
+    @Environment(\.displayScale) private var displayScale
     @State private var isSavingPhoto: Bool = false
     @State private var isShowingDocumentPicker: Bool = false
     @State private var toastSuccessMessage: String? = nil
     @State private var toastErrorMessage: String? = nil
+    @State private var showMarkdownSource: Bool = false
     
     public init(url: URL, title: String = "", onDismiss: @escaping () -> Void) {
         self.url = url
@@ -129,9 +133,37 @@ public struct QuickLookPreviewSheet: View {
                         .ignoresSafeArea(edges: .bottom)
                 } else if isNotebook(url: url) {
                     NotebookPreviewView(url: url)
+                } else if isMarkdown(url: url) && !showMarkdownSource {
+                    QuickLookMarkdownPreviewView(url: url)
                 } else if isPDF(url: url) {
                     PdfDocumentPreviewView(url: url)
                         .ignoresSafeArea(edges: .bottom)
+                } else if LocalFileLinkRouter.isPlainTextConfigFile(url) {
+                    QuickLookPlainTextPreviewView(
+                        url: url,
+                        title: title,
+                        onSaveToFiles: {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            isShowingDocumentPicker = true
+                        },
+                        onShare: {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            presentNativeFileShare()
+                        }
+                    )
+                } else if url.isFileURL && !QLPreviewController.canPreview(url as NSURL) {
+                    QuickLookUnsupportedFileView(
+                        url: url,
+                        title: title,
+                        onSaveToFiles: {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            isShowingDocumentPicker = true
+                        },
+                        onShare: {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            presentNativeFileShare()
+                        }
+                    )
                 } else {
                     QuickLookControllerRepresentable(url: url)
                         .ignoresSafeArea(edges: .bottom)
@@ -143,16 +175,37 @@ public struct QuickLookPreviewSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     saveButton
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    ShareLink(item: url, preview: SharePreview(title)) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .semibold))
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if isMarkdown(url: url) {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showMarkdownSource.toggle()
+                        } label: {
+                            Image(systemName: showMarkdownSource ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
+                                .font(.system(size: 15, weight: .semibold))
+                        }
+                        .accessibilityLabel(showMarkdownSource ? String(localized: "文档详情") : String(localized: "查看源码"))
                     }
-                    .accessibilityLabel("分享")
+                    if url.isFileURL {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            presentNativeFileShare()
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .accessibilityLabel("分享")
+                    } else {
+                        ShareLink(item: url, preview: SharePreview(title)) {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .semibold))
+                        }
+                        .accessibilityLabel("分享")
+                    }
                 }
             }
             .sheet(isPresented: $isShowingDocumentPicker) {
-                DocumentExporterRepresentable(url: url) { _ in
+                DocumentExporterRepresentable(url: preparedExportURL()) { _ in
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     showSuccessToast(String(localized: "已保存至“文件”"))
                 }
@@ -160,6 +213,9 @@ public struct QuickLookPreviewSheet: View {
             .presentationDragIndicator(.visible)
         }
         .presentationDragIndicator(.visible)
+        .onChange(of: url) { _, _ in
+            showMarkdownSource = false
+        }
         .overlay(alignment: .center) {
             toastOverlay
         }
@@ -229,6 +285,46 @@ public struct QuickLookPreviewSheet: View {
             }
         }
     }
+
+    /// Stages a clean-named hardlink/copy (e.g. `claude_shadowrocket_v2.conf` instead of the internal
+    /// hash-suffixed cache name) in `tmp/mgy-file-export/` so Files export and third-party share targets
+    /// (such as Shadowrocket / OpenVPN / Surge) receive the original filename and extension.
+    private func preparedExportURL() -> URL {
+        guard url.isFileURL else { return url }
+        let desiredName = LocalFileLinkRouter.sanitizedExportFileName(title: title, sourceURL: url)
+        guard !desiredName.isEmpty, desiredName != url.lastPathComponent else {
+            return url
+        }
+        let digest = SHA256.hash(data: Data("\(url.path)|\(desiredName)".utf8))
+        let hashPrefix = digest.compactMap { String(format: "%02x", $0) }.prefix(8).joined()
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mgy-file-export", isDirectory: true)
+            .appendingPathComponent(hashPrefix, isDirectory: true)
+        let stagedURL = stageDir.appendingPathComponent(desiredName)
+        do {
+            try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: stagedURL.path) {
+                try? FileManager.default.removeItem(at: stagedURL)
+            }
+            do {
+                try FileManager.default.linkItem(at: url, to: stagedURL)
+            } catch {
+                try FileManager.default.copyItem(at: url, to: stagedURL)
+            }
+            return stagedURL
+        } catch {
+            return url
+        }
+    }
+
+    @MainActor
+    private func presentNativeFileShare() {
+        let exportURL = preparedExportURL()
+        let items: [Any] = isRasterImage(url: url)
+            ? [ImageActivityItemSource(fileURL: exportURL, title: title)]
+            : [exportURL]
+        NativeSharePresenter.shareItems(items)
+    }
     
     private func isRasterImage(url: URL) -> Bool {
         let ext = url.pathExtension.lowercased()
@@ -248,6 +344,19 @@ public struct QuickLookPreviewSheet: View {
         if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
            let uri = comps.queryItems?.first(where: { $0.name == "uri" })?.value {
             return (uri as NSString).pathExtension.lowercased() == "svg"
+        }
+        return false
+    }
+
+    private func isMarkdown(url: URL) -> Bool {
+        let mdExtensions: Set<String> = ["md", "markdown", "rmd", "rmarkdown", "tex", "latex"]
+        if mdExtensions.contains(url.pathExtension.lowercased()) { return true }
+        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let uri = comps.queryItems?.first(where: { $0.name == "uri" })?.value {
+            let clean = uri.split(separator: "#", maxSplits: 1).first
+                .flatMap { $0.split(separator: "?", maxSplits: 1).first }
+                .map(String.init) ?? uri
+            if mdExtensions.contains((clean as NSString).pathExtension.lowercased()) { return true }
         }
         return false
     }
@@ -308,11 +417,14 @@ public struct QuickLookPreviewSheet: View {
                 return
             }
             
-            let performSave: (URL) -> Void = { fileURL in
+            let performSave: (URL, Bool) -> Void = { fileURL, deleteAfterSave in
                 PHPhotoLibrary.shared().performChanges {
                     let request = PHAssetCreationRequest.forAsset()
                     request.addResource(with: .video, fileURL: fileURL, options: nil)
                 } completionHandler: { success, error in
+                    if deleteAfterSave {
+                        try? FileManager.default.removeItem(at: fileURL)
+                    }
                     DispatchQueue.main.async {
                         self.isSavingPhoto = false
                         if success {
@@ -327,18 +439,19 @@ public struct QuickLookPreviewSheet: View {
             }
             
             if self.url.isFileURL {
-                performSave(self.url)
+                performSave(self.url, false)
             } else {
                 Task {
                     do {
+                        let isGatewayOrigin = NetworkTransport.isConfiguredGatewayOrigin(self.url)
                         var request = URLRequest(url: self.url)
                         request.timeoutInterval = 60
-                        let (tempURL, httpResp) = try await NetworkTransport.shared.download(request: request)
+                        let (tempURL, httpResp) = try await NetworkTransport.shared.download(request: request, allowE2EE: isGatewayOrigin)
                         guard (200...299).contains(httpResp.statusCode) else {
                             try? FileManager.default.removeItem(at: tempURL)
                             throw APIError.serverError(statusCode: httpResp.statusCode, message: "HTTP \(httpResp.statusCode)")
                         }
-                        let ext: String = {
+                        let rawExt: String = {
                             if !self.url.pathExtension.isEmpty { return self.url.pathExtension }
                             if let comps = URLComponents(url: self.url, resolvingAgainstBaseURL: false),
                                let uri = comps.queryItems?.first(where: { $0.name == "uri" })?.value {
@@ -347,10 +460,12 @@ public struct QuickLookPreviewSheet: View {
                             }
                             return "mp4"
                         }()
+                        let cleanExt = String(rawExt.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.prefix(8))
+                        let ext = cleanExt.isEmpty ? "mp4" : cleanExt
                         let destURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(ext)
                         try? FileManager.default.removeItem(at: destURL)
                         try FileManager.default.moveItem(at: tempURL, to: destURL)
-                        performSave(destURL)
+                        performSave(destURL, true)
                     } catch {
                         DispatchQueue.main.async {
                             self.isSavingPhoto = false
@@ -401,7 +516,7 @@ public struct QuickLookPreviewSheet: View {
         let request = QLThumbnailGenerator.Request(
             fileAt: targetURL,
             size: CGSize(width: 2048, height: 2048),
-            scale: UIScreen.main.scale,
+            scale: displayScale,
             representationTypes: .all
         )
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { thumbnail, _ in
@@ -453,6 +568,7 @@ public struct NativeVideoPlayerViewer: View {
     @State private var player: AVPlayer? = nil
     @State private var useWebMFallback: Bool = false
     @State private var statusObserver: NSKeyValueObservation? = nil
+    @State private var playbackEndObserver: NSObjectProtocol? = nil
     
     public init(url: URL) {
         self.url = url
@@ -487,6 +603,7 @@ public struct NativeVideoPlayerViewer: View {
     }
     
     private func setupPlayer() {
+        tearDownPlayer()
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
             try AVAudioSession.sharedInstance().setActive(true)
@@ -507,7 +624,11 @@ public struct NativeVideoPlayerViewer: View {
         p.actionAtItemEnd = .pause
         self.player = p
         
-        NotificationCenter.default.addObserver(
+        if let existingObserver = playbackEndObserver {
+            NotificationCenter.default.removeObserver(existingObserver)
+            playbackEndObserver = nil
+        }
+        playbackEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
             queue: .main
@@ -521,9 +642,12 @@ public struct NativeVideoPlayerViewer: View {
     private func tearDownPlayer() {
         statusObserver?.invalidate()
         statusObserver = nil
+        if let observer = playbackEndObserver {
+            NotificationCenter.default.removeObserver(observer)
+            playbackEndObserver = nil
+        }
         player?.pause()
         player = nil
-        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
     }
 }
 
@@ -551,6 +675,33 @@ public struct WebMWebViewRepresentable: UIViewRepresentable {
     public init(url: URL) {
         self.url = url
     }
+
+    public final class Coordinator: NSObject, WKNavigationDelegate {
+        let allowedBasePath: String
+        init(allowedBaseDir: URL) {
+            self.allowedBasePath = allowedBaseDir.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard let target = navigationAction.request.url else { return .cancel }
+            let lower = target.absoluteString.lowercased()
+            if lower == "about:blank" || lower == "about:srcdoc" {
+                return .allow
+            }
+            if target.isFileURL,
+               target.resolvingSymlinksInPath().standardizedFileURL.path == allowedBasePath {
+                return .allow
+            }
+            return .cancel
+        }
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator(allowedBaseDir: url.deletingLastPathComponent())
+    }
     
     public func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
@@ -563,6 +714,7 @@ public struct WebMWebViewRepresentable: UIViewRepresentable {
         config.defaultWebpagePreferences = pagePrefs
         
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.backgroundColor = .black
@@ -574,8 +726,16 @@ public struct WebMWebViewRepresentable: UIViewRepresentable {
     }
     
     public func updateUIView(_ uiView: WKWebView, context: Context) {}
+
+    public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+    }
     
     private func loadVideo(in webView: WKWebView) {
+        guard url.isFileURL else {
+            webView.loadHTMLString("<!DOCTYPE html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none';\"></head><body style=\"background:#000\"></body></html>", baseURL: URL(string: "about:blank"))
+            return
+        }
         let parentDir = url.deletingLastPathComponent()
         let rawName = url.lastPathComponent
         let encodedPath = rawName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? rawName
@@ -589,6 +749,8 @@ public struct WebMWebViewRepresentable: UIViewRepresentable {
         <!DOCTYPE html>
         <html>
         <head>
+        <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; media-src 'self' file:; style-src 'unsafe-inline';">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
         <style>
           * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -636,6 +798,300 @@ public struct AVPlayerViewControllerRepresentable: UIViewControllerRepresentable
         if uiViewController.player !== player {
             uiViewController.player = player
         }
+    }
+}
+
+private struct QuickLookMarkdownPreviewView: View {
+    let url: URL
+    private static let maxRenderedMarkdownBytes = 1_048_576 // 1 MB safety cap
+
+    @State private var markdownText: String? = nil
+    @State private var fallbackToQuickLook: Bool = false
+    @State private var isLoading: Bool = true
+
+    var body: some View {
+        Group {
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if fallbackToQuickLook {
+                QuickLookControllerRepresentable(url: url)
+                    .ignoresSafeArea(edges: .bottom)
+            } else if let text = markdownText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ScrollView(.vertical, showsIndicators: true) {
+                    MarkdownContentView(content: text)
+                        .environment(\.markdownAllowLazyBlockStack, true)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 32))
+                        .foregroundColor(.secondary)
+                    Text("文档内容为空")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: url) {
+            isLoading = true
+            fallbackToQuickLook = false
+            markdownText = nil
+            guard url.isFileURL else {
+                fallbackToQuickLook = true
+                isLoading = false
+                return
+            }
+            let targetURL = url
+            let isLatexFile = LaTeXDocumentConverter.isLatexDocumentPath(targetURL.path)
+            let maxBytes = Self.maxRenderedMarkdownBytes
+            let loaded: String? = await Task.detached(priority: .userInitiated) {
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: targetURL.path),
+                   let size = attrs[.size] as? NSNumber,
+                   size.intValue > maxBytes {
+                    return nil
+                }
+                let raw: String?
+                if let utf8 = try? String(contentsOf: targetURL, encoding: .utf8) {
+                    raw = utf8
+                } else {
+                    var usedEnc: String.Encoding = .utf8
+                    raw = try? String(contentsOf: targetURL, usedEncoding: &usedEnc)
+                }
+                guard let text = raw else { return nil }
+                return isLatexFile ? LaTeXDocumentConverter.toMarkdown(text) : text
+            }.value
+            if let loaded {
+                markdownText = loaded
+            } else {
+                fallbackToQuickLook = true
+            }
+            isLoading = false
+        }
+    }
+}
+
+/// Native selectable monospace preview for plain-text configuration/profile files
+/// (`.conf`, `.cfg`, `.ini`, `.yaml`, `.yml`, `.toml`, `.xml`, `.ovpn`, etc.) that iOS QuickLook
+/// cannot render natively. Falls back cleanly to `QuickLookUnsupportedFileView` for binary payloads.
+private struct QuickLookPlainTextPreviewView: View {
+    let url: URL
+    let title: String
+    let onSaveToFiles: () -> Void
+    let onShare: () -> Void
+
+    private static let maxPreviewBytes = 512 * 1024 // 512 KB render cap; Save/Share exports full file
+
+    @State private var textContent: String? = nil
+    @State private var wasTruncated: Bool = false
+    @State private var isBinaryFallback: Bool = false
+    @State private var isLoading: Bool = true
+
+    private var truncatedCaption: String {
+        switch AppUILanguage.current {
+        case .zhHans:
+            return "文件较大，仅展示前 512 KB 预览；存储到“文件”或分享将导出完整原文件。"
+        case .zhHant:
+            return "檔案較大，僅顯示前 512 KB 預覽；儲存到「檔案」或分享將匯出完整原檔。"
+        case .ja:
+            return "ファイルが大きいため先頭 512 KB のみ表示しています。保存・共有時は完全な元ファイルが出力されます。"
+        default:
+            return "Showing first 512 KB preview. Save to Files or Share exports the full original file."
+        }
+    }
+
+    var body: some View {
+        Group {
+            if isLoading {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isBinaryFallback {
+                QuickLookUnsupportedFileView(
+                    url: url,
+                    title: title,
+                    onSaveToFiles: onSaveToFiles,
+                    onShare: onShare
+                )
+            } else if let text = textContent, !text.isEmpty {
+                ScrollView(.vertical, showsIndicators: true) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(text)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundColor(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if wasTruncated {
+                            Text(truncatedCaption)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .padding(.top, 4)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
+                }
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "doc.text")
+                        .font(.system(size: 32))
+                        .foregroundColor(.secondary)
+                    Text("文档内容为空")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: url) {
+            isLoading = true
+            isBinaryFallback = false
+            wasTruncated = false
+            textContent = nil
+            guard url.isFileURL else {
+                isBinaryFallback = true
+                isLoading = false
+                return
+            }
+            let targetURL = url
+            let cap = Self.maxPreviewBytes
+            let result: (text: String?, truncated: Bool, binary: Bool) = await Task.detached(priority: .userInitiated) {
+                guard let handle = try? FileHandle(forReadingFrom: targetURL) else {
+                    return (nil, false, true)
+                }
+                defer { try? handle.close() }
+                let fileSize = ((try? FileManager.default.attributesOfItem(atPath: targetURL.path))?[.size] as? Int64) ?? 0
+                let rawData: Data
+                do {
+                    rawData = try handle.read(upToCount: cap) ?? Data()
+                } catch {
+                    return (nil, false, true)
+                }
+                if rawData.isEmpty {
+                    return ("", false, false)
+                }
+                // Reject binary payloads (e.g. binary .plist) so they get the clear Save/Share fallback card.
+                if rawData.contains(0) {
+                    return (nil, false, true)
+                }
+                let truncated = fileSize > Int64(rawData.count)
+                if let utf8 = String(data: rawData, encoding: .utf8) {
+                    return (utf8, truncated, false)
+                }
+                // If truncated mid multi-byte UTF-8 sequence, trim up to 3 trailing bytes before decoding.
+                if truncated && rawData.count > 4 {
+                    for trim in 1...3 {
+                        if let utf8 = String(data: rawData.dropLast(trim), encoding: .utf8) {
+                            return (utf8, true, false)
+                        }
+                    }
+                }
+                if let utf16 = String(data: rawData, encoding: .utf16) {
+                    return (utf16, truncated, false)
+                }
+                if let latin1 = String(data: rawData, encoding: .isoLatin1) {
+                    return (latin1, truncated, false)
+                }
+                return (nil, false, true)
+            }.value
+            guard !Task.isCancelled else { return }
+            isBinaryFallback = result.binary
+            wasTruncated = result.truncated
+            textContent = result.text
+            isLoading = false
+        }
+    }
+}
+
+/// Clean native fallback view when iOS QuickLook cannot preview a downloaded file format.
+/// Provides prominent Share / Open-in-App and Save-to-Files actions instead of an empty QL placeholder.
+private struct QuickLookUnsupportedFileView: View {
+    let url: URL
+    let title: String
+    let onSaveToFiles: () -> Void
+    let onShare: () -> Void
+
+    private var formattedFileSize: String? {
+        guard url.isFileURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let bytes = attrs[.size] as? Int64,
+              bytes >= 0 else {
+            return nil
+        }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    private var unsupportedCaption: String {
+        switch AppUILanguage.current {
+        case .zhHans:
+            return "此格式暂不支持直接预览，可存储到“文件”或分享至其他应用打开。"
+        case .zhHant:
+            return "此格式暫不支援直接預覽，可儲存到「檔案」或分享至其他 App 開啟。"
+        case .ja:
+            return "この形式は直接プレビューに対応していません。「ファイル」に保存するか、共有して他のアプリで開いてください。"
+        default:
+            return "Preview isn't available for this format. Save to Files or share to open in another app."
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 16) {
+            ZStack {
+                Circle()
+                    .fill(Color.indigo.opacity(0.12))
+                    .frame(width: 72, height: 72)
+                Image(systemName: "doc.fill")
+                    .font(.system(size: 32, weight: .semibold))
+                    .foregroundColor(.indigo)
+            }
+
+            VStack(spacing: 6) {
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                if let sizeText = formattedFileSize {
+                    Text(sizeText)
+                        .font(.system(size: 13))
+                        .foregroundColor(.secondary)
+                }
+            }
+
+            Text(unsupportedCaption)
+                .font(.system(size: 13.5))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 12)
+
+            VStack(spacing: 10) {
+                Button(action: onShare) {
+                    Label(String(localized: "分享"), systemImage: "square.and.arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+
+                Button(action: onSaveToFiles) {
+                    Label(String(localized: "存储到“文件”"), systemImage: "square.and.arrow.down")
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                }
+                .buttonStyle(.bordered)
+                .tint(.primary)
+            }
+            .frame(maxWidth: 280)
+            .padding(.top, 8)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -708,6 +1164,11 @@ public final class QuickLookContainerViewController: UIViewController {
             qlController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
         qlController.didMove(toParent: self)
+    }
+
+    public override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        qlController.reloadData()
     }
 }
 
@@ -840,11 +1301,15 @@ public final class HighResolutionImageViewController: UIViewController, UIScroll
     
     private func normalizeOrientation(_ image: UIImage) -> UIImage {
         if image.imageOrientation == .up { return image }
-        UIGraphicsBeginImageContextWithOptions(image.size, false, image.scale)
-        image.draw(in: CGRect(origin: .zero, size: image.size))
-        let normalized = UIGraphicsGetImageFromCurrentImageContext() ?? image
-        UIGraphicsEndImageContext()
-        return normalized
+        return autoreleasepool {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = image.scale
+            format.opaque = false
+            let renderer = UIGraphicsImageRenderer(size: image.size, format: format)
+            return renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: image.size))
+            }
+        }
     }
     
     private func generateSlices(for image: UIImage) -> [ImageSlice] {
@@ -995,9 +1460,9 @@ public struct HTMLPreviewSheet: View {
     public let url: URL
     public let title: String
     public let onDismiss: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isShowingDocumentPicker: Bool = false
     @State private var toastSuccessMessage: String? = nil
-    @State private var findTrigger: Int = 0
     
     public init(url: URL, title: String = "", onDismiss: @escaping () -> Void) {
         self.url = url
@@ -1008,7 +1473,7 @@ public struct HTMLPreviewSheet: View {
     
     public var body: some View {
         NavigationStack {
-            HTMLWebViewRepresentable(url: url, findTrigger: findTrigger)
+            HTMLWebViewRepresentable(url: url, isDark: colorScheme == .dark)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
@@ -1023,15 +1488,7 @@ public struct HTMLPreviewSheet: View {
                         }
                         .accessibilityLabel("存储到“文件”")
                     }
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            findTrigger &+= 1
-                        } label: {
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 15, weight: .semibold))
-                        }
-                        .accessibilityLabel("页内查找")
-
+                    ToolbarItem(placement: .topBarTrailing) {
                         ShareLink(item: url, preview: SharePreview(title)) {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 16, weight: .semibold))
@@ -1123,12 +1580,517 @@ public struct DocumentExporterRepresentable: UIViewControllerRepresentable {
 }
 
 
+// MARK: - Native Clipboard & JS Dialog Bridge for WKWebView HTML Previews / Embeds
+
+/// Weak proxy so `WKUserContentController.add(_:name:)` never retains a SwiftUI Coordinator.
+final class WeakWKScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
+    }
+}
+
+/// Bridges `navigator.clipboard.writeText`, `navigator.clipboard.write`, `document.execCommand('copy')`,
+/// and native `alert`/`confirm`/`prompt` dialogs inside sandboxed `about:blank` WKWebViews.
+/// Enforces userActivation + native recent-touch gating for clipboard writes, explicit dialog attribution,
+/// rate limiting, and guaranteed one-shot completionHandler delivery to prevent WebKit crashes.
+enum MGYWebViewClipboardBridge {
+    static let handlerName = "mgyClipboard"
+    private static let maxTextLength = 1_048_576
+    private static let maxWritesPerWindow = 8
+    private static let rateLimitWindowSeconds: CFAbsoluteTime = 2.0
+    private static let userTouchWindowSeconds: CFAbsoluteTime = 2.5
+    private static let maxDialogsPerWindow = 3
+    private static let dialogRateLimitWindowSeconds: CFAbsoluteTime = 5.0
+
+    @MainActor private static var recentWriteTimestamps: [CFAbsoluteTime] = []
+    @MainActor private static var recentDialogTimestamps: [CFAbsoluteTime] = []
+    @MainActor private static var lastUserTouchByWebView: [ObjectIdentifier: CFAbsoluteTime] = [:]
+    @MainActor private static var lastCopiedText: String?
+    @MainActor private static var lastCopiedAt: CFAbsoluteTime = 0
+
+    /// Non-interfering touch tracker that records the latest real user touch inside a WKWebView
+    /// so background timers / page-load scripts cannot silently overwrite UIPasteboard.
+    private final class TouchTrackerGestureRecognizer: UIGestureRecognizer, UIGestureRecognizerDelegate {
+        private weak var trackedWebView: WKWebView?
+
+        init(webView: WKWebView) {
+            self.trackedWebView = webView
+            super.init(target: nil, action: nil)
+            cancelsTouchesInView = false
+            delaysTouchesBegan = false
+            delaysTouchesEnded = false
+            delegate = self
+        }
+
+        override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+            super.touchesBegan(touches, with: event)
+            if let wv = trackedWebView {
+                MGYWebViewClipboardBridge.recordUserTouch(on: wv)
+            }
+            state = .failed
+        }
+
+        override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) {
+            super.pressesBegan(presses, with: event)
+            if !presses.isEmpty, let wv = trackedWebView {
+                MGYWebViewClipboardBridge.recordUserTouch(on: wv)
+            }
+            state = .failed
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    @MainActor
+    static func installUserInteractionTracker(on webView: WKWebView) {
+        let alreadyInstalled = (webView.gestureRecognizers ?? []).contains { $0 is TouchTrackerGestureRecognizer }
+        if !alreadyInstalled {
+            webView.addGestureRecognizer(TouchTrackerGestureRecognizer(webView: webView))
+        }
+    }
+
+    @MainActor
+    static func removeUserInteractionTracker(from webView: WKWebView) {
+        lastUserTouchByWebView.removeValue(forKey: ObjectIdentifier(webView))
+    }
+
+    @MainActor
+    static func recordUserTouch(on webView: WKWebView) {
+        lastUserTouchByWebView[ObjectIdentifier(webView)] = CFAbsoluteTimeGetCurrent()
+    }
+
+    @MainActor
+    static func hasRecentUserTouch(on webView: WKWebView?) -> Bool {
+        guard let webView else { return false }
+        guard let lastTouch = lastUserTouchByWebView[ObjectIdentifier(webView)] else { return false }
+        return (CFAbsoluteTimeGetCurrent() - lastTouch) <= userTouchWindowSeconds
+    }
+
+    /// Ensures WebKit's WKUIDelegate completionHandler is ALWAYS invoked exactly once even if
+    /// the presenting sheet dismisses while an alert is visible (preventing NSInternalInconsistencyException).
+    private final class OneShotCompletion<Value> {
+        private var handler: ((Value) -> Void)?
+        private let fallback: Value
+
+        init(_ handler: @escaping (Value) -> Void, fallback: Value) {
+            self.handler = handler
+            self.fallback = fallback
+        }
+
+        func resolve(_ value: Value) {
+            guard let cb = handler else { return }
+            handler = nil
+            cb(value)
+        }
+
+        deinit {
+            if let cb = handler {
+                handler = nil
+                cb(fallback)
+            }
+        }
+    }
+
+    static let bridgeJavaScript = """
+    (function() {
+      if (window.__MGY_NATIVE_CLIPBOARD_BRIDGE__) return;
+      window.__MGY_NATIVE_CLIPBOARD_BRIDGE__ = true;
+
+      function hasUserGesture() {
+        try {
+          if (window.navigator && window.navigator.userActivation) {
+            return !!window.navigator.userActivation.isActive;
+          }
+        } catch (_) {}
+        return true;
+      }
+
+      function postNativeCopy(rawText) {
+        var text = String(rawText == null ? '' : rawText);
+        if (!text) return false;
+        if (!hasUserGesture()) return false;
+        try {
+          var handlers = window.webkit && window.webkit.messageHandlers;
+          if (handlers && handlers.mgyClipboard && typeof handlers.mgyClipboard.postMessage === 'function') {
+            handlers.mgyClipboard.postMessage({ text: text });
+            return true;
+          }
+        } catch (_) {}
+        return false;
+      }
+
+      function bridgeWriteText(rawText) {
+        var text = String(rawText == null ? '' : rawText);
+        if (!text) {
+          return Promise.reject(new Error('Empty clipboard payload'));
+        }
+        if (postNativeCopy(text)) {
+          return Promise.resolve();
+        }
+        return Promise.reject(new Error('Native clipboard bridge unavailable'));
+      }
+
+      function bridgeWrite(items) {
+        if (Array.isArray(items) && items.length > 0 && items[0] && typeof items[0].getType === 'function') {
+          return items[0].getType('text/plain')
+            .then(function(blob) { return blob.text(); })
+            .then(function(txt) { return bridgeWriteText(txt); });
+        }
+        return Promise.reject(new Error('ClipboardItem write unavailable'));
+      }
+
+      try {
+        var nav = window.navigator;
+        if (nav) {
+          var origClipboard = null;
+          try { origClipboard = nav.clipboard || null; } catch (_) {}
+          var installed = false;
+          if (origClipboard) {
+            try {
+              Object.defineProperty(origClipboard, 'writeText', { configurable: true, writable: true, value: bridgeWriteText });
+              Object.defineProperty(origClipboard, 'write', { configurable: true, writable: true, value: bridgeWrite });
+              installed = true;
+            } catch (_) {}
+            if (!installed && typeof Clipboard !== 'undefined' && Clipboard.prototype) {
+              try {
+                Object.defineProperty(Clipboard.prototype, 'writeText', { configurable: true, writable: true, value: bridgeWriteText });
+                Object.defineProperty(Clipboard.prototype, 'write', { configurable: true, writable: true, value: bridgeWrite });
+                installed = true;
+              } catch (_) {}
+            }
+          }
+          if (!installed) {
+            var shim = { writeText: bridgeWriteText, write: bridgeWrite };
+            try {
+              Object.defineProperty(nav, 'clipboard', { configurable: true, get: function() { return shim; } });
+              installed = true;
+            } catch (_) {}
+            if (!installed && typeof Navigator !== 'undefined' && Navigator.prototype) {
+              try {
+                Object.defineProperty(Navigator.prototype, 'clipboard', { configurable: true, get: function() { return shim; } });
+              } catch (_) {}
+            }
+          }
+        }
+      } catch (_) {}
+
+      try {
+        var origExecCommand = typeof document.execCommand === 'function' ? document.execCommand.bind(document) : null;
+        if (origExecCommand) {
+          document.execCommand = function(commandId, showUI, value) {
+            if (String(commandId || '').toLowerCase() === 'copy') {
+              var selected = '';
+              try {
+                var el = document.activeElement;
+                if (el && (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') && typeof el.value === 'string') {
+                  var start = typeof el.selectionStart === 'number' ? el.selectionStart : 0;
+                  var end = typeof el.selectionEnd === 'number' ? el.selectionEnd : el.value.length;
+                  selected = end > start ? el.value.slice(start, end) : el.value;
+                }
+                if (!selected && window.getSelection) {
+                  selected = String(window.getSelection() || '');
+                }
+              } catch (_) {}
+              if (selected && postNativeCopy(selected)) {
+                return true;
+              }
+            }
+            return origExecCommand(commandId, showUI, value);
+          };
+        }
+      } catch (_) {}
+    })();
+    """
+
+    static func makeUserScript() -> WKUserScript {
+        WKUserScript(
+            source: bridgeJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        )
+    }
+
+    static func handleScriptMessage(_ message: WKScriptMessage) {
+        guard message.name == handlerName, message.frameInfo.isMainFrame else { return }
+        let scheme = message.frameInfo.request.url?.scheme?.lowercased() ?? ""
+        guard scheme.isEmpty || scheme == "about" || scheme == "file" else { return }
+        let text: String?
+        if let dict = message.body as? [String: Any], let value = dict["text"] as? String {
+            text = value
+        } else if let raw = message.body as? String {
+            text = raw
+        } else {
+            text = nil
+        }
+        guard let payload = text, !payload.isEmpty, payload.count <= maxTextLength else { return }
+        weak let sourceWebView = message.webView
+        Task { @MainActor in
+            guard hasRecentUserTouch(on: sourceWebView) else { return }
+            copyTextToPasteboard(payload)
+        }
+    }
+
+    @MainActor
+    static func copyTextToPasteboard(_ text: String) {
+        let now = CFAbsoluteTimeGetCurrent()
+        recentWriteTimestamps.removeAll { now - $0 > rateLimitWindowSeconds }
+        guard recentWriteTimestamps.count < maxWritesPerWindow else { return }
+        recentWriteTimestamps.append(now)
+
+        UIPasteboard.general.string = text
+        let isDuplicateFeedback = (lastCopiedText == text && (now - lastCopiedAt) < 0.4)
+        lastCopiedText = text
+        lastCopiedAt = now
+        if !isDuplicateFeedback {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            CopiedHUD.show(String(localized: "已复制"))
+        }
+    }
+
+    @MainActor
+    private static func topPresenter(for webView: WKWebView) -> UIViewController? {
+        let rootVC = webView.window?.rootViewController
+            ?? UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .flatMap({ $0.windows })
+                .first(where: { $0.isKeyWindow })?.rootViewController
+        guard var top = rootVC else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
+    }
+
+    @MainActor
+    private static func allowDialogPresentation() -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        recentDialogTimestamps.removeAll { now - $0 > dialogRateLimitWindowSeconds }
+        guard recentDialogTimestamps.count < maxDialogsPerWindow else { return false }
+        recentDialogTimestamps.append(now)
+        return true
+    }
+
+    @MainActor
+    private static func safePresenter(for webView: WKWebView) -> UIViewController? {
+        guard webView.window != nil else { return nil }
+        guard let presenter = topPresenter(for: webView) else { return nil }
+        guard presenter.presentedViewController == nil,
+              !presenter.isBeingPresented,
+              !presenter.isBeingDismissed else {
+            return nil
+        }
+        return presenter
+    }
+
+    @MainActor
+    static func presentAlert(from webView: WKWebView, message: String, completionHandler: @escaping () -> Void) {
+        let once = OneShotCompletion(completionHandler, fallback: ())
+        guard allowDialogPresentation(), let presenter = safePresenter(for: webView) else {
+            once.resolve(())
+            return
+        }
+        let alert = UIAlertController(title: String(localized: "网页内容提示"), message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "确定"), style: .default) { _ in
+            once.resolve(())
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    @MainActor
+    static func presentConfirm(from webView: WKWebView, message: String, completionHandler: @escaping (Bool) -> Void) {
+        let once = OneShotCompletion(completionHandler, fallback: false)
+        guard allowDialogPresentation(), let presenter = safePresenter(for: webView) else {
+            once.resolve(false)
+            return
+        }
+        let alert = UIAlertController(title: String(localized: "网页内容提示"), message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel) { _ in
+            once.resolve(false)
+        })
+        alert.addAction(UIAlertAction(title: String(localized: "确定"), style: .default) { _ in
+            once.resolve(true)
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    @MainActor
+    static func presentPrompt(
+        from webView: WKWebView,
+        prompt: String,
+        defaultText: String?,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let once = OneShotCompletion(completionHandler, fallback: nil)
+        guard allowDialogPresentation(), let presenter = safePresenter(for: webView) else {
+            once.resolve(nil)
+            return
+        }
+        let alert = UIAlertController(title: String(localized: "网页内容提示"), message: prompt, preferredStyle: .alert)
+        alert.addTextField { field in
+            field.text = defaultText
+        }
+        alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel) { _ in
+            once.resolve(nil)
+        })
+        alert.addAction(UIAlertAction(title: String(localized: "确定"), style: .default) { _ in
+            once.resolve(alert.textFields?.first?.text ?? "")
+        })
+        presenter.present(alert, animated: true)
+    }
+
+    /// Presents an external HTTP(S) link in an in-app SFSafariViewController so untrusted HTML
+    /// cannot silently trigger arbitrary Universal Links to external apps.
+    @MainActor
+    @discardableResult
+    static func presentSafariLink(from webView: WKWebView, url: URL) -> Bool {
+        let safeURL = MarkdownContentView.canonicalWebURL(url)
+        guard let scheme = safeURL.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = safeURL.host, !host.isEmpty else {
+            return false
+        }
+        guard allowDialogPresentation(), let presenter = safePresenter(for: webView) else {
+            return false
+        }
+        let configuration = SFSafariViewController.Configuration()
+        configuration.entersReaderIfAvailable = false
+        configuration.barCollapsingEnabled = true
+        let safariVC = SFSafariViewController(url: safeURL, configuration: configuration)
+        safariVC.preferredControlTintColor = UIColor.systemIndigo
+        safariVC.dismissButtonStyle = .done
+        presenter.present(safariVC, animated: true)
+        return true
+    }
+
+    /// Presents an on-demand native confirmation alert showing the exact prompt text before an
+    /// embedded widget is allowed to dispatch a chat message to the active conversation.
+    @MainActor
+    static func presentSendMessageConfirmation(
+        from webView: WKWebView,
+        messageText: String,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let once = OneShotCompletion(completionHandler, fallback: false)
+        guard allowDialogPresentation(), let presenter = safePresenter(for: webView) else {
+            once.resolve(false)
+            return
+        }
+        let trimmed = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preview: String
+        if trimmed.count > 400 {
+            preview = String(trimmed.prefix(400)) + "… (\(trimmed.count))"
+        } else {
+            preview = trimmed
+        }
+        let title = "\(String(localized: "网页内容提示")) · \(String(localized: "发送消息"))"
+        let alert = UIAlertController(title: title, message: preview, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "取消"), style: .cancel) { _ in
+            once.resolve(false)
+        })
+        alert.addAction(UIAlertAction(title: String(localized: "发送"), style: .default) { _ in
+            once.resolve(true)
+        })
+        presenter.present(alert, animated: true)
+    }
+}
+
 public struct HTMLWebViewRepresentable: UIViewRepresentable {
     public let url: URL
-    public var findTrigger: Int = 0
+    public var isDark: Bool = false
 
-    public final class Coordinator {
-        var lastFindTrigger: Int = 0
+    public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+        var lastURL: URL?
+        var lastIsDark: Bool = false
+        var isGenerativeUI: Bool = false
+        var loadGeneration: UInt64 = 0
+        var loadTask: Task<Void, Never>?
+
+        public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            MGYWebViewClipboardBridge.handleScriptMessage(message)
+        }
+
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard let targetURL = navigationAction.request.url else {
+                return .cancel
+            }
+            let lowerAbsolute = targetURL.absoluteString.lowercased()
+            let scheme = targetURL.scheme?.lowercased() ?? ""
+            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if lowerAbsolute == "about:blank" || lowerAbsolute == "about:srcdoc" {
+                return .allow
+            }
+            // Documents are always loaded via loadHTMLString(..., baseURL: about:blank) with strict CSP.
+            // Never permit direct file:// navigation, which would reload raw HTML from disk without CSP.
+            if scheme == "file" || targetURL.isFileURL {
+                return .cancel
+            }
+            if isMainFrame {
+                if navigationAction.navigationType == .linkActivated,
+                   (scheme == "http" || scheme == "https") {
+                    await MainActor.run {
+                        if MGYWebViewClipboardBridge.hasRecentUserTouch(on: webView) {
+                            _ = MGYWebViewClipboardBridge.presentSafariLink(from: webView, url: targetURL)
+                        }
+                    }
+                }
+                return .cancel
+            }
+            // Subframe lock: deny all external http/https subframes; allow only inline data:/blob: frames.
+            if scheme == "data" || scheme == "blob" {
+                return .allow
+            }
+            return .cancel
+        }
+
+        @MainActor
+        public func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor () -> Void
+        ) {
+            MGYWebViewClipboardBridge.presentAlert(from: webView, message: message, completionHandler: completionHandler)
+        }
+
+        @MainActor
+        public func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor (Bool) -> Void
+        ) {
+            MGYWebViewClipboardBridge.presentConfirm(from: webView, message: message, completionHandler: completionHandler)
+        }
+
+        @MainActor
+        public func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping @MainActor (String?) -> Void
+        ) {
+            MGYWebViewClipboardBridge.presentPrompt(
+                from: webView,
+                prompt: prompt,
+                defaultText: defaultText,
+                completionHandler: completionHandler
+            )
+        }
     }
 
     public func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1140,22 +2102,95 @@ public struct HTMLWebViewRepresentable: UIViewRepresentable {
         let prefs = WKWebpagePreferences()
         prefs.allowsContentJavaScript = true
         config.defaultWebpagePreferences = prefs
+        let controller = WKUserContentController()
+        controller.addUserScript(MGYWebViewClipboardBridge.makeUserScript())
+        controller.add(WeakWKScriptMessageHandler(delegate: context.coordinator), name: MGYWebViewClipboardBridge.handlerName)
+        config.userContentController = controller
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.allowsBackForwardNavigationGestures = false
-        webView.isFindInteractionEnabled = true
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
-        webView.loadFileURL(url, allowingReadAccessTo: url)
+        webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
+        MGYWebViewClipboardBridge.installUserInteractionTracker(on: webView)
+        loadDocument(into: webView, coordinator: context.coordinator)
         return webView
+    }
+
+    public static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.loadTask?.cancel()
+        coordinator.loadTask = nil
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: MGYWebViewClipboardBridge.handlerName)
+        MGYWebViewClipboardBridge.removeUserInteractionTracker(from: uiView)
+        uiView.navigationDelegate = nil
+        uiView.uiDelegate = nil
     }
     
     public func updateUIView(_ uiView: WKWebView, context: Context) {
-        if findTrigger != context.coordinator.lastFindTrigger {
-            context.coordinator.lastFindTrigger = findTrigger
-            DispatchQueue.main.async {
-                uiView.becomeFirstResponder()
-                uiView.findInteraction?.presentFindNavigator(showingReplace: false)
+        if context.coordinator.lastURL != url {
+            loadDocument(into: uiView, coordinator: context.coordinator)
+        } else if context.coordinator.lastIsDark != isDark {
+            context.coordinator.lastIsDark = isDark
+            if context.coordinator.isGenerativeUI {
+                applyWebViewBackground(uiView, isGenerativeUI: true, isDark: isDark)
+                let js = AntigravityHTMLThemeHelper.liveThemeUpdateJS(isDark: isDark, mode: .standalone)
+                uiView.evaluateJavaScript(js, completionHandler: nil)
             }
         }
+    }
+
+    nonisolated private static func readBoundedHTML(from url: URL, maxBytes: Int = 20 * 1024 * 1024) -> String? {
+        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize), fileSize > maxBytes {
+            return nil
+        }
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe), data.count <= maxBytes else {
+            return nil
+        }
+        if let utf8 = String(data: data, encoding: .utf8) {
+            return utf8
+        }
+        if let utf16 = String(data: data, encoding: .utf16) {
+            return utf16
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func loadDocument(into webView: WKWebView, coordinator: Coordinator) {
+        coordinator.lastURL = url
+        coordinator.lastIsDark = isDark
+        coordinator.loadTask?.cancel()
+        coordinator.loadGeneration &+= 1
+        let gen = coordinator.loadGeneration
+        let targetURL = url
+        let darkSnapshot = isDark
+
+        coordinator.loadTask = Task { @MainActor [weak webView, weak coordinator] in
+            let rawHTML = await Task.detached(priority: .userInitiated) {
+                Self.readBoundedHTML(from: targetURL)
+            }.value
+            guard let webView, let coordinator, !Task.isCancelled, coordinator.loadGeneration == gen else { return }
+            let currentIsDark = coordinator.lastIsDark
+            if let rawHTML {
+                let prepared = AntigravityHTMLThemeHelper.prepareStandaloneHTML(rawHTML, isDark: currentIsDark)
+                coordinator.isGenerativeUI = prepared.isGenerativeUI
+                applyWebViewBackground(webView, isGenerativeUI: prepared.isGenerativeUI, isDark: currentIsDark)
+                webView.loadHTMLString(prepared.html, baseURL: URL(string: "about:blank"))
+            } else {
+                _ = darkSnapshot
+                coordinator.isGenerativeUI = false
+                applyWebViewBackground(webView, isGenerativeUI: false, isDark: currentIsDark)
+                let emptyHTML = "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\(AntigravityHTMLThemeHelper.strictCSPMetaTag)</head><body></body></html>"
+                webView.loadHTMLString(emptyHTML, baseURL: URL(string: "about:blank"))
+            }
+        }
+    }
+
+    private func applyWebViewBackground(_ webView: WKWebView, isGenerativeUI: Bool, isDark: Bool) {
+        let bg: UIColor = isGenerativeUI
+            ? AntigravityHTMLThemeHelper.darkBackgroundUIColor(isDark: isDark)
+            : .white
+        webView.isOpaque = !isGenerativeUI
+        webView.backgroundColor = bg
+        webView.scrollView.backgroundColor = bg
     }
 }
 
@@ -1252,5 +2287,182 @@ public final class ImageActivityItemSource: NSObject, UIActivityItemSource {
             }
         }
         return metadata
+    }
+}
+
+// MARK: - Native URL Activity Item Sources (WeChat & Third-Party Share Extension Compatible)
+
+/// 直接返回原生 `NSURL` 的分享数据源。
+/// 避免 SwiftUI `ShareLink` 通过 `CoreTransferable` 将 `public.url` 封装成 `NSData`（bplist00）
+/// 导致微信等使用 `loadItem(forTypeIdentifier: "public.url")` 校验 `NSURL` 的分享扩展报错
+/// 「不支持的分享类型，无法分享到微信」。
+public final class URLActivityItemSource: NSObject, UIActivityItemSource {
+    public let url: URL
+    public let title: String?
+    public let subject: String?
+    private let iconThumbnail: UIImage?
+
+    public init(
+        url: URL,
+        title: String? = nil,
+        subject: String? = nil,
+        icon: UIImage? = nil
+    ) {
+        self.url = url
+        self.title = title
+        self.subject = subject
+        self.iconThumbnail = icon.map { Self.makeIconThumbnail($0) }
+        super.init()
+    }
+
+    public func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        return url
+    }
+
+    public func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        return url
+    }
+
+    public func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        subjectForActivityType activityType: UIActivity.ActivityType?
+    ) -> String {
+        return subject ?? title ?? ""
+    }
+
+    public func activityViewControllerLinkMetadata(_ activityViewController: UIActivityViewController) -> LPLinkMetadata? {
+        let metadata = LPLinkMetadata()
+        metadata.originalURL = url
+        metadata.url = url
+        if let title, !title.isEmpty {
+            metadata.title = title
+        }
+        if let iconThumbnail {
+            metadata.iconProvider = NSItemProvider(object: iconThumbnail)
+        }
+        return metadata
+    }
+
+    private static func makeIconThumbnail(_ image: UIImage, maxDimension: CGFloat = 128) -> UIImage {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return image }
+        let longest = max(size.width, size.height)
+        if longest <= maxDimension {
+            return image
+        }
+        let scale = maxDimension / longest
+        let targetSize = CGSize(width: round(size.width * scale), height: round(size.height * scale))
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+    }
+}
+
+/// 附带推荐文案的分享数据源：对微信/QQ/企业微信、拷贝、隔空投送、阅读列表返回 `nil`，
+/// 保证目标端收到单个纯净原生 `NSURL`（微信将自动抓取网页 OG 元数据展示卡片）；
+/// 对信息、邮件、备忘录、社交应用等仍保留推荐文案。
+public final class ShareMessageActivityItemSource: NSObject, UIActivityItemSource {
+    public let message: String
+
+    public init(message: String) {
+        self.message = message
+        super.init()
+    }
+
+    public func activityViewControllerPlaceholderItem(_ activityViewController: UIActivityViewController) -> Any {
+        return message
+    }
+
+    public func activityViewController(
+        _ activityViewController: UIActivityViewController,
+        itemForActivityType activityType: UIActivity.ActivityType?
+    ) -> Any? {
+        if let activityType {
+            let raw = activityType.rawValue.lowercased()
+            if raw.contains("tencent")
+                || raw.contains("xin")
+                || activityType == .copyToPasteboard
+                || activityType == .airDrop
+                || activityType == .addToReadingList {
+                return nil
+            }
+        }
+        return message
+    }
+}
+
+public enum NativeSharePresenter {
+    @MainActor
+    public static func shareURL(
+        _ url: URL,
+        title: String? = nil,
+        subject: String? = nil,
+        message: String? = nil,
+        icon: UIImage? = nil,
+        from presenter: UIViewController? = nil,
+        sourceView: UIView? = nil
+    ) {
+        guard let host = presenter ?? topViewController() else { return }
+        var items: [Any] = [
+            URLActivityItemSource(url: url, title: title, subject: subject, icon: icon)
+        ]
+        if let message, !message.isEmpty {
+            items.append(ShareMessageActivityItemSource(message: message))
+        }
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            let anchor = sourceView ?? host.view
+            popover.sourceView = anchor
+            popover.sourceRect = CGRect(
+                x: anchor?.bounds.midX ?? 0,
+                y: anchor?.bounds.midY ?? 0,
+                width: 0,
+                height: 0
+            )
+            popover.permittedArrowDirections = []
+        }
+        host.present(controller, animated: true)
+    }
+
+    @MainActor
+    public static func shareItems(
+        _ items: [Any],
+        from presenter: UIViewController? = nil,
+        sourceView: UIView? = nil
+    ) {
+        guard !items.isEmpty, let host = presenter ?? topViewController() else { return }
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let popover = controller.popoverPresentationController {
+            let anchor = sourceView ?? host.view
+            popover.sourceView = anchor
+            popover.sourceRect = CGRect(
+                x: anchor?.bounds.midX ?? 0,
+                y: anchor?.bounds.midY ?? 0,
+                width: 0,
+                height: 0
+            )
+            popover.permittedArrowDirections = []
+        }
+        host.present(controller, animated: true)
+    }
+
+    @MainActor
+    private static func topViewController() -> UIViewController? {
+        let scene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        var top = scene?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? scene?.windows.first?.rootViewController
+        while let presented = top?.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
     }
 }

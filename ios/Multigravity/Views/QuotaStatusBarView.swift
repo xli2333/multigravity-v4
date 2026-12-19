@@ -31,6 +31,7 @@ public struct QuotaStatusBarView: View {
     
     private var titleText: String {
         switch resolvedKind {
+        case .auto: return "Auto"
         case .gemini5h: return "Gemini · 5h"
         case .claude5h: return "Claude · 5h"
         case .geminiWeekly: return "Gemini"

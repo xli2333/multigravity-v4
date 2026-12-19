@@ -3,14 +3,22 @@ import SwiftUI
 // MARK: - Markdown Parser
 
 public enum MarkdownParser {
+    private nonisolated static let alertHeaderRegex = try? NSRegularExpression(
+        pattern: #"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*(.*))?$"#,
+        options: [.caseInsensitive]
+    )
+
     public static func parse(_ text: String) -> [MarkdownBlock] {
         parse(text, startBlockIdx: 0)
     }
 
     public static func parse(_ text: String, startBlockIdx: Int) -> [MarkdownBlock] {
         if text.isEmpty { return [] }
+        let normalized = text.contains("\r")
+            ? text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+            : text
         var blocks: [MarkdownBlock] = []
-        let lines = text.components(separatedBy: "\n")
+        let lines = normalized.components(separatedBy: "\n")
         var i = 0
         var blockIdx = startBlockIdx
         
@@ -70,7 +78,8 @@ public enum MarkdownParser {
             }
             
             // HTML <style>...</style> Block
-            if trimmed.lowercased().hasPrefix("<style") {
+            if Self.isStyleTagStart(trimmed) {
+                let startIndex = i
                 var styleLines: [String] = []
                 var endFound = false
                 while i < lines.count {
@@ -89,6 +98,7 @@ public enum MarkdownParser {
                     blockIdx += 1
                     continue
                 }
+                i = startIndex
             }
             
             // Fenced code block or Carousel
@@ -129,23 +139,73 @@ public enum MarkdownParser {
                 }
             }
             
+            // Single-line display math block: $$ ... $$ or \[ ... \]
+            if (trimmed.hasPrefix("$$") && trimmed.hasSuffix("$$") && trimmed.count > 4 && !trimmed.dropFirst(2).dropLast(2).contains("$$")) ||
+               (trimmed.hasPrefix(#"\["#) && trimmed.hasSuffix(#"\]"#) && trimmed.count > 4 && !trimmed.dropFirst(2).dropLast(2).contains(#"\]"#)) {
+                let inner = String(trimmed.dropFirst(2).dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    blocks.append(.mathBlock(id: "block-\(blockIdx)", latex: inner))
+                    blockIdx += 1
+                    i += 1
+                    continue
+                }
+            }
+            
             // Multi-line display math block: $$ ... $$ or \[ ... \]
             if (trimmed.hasPrefix("$$") && (trimmed == "$$" || !trimmed.dropFirst(2).contains("$$"))) ||
                (trimmed.hasPrefix(#"\["#) && !trimmed.dropFirst(2).contains(#"\]"#)) {
+                let openToken = trimmed.hasPrefix("$$") ? "$$" : #"\["#
                 let closeToken = trimmed.hasPrefix("$$") ? "$$" : #"\]"#
                 var mathLines: [String] = [line]
+                var trailingAfterClose = ""
                 i += 1
                 while i < lines.count {
                     let curLine = lines[i]
-                    mathLines.append(curLine)
                     i += 1
-                    if curLine.trimmingCharacters(in: .whitespaces).contains(closeToken) {
+                    if let closeRange = findUnescapedToken(closeToken, in: curLine) {
+                        let beforeClose = String(curLine[..<closeRange.lowerBound])
+                        let afterClose = String(curLine[closeRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+                        mathLines.append(beforeClose + closeToken)
+                        trailingAfterClose = afterClose
                         break
                     }
+                    mathLines.append(curLine)
                 }
-                let mathText = mathLines.joined(separator: "\n")
-                blocks.append(.paragraph(id: "block-\(blockIdx)", text: mathText))
-                blockIdx += 1
+                var inner = mathLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if inner.hasPrefix(openToken) {
+                    inner = String(inner.dropFirst(openToken.count))
+                }
+                if inner.hasSuffix(closeToken) {
+                    inner = String(inner.dropLast(closeToken.count))
+                }
+                inner = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    blocks.append(.mathBlock(id: "block-\(blockIdx)", latex: inner))
+                    blockIdx += 1
+                }
+                if !trailingAfterClose.isEmpty {
+                    let trailingBlocks = splitParagraphIntoBlocks(text: trailingAfterClose, blockIdx: &blockIdx)
+                    blocks.append(contentsOf: trailingBlocks)
+                }
+                continue
+            }
+
+            // Bare top-level LaTeX math environment (\begin{equation}, \begin{align}, etc.)
+            if let bareMathEnv = LaTeXDocumentConverter.matchTopLevelMathEnvOpen(trimmed) {
+                var depth = LaTeXDocumentConverter.countMathEnvDelta(in: line, envName: bareMathEnv)
+                var envLines: [String] = [line]
+                i += 1
+                while i < lines.count && depth > 0 {
+                    let curLine = lines[i]
+                    envLines.append(curLine)
+                    depth += LaTeXDocumentConverter.countMathEnvDelta(in: curLine, envName: bareMathEnv)
+                    i += 1
+                }
+                let rawEnv = envLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !rawEnv.isEmpty {
+                    blocks.append(.mathBlock(id: "block-\(blockIdx)", latex: rawEnv))
+                    blockIdx += 1
+                }
                 continue
             }
             
@@ -176,6 +236,7 @@ public enum MarkdownParser {
             let isOuterPipeTable = trimmed.hasPrefix("|") && trimmed.hasSuffix("|") && trimmed.contains("|")
             let isPipeLessTable = !isOuterPipeTable && trimmed.contains("|") && (i + 1 < lines.count) && isTableSeparatorLine(lines[i + 1])
             if isOuterPipeTable || isPipeLessTable {
+                let startIndex = i
                 var tableLines: [String] = []
                 while i < lines.count {
                     let tLine = lines[i].trimmingCharacters(in: .whitespaces)
@@ -239,15 +300,20 @@ public enum MarkdownParser {
                     blockIdx += 1
                     continue
                 }
+                i = startIndex
             }
             
             // Bullet or list (- , * , + , • )
             if isBulletListItem(trimmed) {
-                var listItems: [String] = []
+                var listItems: [(text: String, indent: Int)] = []
                 while i < lines.count {
-                    let lLine = lines[i].trimmingCharacters(in: .whitespaces)
+                    let rawLine = lines[i]
+                    let lLine = rawLine.trimmingCharacters(in: .whitespaces)
                     if isBulletListItem(lLine) {
-                        listItems.append(String(lLine.dropFirst(2)).trimmingCharacters(in: .whitespaces))
+                        listItems.append((
+                            text: String(lLine.dropFirst(2)).trimmingCharacters(in: .whitespaces),
+                            indent: bulletIndentLevel(of: rawLine)
+                        ))
                         i += 1
                     } else {
                         break
@@ -298,6 +364,14 @@ public enum MarkdownParser {
                 i += 1
                 continue
             }
+
+            // Standalone automation card line: <automation-card sidecar-id="..."></automation-card>
+            if let sidecarId = parseStandaloneAutomationCard(trimmed) {
+                blocks.append(.automationCard(id: "block-\(blockIdx)", sidecarId: sidecarId))
+                blockIdx += 1
+                i += 1
+                continue
+            }
             
             // Blockquote & GitHub Alert (> [!NOTE], > [!TIP], > ...)
             if trimmed.hasPrefix(">") {
@@ -320,8 +394,7 @@ public enum MarkdownParser {
                 
                 if !quoteLines.isEmpty {
                     let firstLine = quoteLines[0].trimmingCharacters(in: .whitespaces)
-                    let alertPattern = #"^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s*(.*))?$"#
-                    if let regex = try? NSRegularExpression(pattern: alertPattern, options: [.caseInsensitive]),
+                    if let regex = Self.alertHeaderRegex,
                        let match = regex.firstMatch(in: firstLine, options: [], range: NSRange(location: 0, length: (firstLine as NSString).length)) {
                         let nsFirstLine = firstLine as NSString
                         let tag = nsFirstLine.substring(with: match.range(at: 1)).lowercased()
@@ -362,14 +435,34 @@ public enum MarkdownParser {
             
             // Paragraph
             var paraLines: [String] = [line]
+            var openMathClose = Self.updateOpenDisplayMathToken(in: line, currentCloseToken: nil)
+            if let closeTok = openMathClose, !Self.hasClosingMathTokenAhead(lines: lines, from: i + 1, closeToken: closeTok) {
+                openMathClose = nil
+            }
             i += 1
             while i < lines.count {
                 let nextLine = lines[i]
                 let nTrimmed = nextLine.trimmingCharacters(in: .whitespaces)
-                if nTrimmed.isEmpty || nTrimmed.hasPrefix(">") || nTrimmed.hasPrefix("```") || nTrimmed.hasPrefix("~~~") || nTrimmed.hasPrefix("$$") || nTrimmed.hasPrefix(#"\["#) || nTrimmed.hasPrefix("#") || nTrimmed == "---" || nTrimmed == "***" || nTrimmed == "___" || (nTrimmed.hasPrefix("|") && nTrimmed.hasSuffix("|")) || (nTrimmed.contains("|") && (i + 1 < lines.count) && isTableSeparatorLine(lines[i + 1])) || isBulletListItem(nTrimmed) || parseOrderedListItem(nTrimmed) != nil || parseStandaloneImage(nTrimmed) != nil || parseStandaloneAgentEmbed(nTrimmed) != nil {
+                if let closeTok = openMathClose {
+                    if nTrimmed.hasPrefix("```") || nTrimmed.hasPrefix("~~~") {
+                        break
+                    }
+                    paraLines.append(nextLine)
+                    openMathClose = Self.updateOpenDisplayMathToken(in: nextLine, currentCloseToken: closeTok)
+                    if let stillOpen = openMathClose, !Self.hasClosingMathTokenAhead(lines: lines, from: i + 1, closeToken: stillOpen) {
+                        openMathClose = nil
+                    }
+                    i += 1
+                    continue
+                }
+                if nTrimmed.isEmpty || nTrimmed.hasPrefix(">") || nTrimmed.hasPrefix("```") || nTrimmed.hasPrefix("~~~") || nTrimmed.hasPrefix("$$") || nTrimmed.hasPrefix(#"\["#) || LaTeXDocumentConverter.matchTopLevelMathEnvOpen(nTrimmed) != nil || nTrimmed.hasPrefix("#") || nTrimmed == "---" || nTrimmed == "***" || nTrimmed == "___" || (nTrimmed.hasPrefix("|") && nTrimmed.hasSuffix("|")) || (nTrimmed.contains("|") && (i + 1 < lines.count) && isTableSeparatorLine(lines[i + 1])) || isBulletListItem(nTrimmed) || parseOrderedListItem(nTrimmed) != nil || parseStandaloneImage(nTrimmed) != nil || parseStandaloneAgentEmbed(nTrimmed) != nil || parseStandalonePluginCard(nTrimmed) != nil || parseStandaloneAutomationCard(nTrimmed) != nil {
                     break
                 }
                 paraLines.append(nextLine)
+                openMathClose = Self.updateOpenDisplayMathToken(in: nextLine, currentCloseToken: nil)
+                if let closeTok = openMathClose, !Self.hasClosingMathTokenAhead(lines: lines, from: i + 1, closeToken: closeTok) {
+                    openMathClose = nil
+                }
                 i += 1
             }
             let paraText = paraLines.joined(separator: "\n")
@@ -381,91 +474,24 @@ public enum MarkdownParser {
     }
     
     // MARK: - Image syntax
-    
-    /// `[![alt](thumb)](orig)` — linked thumbnail; capture alt, thumb, original.
-    private static let linkedImageRegex = try? NSRegularExpression(
-        pattern: #"\[!\[(.*?)\]\(([^\s\)]+)(?:\s+"[^"]*")?\)\]\(([^\s\)]+)(?:\s+"[^"]*")?\)"#
-    )
-    
-    /// `![alt](url)` — standard markdown image.
-    private static let markdownImageRegex = try? NSRegularExpression(
-        pattern: #"!\[(.*?)\]\(([^\s\)]+)(?:\s+"[^"]*")?\)"#
-    )
-    
-    /// `MEDIA:/path/to/file.png` (optionally preceded by whitespace or `<br>`).
-    private static let mediaPrefixRegex = try? NSRegularExpression(
-        pattern: #"(?:^|\s|<br\s*/?>)MEDIA:\s*([^\s)<>"'`]+)"#,
-        options: [.caseInsensitive]
-    )
-    
+
     private static let wrappingURLChars = CharacterSet(charactersIn: "`\"'()[]<>")
-    
+
     private static func cleanImageURL(_ raw: String) -> String {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: wrappingURLChars)
     }
-    
-    private static func filenameAlt(for url: String) -> String {
-        let trimmed = cleanImageURL(url)
-        if let parsed = URL(string: trimmed), !parsed.lastPathComponent.isEmpty {
-            return parsed.lastPathComponent
-        }
-        return (trimmed as NSString).lastPathComponent
-    }
-    
+
     private static func codeSpanIndexSet(in text: String) -> IndexSet {
         MarkdownContentView.codeSpanIndexSet(in: text)
     }
-    
+
     static func findImages(in text: String) -> [(alt: String, url: String, range: NSRange)] {
         guard !text.isEmpty else { return [] }
-        let ns = text as NSString
-        let full = NSRange(location: 0, length: ns.length)
         let codeSpans = text.contains("`") ? codeSpanIndexSet(in: text) : IndexSet()
-        var occupied = IndexSet()
-        var results: [(alt: String, url: String, range: NSRange)] = []
-        
-        func overlapsCode(_ range: NSRange) -> Bool {
-            guard range.length > 0 else { return false }
-            return !codeSpans.intersection(IndexSet(integersIn: range.location ..< (range.location + range.length))).isEmpty
+        return MarkdownImageScanner.findImages(in: text, excluding: codeSpans).map {
+            (alt: $0.alt, url: $0.url, range: $0.range)
         }
-        
-        func add(alt: String, url: String, range: NSRange) {
-            guard range.location != NSNotFound, range.length > 0 else { return }
-            let cleaned = cleanImageURL(url)
-            guard !cleaned.isEmpty else { return }
-            if overlapsCode(range) { return }
-            let indices = IndexSet(integersIn: range.location ..< (range.location + range.length))
-            guard occupied.intersection(indices).isEmpty else { return }
-            occupied.formUnion(indices)
-            results.append((alt.trimmingCharacters(in: .whitespacesAndNewlines), cleaned, range))
-        }
-        
-        if let regex = linkedImageRegex {
-            for match in regex.matches(in: text, range: full) {
-                let alt = match.range(at: 1).location != NSNotFound ? ns.substring(with: match.range(at: 1)) : ""
-                let orig = match.range(at: 3).location != NSNotFound ? ns.substring(with: match.range(at: 3)) : ""
-                add(alt: alt, url: orig, range: match.range)
-            }
-        }
-        
-        if let regex = markdownImageRegex {
-            for match in regex.matches(in: text, range: full) {
-                let alt = match.range(at: 1).location != NSNotFound ? ns.substring(with: match.range(at: 1)) : ""
-                let url = match.range(at: 2).location != NSNotFound ? ns.substring(with: match.range(at: 2)) : ""
-                add(alt: alt, url: url, range: match.range)
-            }
-        }
-        
-        if let regex = mediaPrefixRegex {
-            for match in regex.matches(in: text, range: full) {
-                let url = match.range(at: 1).location != NSNotFound ? ns.substring(with: match.range(at: 1)) : ""
-                add(alt: filenameAlt(for: url), url: url, range: match.range)
-            }
-        }
-        
-        results.sort { $0.range.location < $1.range.location }
-        return results
     }
     
     static func parseStandaloneImage(_ trimmed: String) -> (alt: String, url: String)? {
@@ -490,6 +516,18 @@ public enum MarkdownParser {
         options: [.caseInsensitive]
     )
     
+    private static func decodeHtmlAttributeEntities(_ raw: String) -> String {
+        guard raw.contains("&") else { return raw }
+        return raw
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#039;", with: "'")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+
     static func findAgentEmbeds(in text: String) -> [(src: String, range: NSRange)] {
         guard !text.isEmpty, let regex = agentEmbedRegex else { return [] }
         let ns = text as NSString
@@ -506,7 +544,9 @@ public enum MarkdownParser {
             if match.numberOfRanges > 1 {
                 let srcRange = match.range(at: 1)
                 if srcRange.location != NSNotFound {
-                    let rawSrc = ns.substring(with: srcRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSrc = decodeHtmlAttributeEntities(
+                        ns.substring(with: srcRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
                     let cleanSrc = cleanImageURL(rawSrc)
                     if !cleanSrc.isEmpty {
                         results.append((src: cleanSrc, range: range))
@@ -540,7 +580,7 @@ public enum MarkdownParser {
     )
 
     static func findPluginCards(in text: String) -> [(catalogId: String, range: NSRange)] {
-        guard text.localizedCaseInsensitiveContains("plugin-card"), let regex = pluginCardRegex else { return [] }
+        guard text.range(of: "plugin-card", options: .caseInsensitive) != nil, let regex = pluginCardRegex else { return [] }
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
         let codeSpans = text.contains("`") ? codeSpanIndexSet(in: text) : IndexSet()
@@ -580,16 +620,254 @@ public enum MarkdownParser {
         return card.catalogId
     }
 
+    // MARK: - Automation Card syntax (<automation-card sidecar-id="..."></automation-card>)
+
+    private static let automationCardRegex = try? NSRegularExpression(
+        pattern: #"<automation-card\b[^>]*?\bsidecar-id=["']([^"']+)["'][^>]*>(?:\s*<\/automation-card>)?"#,
+        options: [.caseInsensitive]
+    )
+
+    static func findAutomationCards(in text: String) -> [(sidecarId: String, range: NSRange)] {
+        guard text.range(of: "automation-card", options: .caseInsensitive) != nil, let regex = automationCardRegex else { return [] }
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        let codeSpans = text.contains("`") ? codeSpanIndexSet(in: text) : IndexSet()
+        var results: [(sidecarId: String, range: NSRange)] = []
+
+        for match in regex.matches(in: text, range: full) {
+            let range = match.range
+            guard range.location != NSNotFound, range.length > 0 else { continue }
+            if !codeSpans.intersection(IndexSet(integersIn: range.location ..< (range.location + range.length))).isEmpty {
+                continue
+            }
+            if match.numberOfRanges > 1 {
+                let idRange = match.range(at: 1)
+                if idRange.location != NSNotFound {
+                    let sidecarId = ns.substring(with: idRange).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sidecarId.isEmpty {
+                        results.append((sidecarId: sidecarId, range: range))
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    static func parseStandaloneAutomationCard(_ trimmed: String) -> String? {
+        let cards = findAutomationCards(in: trimmed)
+        guard cards.count == 1 else { return nil }
+        let card = cards[0]
+        let ns = trimmed as NSString
+        let before = ns.substring(to: card.range.location)
+        let afterStart = card.range.location + card.range.length
+        let after = afterStart < ns.length ? ns.substring(from: afterStart) : ""
+        guard before.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              after.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return card.sidecarId
+    }
+
+    // MARK: - Display Math Boundary Helpers
+
+    private static func isEscapedCharacter(at index: Int, in chars: [Character]) -> Bool {
+        var count = 0
+        var k = index - 1
+        while k >= 0 && chars[k] == "\\" {
+            count += 1
+            k -= 1
+        }
+        return (count % 2) == 1
+    }
+
+    private static func findUnescapedToken(_ token: String, in line: String) -> Range<String.Index>? {
+        guard line.contains(token) else { return nil }
+        var searchStart = line.startIndex
+        while searchStart < line.endIndex,
+              let range = line.range(of: token, range: searchStart..<line.endIndex) {
+            var backslashCount = 0
+            var cursor = range.lowerBound
+            while cursor > line.startIndex {
+                let prev = line.index(before: cursor)
+                if line[prev] == "\\" {
+                    backslashCount += 1
+                    cursor = prev
+                } else {
+                    break
+                }
+            }
+            if (backslashCount % 2) == 0 {
+                return range
+            }
+            searchStart = range.upperBound
+        }
+        return nil
+    }
+
+    static func updateOpenDisplayMathToken(in line: String, currentCloseToken: String?) -> String? {
+        if currentCloseToken == nil && !line.contains("$$") && !line.contains(#"\["#) {
+            return nil
+        }
+        let chars = Array(line)
+        let n = chars.count
+        var openClose = currentCloseToken
+        var i = 0
+        while i < n {
+            if openClose == nil && chars[i] == "`" {
+                var ticks = 0
+                while i + ticks < n && chars[i + ticks] == "`" { ticks += 1 }
+                var j = i + ticks
+                var closeIdx = -1
+                while j < n {
+                    if chars[j] == "`" {
+                        var run = 0
+                        while j + run < n && chars[j + run] == "`" { run += 1 }
+                        if run == ticks {
+                            closeIdx = j + run
+                            break
+                        }
+                        j += run
+                    } else {
+                        j += 1
+                    }
+                }
+                i = (closeIdx != -1) ? closeIdx : (i + ticks)
+                continue
+            }
+
+            if let target = openClose {
+                if target == "$$" && i + 1 < n && chars[i] == "$" && chars[i + 1] == "$" && !isEscapedCharacter(at: i, in: chars) {
+                    openClose = nil
+                    i += 2
+                    continue
+                }
+                if target == #"\]"# && i + 1 < n && chars[i] == "\\" && chars[i + 1] == "]" && !isEscapedCharacter(at: i, in: chars) {
+                    openClose = nil
+                    i += 2
+                    continue
+                }
+            } else {
+                if i + 1 < n && chars[i] == "$" && chars[i + 1] == "$" && !isEscapedCharacter(at: i, in: chars) {
+                    openClose = "$$"
+                    i += 2
+                    continue
+                }
+                if i + 1 < n && chars[i] == "\\" && chars[i + 1] == "[" && !isEscapedCharacter(at: i, in: chars) {
+                    openClose = #"\]"#
+                    i += 2
+                    continue
+                }
+            }
+            i += 1
+        }
+        return openClose
+    }
+
+    private static func hasClosingMathTokenAhead(lines: [String], from startIndex: Int, closeToken: String) -> Bool {
+        guard startIndex < lines.count else { return false }
+        for idx in startIndex..<lines.count {
+            let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                return false
+            }
+            if findUnescapedToken(closeToken, in: lines[idx]) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func findMultilineDisplayMath(in text: String) -> [(latex: String, range: NSRange)] {
+        guard text.contains("\n"), text.contains("$$") || text.contains(#"\["#) else { return [] }
+        let codeSpans = text.contains("`") ? codeSpanIndexSet(in: text) : IndexSet()
+        let utf16 = text.utf16
+        var results: [(latex: String, range: NSRange)] = []
+        var idx = text.startIndex
+
+        func utf16Offset(_ index: String.Index) -> Int {
+            utf16.distance(from: text.startIndex, to: index)
+        }
+
+        func isEscaped(_ index: String.Index) -> Bool {
+            var count = 0
+            var cursor = index
+            while cursor > text.startIndex {
+                let prev = text.index(before: cursor)
+                if text[prev] == "\\" {
+                    count += 1
+                    cursor = prev
+                } else {
+                    break
+                }
+            }
+            return (count % 2) == 1
+        }
+
+        while idx < text.endIndex {
+            let nextIdx = text.index(after: idx)
+            guard nextIdx < text.endIndex else { break }
+            let ch = text[idx]
+            let nextCh = text[nextIdx]
+            let closeToken: String?
+            if ch == "$" && nextCh == "$" && !isEscaped(idx) {
+                closeToken = "$$"
+            } else if ch == "\\" && nextCh == "[" && !isEscaped(idx) {
+                closeToken = #"\]"#
+            } else {
+                closeToken = nil
+            }
+            guard let closeTok = closeToken else {
+                idx = nextIdx
+                continue
+            }
+            let openStartOffset = utf16Offset(idx)
+            if codeSpans.contains(openStartOffset) {
+                idx = text.index(after: nextIdx)
+                continue
+            }
+            let innerStart = text.index(after: nextIdx)
+            var searchStart = innerStart
+            var matchedCloseRange: Range<String.Index>? = nil
+            while searchStart < text.endIndex,
+                  let found = text.range(of: closeTok, range: searchStart..<text.endIndex) {
+                if !isEscaped(found.lowerBound) {
+                    matchedCloseRange = found
+                    break
+                }
+                searchStart = found.upperBound
+            }
+            guard let closeRange = matchedCloseRange else {
+                idx = innerStart
+                continue
+            }
+            let rawInner = String(text[innerStart..<closeRange.lowerBound])
+            let trimmedInner = rawInner.trimmingCharacters(in: .whitespacesAndNewlines)
+            if rawInner.contains("\n") && !trimmedInner.isEmpty {
+                let endOffset = utf16Offset(closeRange.upperBound)
+                let range = NSRange(location: openStartOffset, length: endOffset - openStartOffset)
+                if codeSpans.intersection(IndexSet(integersIn: range.location..<(range.location + range.length))).isEmpty {
+                    results.append((latex: trimmedInner, range: range))
+                }
+            }
+            idx = closeRange.upperBound
+        }
+        return results
+    }
+
     private enum ParagraphInlineItem {
         case image(alt: String, url: String, range: NSRange)
         case agentEmbed(src: String, range: NSRange)
         case pluginCard(catalogId: String, range: NSRange)
+        case automationCard(sidecarId: String, range: NSRange)
+        case mathBlock(latex: String, range: NSRange)
         
         var range: NSRange {
             switch self {
             case .image(_, _, let range): return range
             case .agentEmbed(_, let range): return range
             case .pluginCard(_, let range): return range
+            case .automationCard(_, let range): return range
+            case .mathBlock(_, let range): return range
             }
         }
     }
@@ -598,8 +876,10 @@ public enum MarkdownParser {
         let images = findImages(in: text)
         let embeds = findAgentEmbeds(in: text)
         let pluginCards = findPluginCards(in: text)
+        let automationCards = findAutomationCards(in: text)
+        let multilineMath = findMultilineDisplayMath(in: text)
         
-        if images.isEmpty && embeds.isEmpty && pluginCards.isEmpty {
+        if images.isEmpty && embeds.isEmpty && pluginCards.isEmpty && automationCards.isEmpty && multilineMath.isEmpty {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return [] }
             let block = MarkdownBlock.paragraph(id: "block-\(blockIdx)", text: text)
@@ -616,6 +896,12 @@ public enum MarkdownParser {
         }
         for card in pluginCards {
             allItems.append(.pluginCard(catalogId: card.catalogId, range: card.range))
+        }
+        for card in automationCards {
+            allItems.append(.automationCard(sidecarId: card.sidecarId, range: card.range))
+        }
+        for math in multilineMath {
+            allItems.append(.mathBlock(latex: math.latex, range: math.range))
         }
         allItems.sort { $0.range.location < $1.range.location }
         
@@ -652,6 +938,10 @@ public enum MarkdownParser {
                 blocks.append(.agentEmbed(id: "block-\(blockIdx)", src: src))
             case .pluginCard(let catalogId, _):
                 blocks.append(.pluginCard(id: "block-\(blockIdx)", catalogId: catalogId))
+            case .automationCard(let sidecarId, _):
+                blocks.append(.automationCard(id: "block-\(blockIdx)", sidecarId: sidecarId))
+            case .mathBlock(let latex, _):
+                blocks.append(.mathBlock(id: "block-\(blockIdx)", latex: latex))
             }
             blockIdx += 1
             cursor = item.range.location + item.range.length
@@ -669,30 +959,57 @@ public enum MarkdownParser {
         return blocks
     }
     
-    private static func appendListOrSplitImages(_ listItems: [String], into blocks: inout [MarkdownBlock], blockIdx: inout Int) {
+    private static func appendListOrSplitImages(_ listItems: [(text: String, indent: Int)], into blocks: inout [MarkdownBlock], blockIdx: inout Int) {
         var currentPlain: [String] = []
+        var currentIndents: [Int] = []
         
         func flushPlainList() {
             guard !currentPlain.isEmpty else { return }
-            blocks.append(.list(id: "block-\(blockIdx)", items: currentPlain))
+            blocks.append(.list(id: "block-\(blockIdx)", items: currentPlain, indents: currentIndents))
             blockIdx += 1
             currentPlain.removeAll(keepingCapacity: true)
+            currentIndents.removeAll(keepingCapacity: true)
         }
         
         for item in listItems {
-            if findImages(in: item).isEmpty {
-                currentPlain.append(item)
+            if findImages(in: item.text).isEmpty {
+                currentPlain.append(item.text)
+                currentIndents.append(item.indent)
             } else {
                 flushPlainList()
-                let split = splitParagraphIntoBlocks(text: item, blockIdx: &blockIdx)
+                let split = splitParagraphIntoBlocks(text: item.text, blockIdx: &blockIdx)
                 blocks.append(contentsOf: split)
             }
         }
         flushPlainList()
     }
     
+    private static func bulletIndentLevel(of rawLine: String) -> Int {
+        var spaces = 0
+        for ch in rawLine {
+            if ch == " " {
+                spaces += 1
+            } else if ch == "\t" {
+                spaces += 2
+            } else {
+                break
+            }
+        }
+        return min(4, spaces / 2)
+    }
+    
     private static func isBulletListItem(_ trimmed: String) -> Bool {
         trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ")
+    }
+
+    /// Returns `true` only when `trimmed` opens an HTML `<style>` block (`<style>`, `<style ...>`,
+    /// or bare `<style` at EOL), excluding prefix lookalikes such as `<styled-components>`,
+    /// `<stylesheet>`, or self-closing `<style/>`.
+    static func isStyleTagStart(_ trimmed: String) -> Bool {
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("<style") else { return false }
+        guard let next = lower.dropFirst(6).first else { return true }
+        return next == ">" || next.isWhitespace
     }
     
     private static func isTableSeparatorLine(_ rawLine: String) -> Bool {

@@ -1,5 +1,7 @@
+import ActivityKit
 import Foundation
 import Observation
+import QuartzCore
 import SwiftUI
 
 @Observable
@@ -7,14 +9,20 @@ import SwiftUI
 public final class ConversationListViewModel {
     public enum WorkspaceFilter: Equatable, Hashable, Sendable {
         case chat
+        case starred
         case workspace(String)
+        case archived
 
         public var displayName: String {
             switch self {
             case .chat:
-                return "Chat"
+                return String(localized: "独立会话")
+            case .starred:
+                return String(localized: "已星标")
             case .workspace(let name):
                 return name
+            case .archived:
+                return String(localized: "已归档")
             }
         }
 
@@ -23,12 +31,26 @@ public final class ConversationListViewModel {
             return false
         }
 
+        public var isStarred: Bool {
+            if case .starred = self { return true }
+            return false
+        }
+
+        public var isArchived: Bool {
+            if case .archived = self { return true }
+            return false
+        }
+
         public func matches(_ item: ConversationItem) -> Bool {
             switch self {
             case .chat:
-                return item.isPureChat
+                return !item.isArchived && item.isPureChat
+            case .starred:
+                return !item.isArchived && item.isStarred
             case .workspace(let name):
-                return !item.isPureChat && item.workspaceName == name
+                return !item.isArchived && !item.isPureChat && item.workspaceName == name
+            case .archived:
+                return item.isArchived
             }
         }
     }
@@ -37,50 +59,422 @@ public final class ConversationListViewModel {
         public let filter: WorkspaceFilter
         public let count: Int
         public let latestModified: Date
+        public let isScheduledTask: Bool
+
+        public init(filter: WorkspaceFilter, count: Int, latestModified: Date, isScheduledTask: Bool = false) {
+            self.filter = filter
+            self.count = count
+            self.latestModified = latestModified
+            self.isScheduledTask = isScheduledTask
+        }
 
         public var id: String {
             switch filter {
             case .chat:
                 return "__pure_chat__"
+            case .starred:
+                return "__starred__"
             case .workspace(let name):
                 return "ws:\(name)"
+            case .archived:
+                return "__archived__"
             }
         }
     }
 
-    public var conversations: [ConversationItem] = []
-    public var searchQuery: String = ""
-    public var selectedWorkspaceFilter: WorkspaceFilter? = nil
+    public enum StatusQuickFilter: String, CaseIterable, Equatable, Hashable, Sendable {
+        case all
+        case running
+        case needsAction
+        case error
+        case completed
+
+        public var title: String {
+            switch self {
+            case .all:
+                return String(localized: "全部")
+            case .running:
+                return String(localized: "运行中")
+            case .needsAction:
+                return String(localized: "待处理")
+            case .error:
+                return String(localized: "异常")
+            case .completed:
+                return String(localized: "已完成")
+            }
+        }
+
+        /// Strictly mutually exclusive primary triage buckets:
+        /// running + needsAction (action + unread) + error + completed === all.
+        public func matches(_ item: ConversationItem, hasLocalDraft: Bool) -> Bool {
+            switch self {
+            case .all:
+                return true
+            case .running:
+                return !item.status.needsAction && item.isWorking
+            case .needsAction:
+                return item.status.needsAction || (!item.isWorking && !item.status.isError && item.isUnread)
+            case .error:
+                return !item.status.needsAction && !item.isWorking && item.status.isError
+            case .completed:
+                return !item.status.needsAction && !item.isWorking && !item.status.isError && !item.isUnread
+            }
+        }
+    }
+
+    public var selectedStatusFilter: StatusQuickFilter = .all
+
+    @ObservationIgnored var conversationsRevision: UInt64 = 0
+    @ObservationIgnored var archivedItemsRevision: UInt64 = 0
+    @ObservationIgnored var deleteTombstoneRevision: UInt64 = 0
+    @ObservationIgnored var folderStateRevision: UInt64 = 0
+    @ObservationIgnored var branchExpansionRevision: UInt64 = 0
+    @ObservationIgnored var manualOrderRevision: UInt64 = 0
+
+    public var conversations: [ConversationItem] = [] {
+        didSet { conversationsRevision &+= 1 }
+    }
+    public var archivedProjects: [ProjectItem] = []
+    public var isLoadingArchivedProjects: Bool = false
+    public var searchQuery: String = "" {
+        didSet {
+            if searchQuery != oldValue {
+                if !searchCollapsedBranchParentIDs.isEmpty {
+                    searchCollapsedBranchParentIDs.removeAll()
+                }
+                if !searchCollapsedFolderIDs.isEmpty {
+                    searchCollapsedFolderIDs.removeAll()
+                }
+                if selectedWorkspaceFilter == .archived && serverArchivedCount != nil {
+                    scheduleArchivedSearchReload()
+                }
+            }
+        }
+    }
+    /// 已手动展开旁路快问折叠组的父会话 ID 集合（默认全部折叠）。
+    public var expandedBranchParentIDs: Set<String> = [] {
+        didSet { branchExpansionRevision &+= 1 }
+    }
+    /// 搜索状态下用户手动收起的父会话 ID 集合（搜索词变化时自动清空）。
+    public var searchCollapsedBranchParentIDs: Set<String> = [] {
+        didSet { branchExpansionRevision &+= 1 }
+    }
+    /// 子旁路存在待审批（Action）自动展开后，用户显式手动折叠的父会话 ID 集合。
+    public var manuallyCollapsedActionBranchParentIDs: Set<String> = [] {
+        didSet { branchExpansionRevision &+= 1 }
+    }
+    /// 已手动展开的工作区文件夹 ID 集合（与网关漫游同步；默认非置顶文件夹收起）。
+    public var expandedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 已手动折叠的工作区文件夹 ID 集合（含显式折叠的置顶文件夹，与网关漫游同步）。
+    public var collapsedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 非项目分组（状态 / 环境 / 代码库）的纯本地展开集合（不写入网关漫游同步）。
+    public var nonProjectExpandedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 非项目分组（状态 / 环境 / 代码库）的纯本地折叠集合（不写入网关漫游同步）。
+    public var nonProjectCollapsedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 搜索状态下用户临时手动折叠的工作区文件夹 ID 集合（搜索词变化时自动清空）。
+    public var searchCollapsedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 文件夹拖拽排序期间的纯本地临时全折叠态（绝不写入持久化或网关漫游状态，拖拽结束/取消后立即还原）。
+    public var isFolderReorderCollapseActive: Bool = false {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 已置顶在首页顶部的工作区文件夹 ID 集合（按网关隔离持久化）。
+    public var pinnedFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 用户自定义调整过的工作区文件夹顺序（按网关隔离持久化）。
+    public var customFolderOrder: [String] = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    /// 已置顶会话的跨端同步排序（按网关隔离持久化）。
+    public var pinnedConversationOrder: [String] = []
+    /// 标记现有文件夹顺序是否已完成首次锚定（锚定后原有顺序锁定，后续新文件夹自动排在最顶部）。
+    public var folderOrderAnchored: Bool = false
+    /// 会话较多的工作区文件夹中，用户已点击「展开其余会话」的文件夹 ID 集合。
+    public var expandedOverflowFolderIDs: Set<String> = [] {
+        didSet { folderStateRevision &+= 1 }
+    }
+    public var selectedWorkspaceFilter: WorkspaceFilter? = nil {
+        didSet {
+            if selectedWorkspaceFilter != .archived {
+                cancelArchiveAutoExit()
+            } else if oldValue != .archived && serverArchivedCount != nil {
+                Task { @MainActor [weak self] in
+                    await self?.loadArchivedConversationsPage(reset: true)
+                }
+            }
+        }
+    }
+    /// Server-reported archived conversation count when the gateway honors `X-Exclude-Archived: 1`.
+    public var serverArchivedCount: Int? = nil
+    /// On-demand paginated archived conversations loaded from `GET /gateway/conversations/archived`.
+    public var archivedPageItems: [ConversationItem] = [] {
+        didSet { archivedItemsRevision &+= 1 }
+    }
+    public var archivedTotalCount: Int = 0
+    public var archivedHasMore: Bool = false
+    public var isLoadingArchivedPage: Bool = false
+    public var archivedErrorMessage: String? = nil
+    /// Normalized query string for which `archivedPageItems` currently reflects authoritative server filtering.
+    public var archivedCompletedQuery: String = ""
+    @ObservationIgnored var archivedNextOffset: Int = 0
+    @ObservationIgnored var archivedLoadedQuery: String = ""
+    @ObservationIgnored var archivedLoadedSort: AppSettings.ConversationListOrder = .recentActivity
+    @ObservationIgnored var archivedFetchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var archivedSearchDebounceTask: Task<Void, Never>? = nil
+    @ObservationIgnored var lastAuxPrefsSyncAt: Date = .distantPast
+    static let backgroundAuxSyncMinInterval: TimeInterval = 300.0
+    /// True during the brief window after unarchiving the last archived item while its row
+    /// finishes sliding out before exiting the `.archived` filter, preventing the empty-state flash.
+    public var isAutoExitingArchive: Bool = false
     public var isLoading: Bool = false
+    /// True while fetching live list updates on top of already-rendered cached conversations.
+    public var isSyncingLive: Bool = false
+    /// True after user tapped Refresh on a cached/warning state until request finishes.
+    public var isRetryingSync: Bool = false
+    /// Briefly true (~1.1s) after a visible syncing/cached indicator completes cleanly (green "已同步" pill).
+    public var showJustSyncedPill: Bool = false
+    @ObservationIgnored var justSyncedDismissTask: Task<Void, Never>? = nil
     public var errorMessage: String? = nil
+    /// Non-blocking calm notice shown when a refresh could not complete or Hub reports slow nodes
+    /// while cached conversations are already on screen.
+    public var syncWarningMessage: String? = nil
+    public var syncWarningCanLaunchUpstream: Bool = false
+    public var syncWarningLaunchTarget: String? = nil
+    public var isLaunchingUpstreamFromSyncWarning: Bool = false
+    public var syncWarningLaunchStatusText: String? = nil
+    public var syncWarningLaunchError: String? = nil
+    @ObservationIgnored var syncWarningLaunchProbeTask: Task<Void, Never>? = nil
+    @ObservationIgnored var syncWarningLaunchTask: Task<Void, Never>? = nil
+
+    @MainActor
+    public func clearSyncWarning() {
+        syncWarningLaunchProbeTask?.cancel()
+        syncWarningLaunchProbeTask = nil
+        syncWarningLaunchTask?.cancel()
+        syncWarningLaunchTask = nil
+        syncWarningMessage = nil
+        syncWarningCanLaunchUpstream = false
+        syncWarningLaunchTarget = nil
+        isLaunchingUpstreamFromSyncWarning = false
+        syncWarningLaunchStatusText = nil
+        syncWarningLaunchError = nil
+    }
+
+    @MainActor
+    func resetSyncWarningLaunchOnly() {
+        syncWarningLaunchProbeTask?.cancel()
+        syncWarningLaunchProbeTask = nil
+        if !isLaunchingUpstreamFromSyncWarning {
+            syncWarningCanLaunchUpstream = false
+            syncWarningLaunchTarget = nil
+            syncWarningLaunchStatusText = nil
+            syncWarningLaunchError = nil
+        }
+    }
+
+    @MainActor
+    func handleCachedSyncFailure(error: Error, startEpoch: UInt64) {
+        self.syncWarningMessage = String(localized: "已显示缓存")
+        guard settings.isPaired, !settings.isDemoMode else {
+            resetSyncWarningLaunchOnly()
+            return
+        }
+        let guide = ErrorDiagnostics.diagnose(message: error.localizedDescription, action: "fetchConversations")
+        let reason = (guide.upstreamReason ?? "").lowercased()
+        let isLaunchableReason = guide.category == .upstreamNotConnected && (reason.isEmpty || reason == "antigravity_not_running")
+        guard isLaunchableReason else {
+            resetSyncWarningLaunchOnly()
+            return
+        }
+        if guide.canLaunchUpstream {
+            syncWarningLaunchProbeTask?.cancel()
+            syncWarningLaunchProbeTask = nil
+            self.syncWarningCanLaunchUpstream = true
+            self.syncWarningLaunchTarget = guide.launchTarget ?? self.syncWarningLaunchTarget
+            return
+        }
+        guard !isLaunchingUpstreamFromSyncWarning else { return }
+        syncWarningLaunchProbeTask?.cancel()
+        syncWarningLaunchProbeTask = Task { @MainActor [weak self] in
+            let cap = await UpstreamLaunchRunner.probeCapability()
+            guard !Task.isCancelled, let self else { return }
+            guard GatewayRuntimeState.shared.epoch == startEpoch, self.syncWarningMessage != nil else { return }
+            if cap.alreadyConnected {
+                self.clearSyncWarning()
+                await self.fetchConversations(isBackgroundPoll: false)
+            } else if cap.canLaunch {
+                self.syncWarningCanLaunchUpstream = true
+                self.syncWarningLaunchTarget = cap.target ?? self.syncWarningLaunchTarget
+            } else {
+                self.resetSyncWarningLaunchOnly()
+            }
+        }
+    }
+
+    @MainActor
+    public func launchUpstreamFromSyncWarning() {
+        guard !isLaunchingUpstreamFromSyncWarning else { return }
+        let startEpoch = GatewayRuntimeState.shared.epoch
+        let targetHint = syncWarningLaunchTarget
+        syncWarningLaunchProbeTask?.cancel()
+        syncWarningLaunchProbeTask = nil
+        syncWarningCanLaunchUpstream = true
+        isLaunchingUpstreamFromSyncWarning = true
+        syncWarningLaunchStatusText = nil
+        syncWarningLaunchError = nil
+        syncWarningLaunchTask?.cancel()
+        syncWarningLaunchTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await UpstreamLaunchRunner.launchAndWait(targetHint: targetHint) { [weak self] msg in
+                guard let self, GatewayRuntimeState.shared.epoch == startEpoch else { return }
+                self.syncWarningLaunchStatusText = msg
+            }
+            guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == startEpoch else { return }
+            switch outcome {
+            case .connected:
+                self.clearSyncWarning()
+                self.eventsClient.reconnect(onlyIfStarted: true)
+                self.conversationsListETag = nil
+                await self.fetchConversations(isBackgroundPoll: false)
+            case .failed(let msg), .timedOut(let msg):
+                self.isLaunchingUpstreamFromSyncWarning = false
+                self.syncWarningLaunchStatusText = nil
+                self.syncWarningLaunchError = msg
+            case .cancelled:
+                self.isLaunchingUpstreamFromSyncWarning = false
+                self.syncWarningLaunchStatusText = nil
+            }
+        }
+    }
+
+    func triggerJustSyncedPillIfNeeded(wasVisible: Bool) {
+        guard wasVisible, !conversations.isEmpty else { return }
+        justSyncedDismissTask?.cancel()
+        showJustSyncedPill = true
+        justSyncedDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.showJustSyncedPill = false
+        }
+    }
+    @ObservationIgnored var conversationsListETag: String? = nil
+    @ObservationIgnored var conversationsFetchSeq: UInt64 = 0
+    @ObservationIgnored var lastAppliedFetchSeq: UInt64 = 0
+    @ObservationIgnored var lastNetworkFetchCommitAt: CFTimeInterval = 0
     
     public var quotaResponse: CockpitQuotaResponse? = nil
     public var tokenHistory: TokenHistoryResponse? = nil
     public var isLoadingTokenHistory: Bool = false
     public var globalBackgroundTasks: [GlobalBackgroundTaskItem] = []
     
-    private let apiClient: APIClient
-    private let settings: AppSettings
-    private let cacheManager: CacheManager
+    let apiClient: APIClient
+    let settings: AppSettings
+    let cacheManager: CacheManager
     
     // Tombstones to prevent race conditions & data reflow from polling while deleting
-    private var pendingDeleteCascadeIDs: Set<String> = []
-    private var recentlyDeletedIDs: [String: Date] = [:]
-    private let tombstoneTTL: TimeInterval = 600.0 // 10 minutes
+    var pendingDeleteCascadeIDs: Set<String> = [] {
+        didSet { deleteTombstoneRevision &+= 1 }
+    }
+    var recentlyDeletedIDs: [String: Date] = [:] {
+        didSet { deleteTombstoneRevision &+= 1 }
+    }
+    let tombstoneTTL: TimeInterval = 600.0 // 10 minutes
+    // Optimistic archive overrides to prevent in-flight background polls from flipping archive state back mid-animation
+    var pendingArchiveStates: [String: (archived: Bool, token: UUID)] = [:]
+    var recentlyArchivedStates: [String: (archived: Bool, settledAt: Date)] = [:]
+    let archiveSettlementWindow: TimeInterval = 5.0
+    var archiveAutoExitTask: Task<Void, Never>? = nil
+    // Optimistic pin overrides to prevent in-flight background polls from reverting local pin toggles before RPC settles
+    var pendingPinStates: [String: (pinned: Bool, expiresAt: Date)] = [:]
+    // Optimistic mute overrides to prevent in-flight background polls from reverting local mute toggles before RPC settles
+    var pendingMuteStates: [String: (muted: Bool, token: UUID, expiresAt: Date)] = [:]
     
-    private var pollTask: Task<Void, Never>? = nil
+    var pollTask: Task<Void, Never>? = nil
     /// Gateway push hints for list changes; polling is the fallback and a slow safety net.
-    private let eventsClient = ConversationEventsClient()
+    let eventsClient = ConversationEventsClient()
     /// Heartbeat monitor backing the connection dot in the home quota bar.
     public var linkMonitor: ConversationEventsClient { eventsClient }
     /// While the event socket is up, pushed hints drive refreshes and polling only runs this slowly.
-    private static let eventsSafetyPollSeconds = 60
+    static let eventsSafetyPollSeconds = 60
     /// Cooldown window for background list reordering so concurrent running sessions don't swap rows rapidly.
-    private static let reorderCooldownSeconds: TimeInterval = 8.0
-    private var lastReorderUptime: TimeInterval = 0
-    private var pendingReorderTask: Task<Void, Never>? = nil
-    private var lastCompatRefresh: Date = .distantPast
-    private var lastResumeTime: Date = .distantPast
+    static let reorderCooldownSeconds: TimeInterval = 8.0
+    var lastReorderUptime: TimeInterval = 0
+    var pendingReorderTask: Task<Void, Never>? = nil
+    var lastCompatRefresh: Date = .distantPast
+    var isRefreshingCompat: Bool = false
+    var accountSwitchCompatTask: Task<Void, Never>? = nil
+    var lastResumeTime: Date = .distantPast
+    var lastNotifiedRouteURL: String? = nil
+    struct OrderSyncField: OptionSet {
+        let rawValue: Int
+        static let orderMode               = OrderSyncField(rawValue: 1 << 0)
+        static let folderOrderAnchored     = OrderSyncField(rawValue: 1 << 1)
+        static let pinnedFolderIds         = OrderSyncField(rawValue: 1 << 2)
+        static let folderCollapse          = OrderSyncField(rawValue: 1 << 3)
+        static let customFolderOrder       = OrderSyncField(rawValue: 1 << 4)
+        static let customConversationOrder = OrderSyncField(rawValue: 1 << 5)
+        static let pinnedConversationOrder = OrderSyncField(rawValue: 1 << 6)
+        static let all: OrderSyncField = [
+            .orderMode, .folderOrderAnchored, .pinnedFolderIds,
+            .folderCollapse, .customFolderOrder, .customConversationOrder,
+            .pinnedConversationOrder
+        ]
+    }
+    var isApplyingRemoteOrderPrefs: Bool = false
+    var lastRemoteOrderUpdatedAtMs: Int64 = 0
+    var conversationOrderRev: Int64 = 0
+    var dirtyOrderSyncFields: OrderSyncField = []
+    var inFlightOrderSyncFields: OrderSyncField = []
+    var pendingOrderSyncTask: Task<Void, Never>? = nil
+    @ObservationIgnored var activePrefetchTasksById: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var activePrefetchQueue: [(item: ConversationItem, sig: String)] = []
+    @ObservationIgnored var activePrefetchLastAt: [String: Date] = [:]
+    @ObservationIgnored var activePrefetchLastSig: [String: String] = [:]
+    @ObservationIgnored private nonisolated(unsafe) var notificationObservers: [NSObjectProtocol] = []
+    @ObservationIgnored var pendingSummariesDelta: SummariesDeltaEvent? = nil
+    @ObservationIgnored nonisolated(unsafe) var deltaDisplayLink: CADisplayLink? = nil
+    @ObservationIgnored var lastDeltaCommitAt: CFTimeInterval = 0
+
+    final class DeltaDisplayLinkProxy: NSObject {
+        weak var owner: ConversationListViewModel?
+        init(_ owner: ConversationListViewModel) { self.owner = owner }
+        @objc func onTick(_ link: CADisplayLink) {
+            if let owner {
+                MainActor.assumeIsolated { owner.handleDeltaVSync(link) }
+            } else {
+                link.invalidate()
+            }
+        }
+    }
+
+    deinit {
+        deltaDisplayLink?.invalidate()
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        notificationObservers.removeAll()
+    }
+    static let activePrefetchTopN = 10
+    static let activePrefetchMaxConcurrency = 2
+    static let activePrefetchCooldownRunning: TimeInterval = 3.5
+    static let activePrefetchCooldownIdle: TimeInterval = 5.0
+
+    func normalizedCurrentRouteURL() -> String? {
+        settings.serverURL?.absoluteString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
     
     public init(
         apiClient: APIClient? = nil,
@@ -90,6 +484,11 @@ public final class ConversationListViewModel {
         self.apiClient = apiClient ?? .shared
         self.settings = settings ?? .shared
         self.cacheManager = cacheManager ?? .shared
+        self.lastNotifiedRouteURL = self.settings.serverURL?.absoluteString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+        self.loadWorkspaceFolderPreferences()
         
         // Immediate local cache restore (filtering out subagents, drafts from cached, and deduplicating)
         let drafts = self.cacheManager.loadLocalDraftConversations()
@@ -99,23 +498,27 @@ public final class ConversationListViewModel {
         if !nonDraftCached.isEmpty || !drafts.isEmpty {
             let pinnedIds = self.cacheManager.getPinnedConversationIDs()
             let all = (drafts + nonDraftCached).map { $0.withPinned(pinnedIds.contains($0.id)) }
-            self.conversations = Self.sortItems(all)
+            self.conversations = sortItems(all)
             self.lastReorderUptime = ProcessInfo.processInfo.systemUptime
             self.cacheManager.prewarmSessions(for: nonDraftCached.prefix(15).map(\.id))
         }
         
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .networkRoutingPreferenceChanged,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             guard let self = self else { return }
             Task { @MainActor in
-                await self.fetchConversations()
+                let newRoute = self.normalizedCurrentRouteURL()
+                guard newRoute != self.lastNotifiedRouteURL else { return }
+                self.lastNotifiedRouteURL = newRoute
+                self.eventsClient.reconnect(onlyIfStarted: true)
+                await self.fetchConversations(isBackgroundPoll: !self.conversations.isEmpty)
             }
-        }
+        })
         
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .conversationDraftChanged,
             object: nil,
             queue: .main
@@ -123,9 +526,9 @@ public final class ConversationListViewModel {
             MainActor.assumeIsolated {
                 self?.reloadFromCache()
             }
-        }
+        })
         
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .conversationDraftDeleted,
             object: nil,
             queue: .main
@@ -137,9 +540,9 @@ public final class ConversationListViewModel {
                 }
                 self.reloadFromCache()
             }
-        }
+        })
         
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: .conversationUpserted,
             object: nil,
             queue: .main
@@ -150,21 +553,273 @@ public final class ConversationListViewModel {
                     self.upsertConversation(item)
                 }
             }
+        })
+
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: .conversationDeleted,
+            object: nil,
+            queue: .main
+        ) { [weak self] notif in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                if let cid = notif.object as? String, !cid.isEmpty {
+                    self.conversations.removeAll { $0.id == cid }
+                    self.recentlyDeletedIDs[cid] = Date()
+                }
+            }
+        })
+
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: .conversationSortOrderChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self else { return }
+                self.reapplyCurrentSortOrder()
+            }
+        })
+    }
+
+    @MainActor
+    public func reapplyCurrentSortOrder() {
+        guard !conversations.isEmpty else { return }
+        let sorted = sortItems(conversations)
+        markReorderedNow()
+        updateConversationsWithAnimation(sorted)
+        cacheManager.saveConversations(sorted.filter { !$0.isDraft && !$0.isSubagent })
+    }
+    
+    func purgeExpiredTombstones() {
+        let now = Date()
+        recentlyDeletedIDs = recentlyDeletedIDs.filter { now.timeIntervalSince($0.value) < tombstoneTTL }
+        recentlyArchivedStates = recentlyArchivedStates.filter { now.timeIntervalSince($0.value.settledAt) < archiveSettlementWindow }
+    }
+
+    func cancelArchiveAutoExit() {
+        archiveAutoExitTask?.cancel()
+        archiveAutoExitTask = nil
+        if isAutoExitingArchive {
+            isAutoExitingArchive = false
+        }
+    }
+
+    func applyArchiveOverrides(_ items: [ConversationItem], fetchedAt: Date) -> [ConversationItem] {
+        guard !pendingArchiveStates.isEmpty || !recentlyArchivedStates.isEmpty else { return items }
+        return items.map { item in
+            if let pending = pendingArchiveStates[item.id] {
+                return item.isArchived == pending.archived ? item : item.withArchived(pending.archived)
+            }
+            if let recent = recentlyArchivedStates[item.id], fetchedAt < recent.settledAt {
+                return item.isArchived == recent.archived ? item : item.withArchived(recent.archived)
+            }
+            return item
         }
     }
     
-    private func purgeExpiredTombstones() {
-        let now = Date()
-        recentlyDeletedIDs = recentlyDeletedIDs.filter { now.timeIntervalSince($0.value) < tombstoneTTL }
+    struct BaseVisibilityCacheKey: Equatable {
+        let conversationsRevision: UInt64
+        let archivedItemsRevision: UInt64
+        let serverArchivedCount: Int?
+        let deleteTombstoneRevision: UInt64
+        let deletedTombstonesRevision: UInt64
     }
-    
-    /// 列表里实际可见的会话（不含子代理与已删除/删除中的），不受搜索框与项目筛选影响。
-    private var visibleConversations: [ConversationItem] {
-        conversations.filter { item in
-            !item.isSubagent &&
-            !pendingDeleteCascadeIDs.contains(item.id) &&
-            (recentlyDeletedIDs[item.id] == nil) &&
-            !cacheManager.isDeletedConversation(cascadeId: item.id)
+
+    @ObservationIgnored var _cachedBaseVisibility: (key: BaseVisibilityCacheKey, visible: [ConversationItem], archived: [ConversationItem])? = nil
+
+    func resolvedBaseVisibility() -> (visible: [ConversationItem], archived: [ConversationItem]) {
+        // Touch observed storage so SwiftUI Observation tracks mutations even on cache hit.
+        let _ = conversations.count
+        let _ = archivedPageItems.count
+        let _ = pendingDeleteCascadeIDs.count
+        let _ = recentlyDeletedIDs.count
+        let archivedServerCount = serverArchivedCount
+        let key = BaseVisibilityCacheKey(
+            conversationsRevision: conversationsRevision,
+            archivedItemsRevision: archivedItemsRevision,
+            serverArchivedCount: archivedServerCount,
+            deleteTombstoneRevision: deleteTombstoneRevision,
+            deletedTombstonesRevision: cacheManager.deletedTombstonesRevision
+        )
+        if let cached = _cachedBaseVisibility, cached.key == key {
+            return (cached.visible, cached.archived)
+        }
+        // Snapshot deleted tombstones ONCE under a single lock instead of N lock acquisitions per render.
+        let deletedIDs = cacheManager.deletedConversationIDsSnapshot()
+        let pendingDeletes = pendingDeleteCascadeIDs
+        let recentDeletes = recentlyDeletedIDs
+        var visible: [ConversationItem] = []
+        visible.reserveCapacity(conversations.count)
+        var localArchived: [ConversationItem] = []
+        for item in conversations {
+            guard !item.isSubagent,
+                  !pendingDeletes.contains(item.id),
+                  recentDeletes[item.id] == nil,
+                  !deletedIDs.contains(item.id) else {
+                continue
+            }
+            if item.isArchived {
+                if archivedServerCount == nil {
+                    localArchived.append(item)
+                }
+            } else {
+                visible.append(item)
+            }
+        }
+        let archived: [ConversationItem]
+        if archivedServerCount != nil {
+            archived = archivedPageItems.filter { item in
+                !item.isSubagent &&
+                item.isArchived &&
+                !pendingDeletes.contains(item.id) &&
+                recentDeletes[item.id] == nil &&
+                !deletedIDs.contains(item.id)
+            }
+        } else {
+            archived = localArchived
+        }
+        _cachedBaseVisibility = (key, visible, archived)
+        return (visible, archived)
+    }
+
+    /// 列表里实际可见的活跃会话（不含子代理、已归档与已删除/删除中的），不受搜索框与项目筛选影响。
+    public var visibleConversations: [ConversationItem] {
+        resolvedBaseVisibility().visible
+    }
+
+    /// 已归档的会话列表（当网关支持分页归档时按需分页加载；旧版网关或 Demo 模式兼容回落本地过滤）。
+    public var archivedConversations: [ConversationItem] {
+        resolvedBaseVisibility().archived
+    }
+
+    public var archivedCount: Int {
+        if let serverCount = serverArchivedCount {
+            return max(0, serverCount)
+        }
+        return archivedConversations.count
+    }
+
+    @MainActor
+    func scheduleArchivedSearchReload() {
+        archivedSearchDebounceTask?.cancel()
+        archivedSearchDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.selectedWorkspaceFilter == .archived, self.serverArchivedCount != nil else { return }
+            await self.loadArchivedConversationsPage(reset: true)
+        }
+    }
+
+    @MainActor
+    public func clearArchivedError() {
+        archivedErrorMessage = nil
+    }
+
+    public func isArchivedSearchServerMatched(for query: String) -> Bool {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty, serverArchivedCount != nil else { return false }
+        return archivedCompletedQuery.caseInsensitiveCompare(q) == .orderedSame
+    }
+
+    @MainActor
+    public func loadArchivedConversationsPage(reset: Bool = false, queryOverride: String? = nil) async {
+        guard settings.isPaired, !settings.isDemoMode, let url = settings.serverURL else { return }
+        // Legacy gateways (<= v1.3.2) do not support X-Exclude-Archived or /gateway/conversations/archived;
+        // archived chats are already present locally in `conversations`, so never fire a doomed 404 request.
+        guard serverArchivedCount != nil else {
+            archivedErrorMessage = nil
+            archivedHasMore = false
+            isLoadingArchivedPage = false
+            return
+        }
+        let query = (queryOverride ?? searchQuery).trimmingCharacters(in: .whitespacesAndNewlines)
+        let sortOrder = settings.conversationListOrder
+        let shouldReset = reset || query != archivedLoadedQuery || sortOrder != archivedLoadedSort
+        if !shouldReset {
+            guard !isLoadingArchivedPage, archivedHasMore else { return }
+        }
+        archivedFetchTask?.cancel()
+        let startEpoch = GatewayRuntimeState.shared.epoch
+        let offset = shouldReset ? 0 : archivedNextOffset
+        isLoadingArchivedPage = true
+        archivedErrorMessage = nil
+        if shouldReset {
+            archivedLoadedQuery = query
+            archivedLoadedSort = sortOrder
+            archivedNextOffset = 0
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let page = try await self.apiClient.fetchArchivedConversations(
+                    limit: 50,
+                    offset: offset,
+                    query: query,
+                    sortOrder: sortOrder,
+                    baseURL: url
+                )
+                guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == startEpoch else { return }
+                let deletedIDs = self.cacheManager.deletedConversationIDsSnapshot()
+                let filteredNew = self.applyArchiveOverrides(page.items, fetchedAt: Date()).filter { item in
+                    !item.isSubagent &&
+                    item.isArchived &&
+                    !self.pendingDeleteCascadeIDs.contains(item.id) &&
+                    self.recentlyDeletedIDs[item.id] == nil &&
+                    !deletedIDs.contains(item.id)
+                }
+                if shouldReset {
+                    self.archivedPageItems = filteredNew
+                } else {
+                    var seen = Set(self.archivedPageItems.map(\.id))
+                    var merged = self.archivedPageItems
+                    for item in filteredNew where seen.insert(item.id).inserted {
+                        merged.append(item)
+                    }
+                    self.archivedPageItems = merged
+                }
+                self.archivedTotalCount = page.total
+                self.archivedHasMore = page.hasMore
+                self.archivedNextOffset = page.nextOffset
+                self.archivedCompletedQuery = query
+                if query.isEmpty {
+                    self.serverArchivedCount = page.total
+                }
+                self.isLoadingArchivedPage = false
+            } catch let APIError.serverError(statusCode, _) where statusCode == 404 {
+                guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == startEpoch else { return }
+                // Legacy gateway without /gateway/conversations/archived: silently degrade to local archived list.
+                self.serverArchivedCount = nil
+                self.archivedPageItems = []
+                self.archivedTotalCount = 0
+                self.archivedHasMore = false
+                self.archivedNextOffset = 0
+                self.archivedLoadedQuery = ""
+                self.archivedCompletedQuery = ""
+                self.archivedErrorMessage = nil
+                self.isLoadingArchivedPage = false
+            } catch {
+                guard !Task.isCancelled, GatewayRuntimeState.shared.epoch == startEpoch else { return }
+                self.archivedErrorMessage = error.localizedDescription
+                self.isLoadingArchivedPage = false
+            }
+        }
+        archivedFetchTask = task
+        await task.value
+    }
+
+    @MainActor
+    public func loadMoreArchivedIfNeeded(currentItemID: String) {
+        guard selectedWorkspaceFilter == .archived,
+              serverArchivedCount != nil,
+              archivedHasMore,
+              !isLoadingArchivedPage else { return }
+        let items = archivedConversations
+        guard let idx = items.firstIndex(where: { $0.id == currentItemID }) else { return }
+        if idx >= max(0, items.count - 8) {
+            Task { @MainActor [weak self] in
+                await self?.loadArchivedConversationsPage(reset: false)
+            }
         }
     }
 
@@ -172,9 +827,10 @@ public final class ConversationListViewModel {
         visibleConversations.count
     }
 
-    /// 按当前选中的工作区/Chat 过滤后的会话列表。
+    /// 按当前选中的工作区/Chat/已归档过滤后的会话列表。
     public var workspaceFilteredConversations: [ConversationItem] {
         guard let filter = selectedWorkspaceFilter else { return visibleConversations }
+        if filter.isArchived { return archivedConversations }
         return visibleConversations.filter { filter.matches($0) }
     }
 
@@ -182,25 +838,44 @@ public final class ConversationListViewModel {
         workspaceFilteredConversations.count
     }
 
-    /// 供筛选条下拉菜单使用的工作区列表（含 Chat 与各项目，按最近活跃倒序排列）。
+    /// 当开启工作区筛选时，其他工作区中被隐藏的待审批/等输入会话数量（方案 B 盲区兜底）。
+    public var hiddenPendingApprovalCount: Int {
+        guard let filter = selectedWorkspaceFilter else { return 0 }
+        return visibleConversations.reduce(into: 0) { count, item in
+            if item.status.needsAction && !filter.matches(item) {
+                count += 1
+            }
+        }
+    }
+
+    /// 供筛选条下拉菜单使用的工作区列表，按当前会话排序设置排列各项目。
     public var availableWorkspaceFilters: [WorkspaceFilterOption] {
         var chatCount = 0
         var chatLatest: Date = .distantPast
-        var workspaces: [String: (count: Int, latest: Date)] = [:]
+        var workspaces: [String: (count: Int, latest: Date, isScheduled: Bool)] = [:]
+
+        let order = settings.conversationListOrder
+        func orderingDate(_ item: ConversationItem) -> Date {
+            switch order {
+            case .recentActivity: item.effectiveLastModified
+            case .creationTime: item.createdAt ?? .distantPast
+            }
+        }
 
         for item in visibleConversations {
-            let modified = item.effectiveLastModified
+            let orderedAt = orderingDate(item)
             if item.isPureChat {
                 chatCount += 1
-                if modified > chatLatest { chatLatest = modified }
+                if orderedAt > chatLatest { chatLatest = orderedAt }
             } else {
                 let name = item.workspaceName
                 if var entry = workspaces[name] {
                     entry.count += 1
-                    if modified > entry.latest { entry.latest = modified }
+                    if orderedAt > entry.latest { entry.latest = orderedAt }
+                    if item.isScheduledTask { entry.isScheduled = true }
                     workspaces[name] = entry
                 } else {
-                    workspaces[name] = (1, modified)
+                    workspaces[name] = (1, orderedAt, item.isScheduledTask)
                 }
             }
         }
@@ -210,7 +885,7 @@ public final class ConversationListViewModel {
             result.append(WorkspaceFilterOption(filter: .chat, count: chatCount, latestModified: chatLatest))
         }
         let sortedProjects = workspaces
-            .map { WorkspaceFilterOption(filter: .workspace($0.key), count: $0.value.count, latestModified: $0.value.latest) }
+            .map { WorkspaceFilterOption(filter: .workspace($0.key), count: $0.value.count, latestModified: $0.value.latest, isScheduledTask: $0.value.isScheduled) }
             .sorted { a, b in
                 if a.latestModified != b.latestModified {
                     return a.latestModified > b.latestModified
@@ -218,7 +893,17 @@ public final class ConversationListViewModel {
                 return a.filter.displayName.localizedCaseInsensitiveCompare(b.filter.displayName) == .orderedAscending
             }
         result.append(contentsOf: sortedProjects)
+        let archCount = archivedCount
+        if archCount > 0 {
+            let latestArchived = archivedConversations.map(orderingDate).max() ?? .distantPast
+            result.append(WorkspaceFilterOption(filter: .archived, count: archCount, latestModified: latestArchived))
+        }
         return result
+    }
+
+    public func isScheduledWorkspaceFilter(_ filter: WorkspaceFilter) -> Bool {
+        guard case .workspace(let name) = filter else { return false }
+        return visibleConversations.contains { !$0.isPureChat && $0.workspaceName == name && $0.isScheduledTask }
     }
 
     // MARK: - 会话内容搜索（language_server SearchConversations）
@@ -232,587 +917,149 @@ public final class ConversationListViewModel {
 
     public var contentHits: [ContentSearchHit] = []
     public var isSearchingContent: Bool = false
-    private var contentSearchTask: Task<Void, Never>? = nil
+    @ObservationIgnored var contentSearchTask: Task<Void, Never>? = nil
 
     /// 输入停顿 350ms 后再查；少于 2 个字符不查（单字命中太泛）。由视图在 searchQuery 变化时调用。
     public func scheduleContentSearch() {
         contentSearchTask?.cancel()
+        contentSearchTask = nil
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         // 当前 Antigravity 没有 SearchConversations 时只保留按标题过滤，不再发必然失败的请求
         guard GatewayCompatStore.shared.isAvailable(GatewayFeature.search),
               query.unicodeScalars.count >= 2, let baseURL = settings.serverURL else {
-            contentHits = []
-            isSearchingContent = false
+            if !contentHits.isEmpty { contentHits = [] }
+            if isSearchingContent { isSearchingContent = false }
             return
         }
-        isSearchingContent = true
+        // Defer `isSearchingContent = true` past the typing debounce so `.onChange(of: searchQuery)`
+        // never mutates observed view state synchronously inside the same SwiftUI `.searchable` frame.
         contentSearchTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             guard !Task.isCancelled, let self else { return }
+            if !self.isSearchingContent {
+                self.isSearchingContent = true
+            }
             do {
                 let results = try await self.apiClient.searchConversations(query: query, baseURL: baseURL)
                 guard !Task.isCancelled else { return }
                 let byID = Dictionary(self.workspaceFilteredConversations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                let allByID = Dictionary(self.conversations.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
                 self.contentHits = results.compactMap { r in
-                    byID[r.cascadeId].map { ContentSearchHit(result: r, item: $0) }
+                    if let existing = byID[r.cascadeId] {
+                        if r.isSideQuestion == true && (!existing.isSideQuestion || existing.branchParentId == nil) {
+                            let parentId = r.parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let parent = parentId.flatMap { allByID[$0] }
+                            let enriched = ConversationItem(
+                                id: existing.id,
+                                title: existing.title,
+                                status: existing.status,
+                                stepCount: existing.stepCount,
+                                workspaceName: existing.workspaceName,
+                                projectID: existing.projectID,
+                                workspaceURI: existing.workspaceURI,
+                                createdAt: existing.createdAt,
+                                lastModified: existing.lastModified,
+                                isSubagent: existing.isSubagent,
+                                isUnread: existing.isUnread,
+                                draftProject: existing.draftProject,
+                                parentConversationId: existing.parentConversationId,
+                                nestingDepth: existing.nestingDepth,
+                                isPinned: existing.isPinned,
+                                hasRunningTasks: existing.hasRunningTasks,
+                                hasRunningSubagents: existing.hasRunningSubagents,
+                                hasSwarm: existing.hasSwarm,
+                                swarmWorkingCount: existing.swarmWorkingCount,
+                                swarmTotalMembers: existing.swarmTotalMembers,
+                                currentBranch: existing.currentBranch,
+                                pullRequest: existing.pullRequest,
+                                isSideQuestion: true,
+                                branchParentId: parentId?.isEmpty == false ? parentId : existing.branchParentId,
+                                branchParentTitle: parent?.title ?? existing.branchParentTitle,
+                                forkStepIndex: existing.forkStepIndex,
+                                repoName: existing.repoName,
+                                environmentKind: existing.environmentKind,
+                                environmentName: existing.environmentName,
+                                remoteControlHost: existing.remoteControlHost
+                            )
+                            return ContentSearchHit(result: r, item: enriched)
+                        }
+                        return ContentSearchHit(result: r, item: existing)
+                    }
+                    // Antigravity 2.35 parity: preserve /btw side-question hits even when not directly listed.
+                    if r.isSideQuestion == true {
+                        let parentId = r.parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let parent = parentId.flatMap { allByID[$0] }
+                        if let filter = self.selectedWorkspaceFilter {
+                            if let parent, !filter.matches(parent) { return nil }
+                        }
+                        let synth = ConversationItem(
+                            id: r.cascadeId,
+                            title: r.title.isEmpty ? String(localized: "未命名会话") : r.title,
+                            status: .idle,
+                            stepCount: 0,
+                            workspaceName: parent?.workspaceName ?? r.workspaceName ?? "Chat",
+                            lastModified: nil,
+                            isSideQuestion: true,
+                            branchParentId: parentId?.isEmpty == false ? parentId : nil,
+                            branchParentTitle: parent?.title,
+                            remoteControlHost: parent?.remoteControlHost
+                        )
+                        return ContentSearchHit(result: r, item: synth)
+                    }
+                    return nil
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                self.contentHits = []
-            }
-            self.isSearchingContent = false
-        }
-    }
-
-    public static func sortItems(_ items: [ConversationItem]) -> [ConversationItem] {
-        items.sorted { a, b in
-            if a.isPinned != b.isPinned {
-                return a.isPinned && !b.isPinned
-            }
-            return a.effectiveLastModified > b.effectiveLastModified
-        }
-    }
-
-    public var filteredConversations: [ConversationItem] {
-        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let scoped = workspaceFilteredConversations
-        if q.isEmpty { return scoped }
-        return scoped.filter {
-            $0.title.lowercased().contains(q) ||
-            $0.workspaceName.lowercased().contains(q) ||
-            $0.id.lowercased().contains(q)
-        }
-    }
-    
-    public func reloadFromCache() {
-        let drafts = cacheManager.loadLocalDraftConversations()
-        let cached = cacheManager.loadConversations().filter { !$0.isSubagent && !$0.isDraft }
-        let draftIds = Set(drafts.map(\.id))
-        let nonDraftCached = cached.filter { !draftIds.contains($0.id) }
-        if !nonDraftCached.isEmpty || !drafts.isEmpty {
-            let pinnedIds = cacheManager.getPinnedConversationIDs()
-            let all = (drafts + nonDraftCached).map { $0.withPinned(pinnedIds.contains($0.id)) }
-            self.conversations = Self.sortItems(all)
-            self.markReorderedNow()
-        }
-    }
-    
-    @MainActor
-    public func resumeActive() async {
-        let now = Date()
-        guard now.timeIntervalSince(lastResumeTime) > 1.0 else { return }
-        lastResumeTime = now
-        
-        // Don't trust an old green dot after the app was suspended: reconnect when the heartbeat went stale.
-        eventsClient.reconnectIfStale()
-        reloadFromCache()
-        await fetchConversations(isBackgroundPoll: !conversations.isEmpty)
-    }
-    
-    public func startAutoRefresh() {
-        guard settings.isPaired else { return }
-        BackgroundKeepAliveManager.shared.onWakeCheck = { [weak self] in
-            guard let self, self.settings.isPaired else { return }
-            self.eventsClient.reconnectIfStale(maxAge: 15)
-            Task { await self.fetchConversations(isBackgroundPoll: true) }
-        }
-        BackgroundKeepAliveManager.shared.onHeartbeatTick = { [weak self] in
-            guard let self, self.settings.isPaired else { return }
-            self.eventsClient.reconnectIfStale(maxAge: 18)
-            if !self.eventsClient.isConnected || LocalAlertWatcher.shared.hasActiveTrackedWork {
-                Task { await self.fetchConversations(isBackgroundPoll: true) }
-            }
-        }
-        guard pollTask == nil else {
-            eventsClient.reconnectIfStale(maxAge: 15)
-            return
-        }
-        eventsClient.onChange = { [weak self] in
-            guard let self else { return }
-            Task { await self.fetchConversations(isBackgroundPoll: true) }
-        }
-        eventsClient.onConnectionStateChange = { [weak self] _ in
-            guard let self, self.pollTask != nil else { return }
-            self.restartPollLoop()
-        }
-        eventsClient.start(baseURL: { [weak self] in self?.settings.serverURL })
-        restartPollLoop()
-    }
-
-    private func restartPollLoop() {
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { break }
-                let connectedAtStart = self.eventsClient.isConnected
-                let hasRunning = self.conversations.contains(where: {
-                    $0.status.isRunning || $0.status.needsAction || $0.hasRunningTasks || $0.hasRunningSubagents
-                }) || LocalAlertWatcher.shared.hasActiveTrackedWork
-                let waitSeconds: Int
-                if hasRunning {
-                    waitSeconds = connectedAtStart ? 3 : 2
-                } else {
-                    waitSeconds = connectedAtStart ? 30 : 10
-                }
-                try? await Task.sleep(nanoseconds: UInt64(waitSeconds) * 1_000_000_000)
-                guard !Task.isCancelled else { break }
-                guard self.settings.isPaired else { break }
-                await self.fetchConversations(isBackgroundPoll: true)
-            }
-        }
-    }
-    
-    public func stopAutoRefresh() {
-        pollTask?.cancel()
-        pollTask = nil
-        pendingReorderTask?.cancel()
-        pendingReorderTask = nil
-        eventsClient.onConnectionStateChange = nil
-        eventsClient.stop()
-        eventsClient.onChange = nil
-    }
-    
-    @MainActor
-    public func fetchConversations(isBackgroundPoll: Bool = false) async {
-        if conversations.isEmpty {
-            let drafts = cacheManager.loadLocalDraftConversations()
-            let cached = cacheManager.loadConversations().filter { !$0.isSubagent && !$0.isDraft }
-            let draftIds = Set(drafts.map(\.id))
-            let nonDraftCached = cached.filter { !draftIds.contains($0.id) }
-            if !nonDraftCached.isEmpty || !drafts.isEmpty {
-                self.conversations = drafts + nonDraftCached
-                self.cacheManager.prewarmSessions(for: nonDraftCached.prefix(15).map(\.id))
-            }
-        }
-        
-        guard settings.isPaired else {
-            return
-        }
-        
-        guard let url = settings.serverURL else {
-            if conversations.isEmpty {
-                self.errorMessage = String(localized: "请在设置中配置有效的服务器地址")
-            }
-            return
-        }
-        
-        if !isBackgroundPoll && conversations.isEmpty {
-            self.isLoading = true
-        }
-        if !isBackgroundPoll {
-            self.errorMessage = nil
-        }
-        
-        // 升级自检结果随列表刷新（轮询很频繁，自检结果只在 Antigravity 重启/升级时才变，30 秒内不重复请求）
-        if Date().timeIntervalSince(lastCompatRefresh) > 30 {
-            lastCompatRefresh = Date()
-            Task { await apiClient.refreshGatewayCompat(baseURL: url) }
-        }
-        
-        do {
-            let items = try await apiClient.fetchConversations(baseURL: url)
-            purgeExpiredTombstones()
-            let cleaned = items.filter { item in
-                !item.isSubagent &&
-                !item.isDraft &&
-                !self.pendingDeleteCascadeIDs.contains(item.id) &&
-                (self.recentlyDeletedIDs[item.id] == nil) &&
-                !self.cacheManager.isDeletedConversation(cascadeId: item.id)
-            }
-            let existingMap = Dictionary(self.conversations.map { ($0.id, $0.title) }, uniquingKeysWith: { _, new in new })
-            let enriched = cleaned.map { item -> ConversationItem in
-                let currentT = item.title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-                if currentT.isEmpty || currentT == "未命名会话" {
-                    if let knownTitle = existingMap[item.id], !knownTitle.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty, knownTitle != "未命名会话" {
-                        return item.withTitle(knownTitle)
-                    }
-                    if let cachedTitle = self.cacheManager.cachedSessionTitle(for: item.id), !cachedTitle.isEmpty {
-                        return item.withTitle(cachedTitle)
-                    }
-                }
-                return item
-            }
-            let drafts = cacheManager.loadLocalDraftConversations()
-            let draftIds = Set(drafts.map(\.id))
-            let nonDraftEnriched = enriched.filter { !draftIds.contains($0.id) && !$0.isDraft }
-            let sorted = Self.sortItems(drafts + nonDraftEnriched)
-            let all = applyReorderBuffer(sorted: sorted, forceReorder: !isBackgroundPoll)
-            updateConversationsWithAnimation(all)
-            cacheManager.saveConversations(nonDraftEnriched)
-            cacheManager.prewarmSessions(for: all.prefix(15).map(\.id))
-            ActivityManager.shared.syncWithConversations(nonDraftEnriched)
-            QuotaWidgetStore.shared.publishConversationsFromApp(items: nonDraftEnriched, isDemo: settings.isDemoMode)
-            WatchSyncManager.shared.updateConversations(nonDraftEnriched)
-            Task {
-                await LocalAlertWatcher.shared.scan(conversations: nonDraftEnriched, baseURL: url)
-            }
-            self.isLoading = false
-        } catch {
-            // Auto-failover: if current endpoint failed, probe candidate endpoints and retry once with alternative
-            if let elected = await ConnectionManager.shared.probeEndpoints(),
-               let retryURL = URL(string: elected), retryURL != url {
-                do {
-                    let items = try await apiClient.fetchConversations(baseURL: retryURL)
-                    purgeExpiredTombstones()
-                    let cleaned = items.filter { item in
-                        !item.isSubagent &&
-                        !item.isDraft &&
-                        !self.pendingDeleteCascadeIDs.contains(item.id) &&
-                        (self.recentlyDeletedIDs[item.id] == nil) &&
-                        !self.cacheManager.isDeletedConversation(cascadeId: item.id)
-                    }
-                    let existingMap = Dictionary(self.conversations.map { ($0.id, $0.title) }, uniquingKeysWith: { _, new in new })
-                    let enriched = cleaned.map { item -> ConversationItem in
-                        let currentT = item.title.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-                        if currentT.isEmpty || currentT == "未命名会话" {
-                            if let knownTitle = existingMap[item.id], !knownTitle.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines).isEmpty, knownTitle != "未命名会话" {
-                                return item.withTitle(knownTitle)
-                            }
-                            if let cachedTitle = self.cacheManager.cachedSessionTitle(for: item.id), !cachedTitle.isEmpty {
-                                return item.withTitle(cachedTitle)
-                            }
-                        }
-                        return item
-                    }
-                    let drafts = cacheManager.loadLocalDraftConversations()
-                    let draftIds = Set(drafts.map(\.id))
-                    let nonDraftEnriched = enriched.filter { !draftIds.contains($0.id) && !$0.isDraft }
-                    let pinnedIds = cacheManager.getPinnedConversationIDs()
-                    let all = (drafts + nonDraftEnriched).map { $0.withPinned(pinnedIds.contains($0.id)) }
-                    let buffered = applyReorderBuffer(sorted: Self.sortItems(all), forceReorder: !isBackgroundPoll)
-                    updateConversationsWithAnimation(buffered)
-                    cacheManager.saveConversations(nonDraftEnriched)
-                    cacheManager.prewarmSessions(for: all.prefix(15).map(\.id))
-                    ActivityManager.shared.syncWithConversations(nonDraftEnriched)
-                    QuotaWidgetStore.shared.publishConversationsFromApp(items: nonDraftEnriched, isDemo: settings.isDemoMode)
-                    WatchSyncManager.shared.updateConversations(nonDraftEnriched)
-                    Task {
-                        await LocalAlertWatcher.shared.scan(conversations: nonDraftEnriched, baseURL: retryURL)
-                    }
-                    self.isLoading = false
-                    self.errorMessage = nil
-                    await fetchQuotas()
-                    await ModelCatalogStore.shared.refreshIfNeeded(settings: settings, baseURL: retryURL)
-                    return
-                } catch {
-                    // Fallthrough to standard error handling
+                if !self.contentHits.isEmpty {
+                    self.contentHits = []
                 }
             }
-            if conversations.isEmpty {
-                self.errorMessage = error.localizedDescription
-            }
-            self.isLoading = false
-        }
-        
-        await fetchQuotas()
-        await fetchGlobalBackgroundTasks()
-        if let url = settings.serverURL {
-            await ModelCatalogStore.shared.refreshIfNeeded(settings: settings, baseURL: url)
-        }
-    }
-
-    @MainActor
-    public func updateGlobalBackgroundTasks(_ tasks: [GlobalBackgroundTaskItem]) {
-        let wasEmpty = self.globalBackgroundTasks.isEmpty
-        let isNowEmpty = tasks.isEmpty
-        if wasEmpty != isNowEmpty {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                self.globalBackgroundTasks = tasks
-            }
-        } else {
-            self.globalBackgroundTasks = tasks
-        }
-    }
-
-    @MainActor
-    public func fetchGlobalBackgroundTasks() async {
-        guard settings.isPaired, let url = settings.serverURL else { return }
-        if let tasks = try? await apiClient.fetchGlobalBackgroundTasks(baseURL: url) {
-            updateGlobalBackgroundTasks(tasks)
-        }
-    }
-    
-    private var lastQuotaFetchTime: Date = .distantPast
-    private let quotaRefreshInterval: TimeInterval = 300 // 5 minutes
-    
-    @MainActor
-    public func fetchQuotas(force: Bool = false) async {
-        guard settings.isPaired else { return }
-        let now = Date()
-        if !force && now.timeIntervalSince(lastQuotaFetchTime) < quotaRefreshInterval && quotaResponse != nil {
-            return
-        }
-        guard let url = settings.serverURL else { return }
-        do {
-            self.quotaResponse = try await apiClient.fetchCockpitQuotas(baseURL: url)
-            self.lastQuotaFetchTime = now
-            publishQuotaToWidget()
-        } catch {
-            // Silently ignore quota fetch error to not disturb chat list
-        }
-    }
-
-    @MainActor
-    public func publishQuotaToWidget() {
-        settings.syncWidgetConfiguration(reloadWidget: false)
-        LocalAlertWatcher.shared.observeQuota(quotaResponse)
-        let emailMasked = UserDefaults.standard.bool(forKey: "cockpit_email_masked")
-        QuotaWidgetStore.shared.publishFromApp(
-            response: quotaResponse,
-            preferredBucket: settings.selectedQuotaBucket,
-            paceCursorEnabled: settings.weeklyPaceCursorEnabled,
-            isEmailMasked: emailMasked,
-            isDemo: settings.isDemoMode
-        )
-        WatchSyncManager.shared.scheduleContextSync()
-    }
-
-    @MainActor
-    public func fetchTokenHistory(force: Bool = false) async {
-        guard settings.isPaired else { return }
-        if !force && tokenHistory != nil && isLoadingTokenHistory { return }
-        guard let url = settings.serverURL else { return }
-        isLoadingTokenHistory = true
-        defer { isLoadingTokenHistory = false }
-        do {
-            self.tokenHistory = try await apiClient.fetchTokenHistory(baseURL: url, force: force)
-        } catch {
-            // Silently ignore token history error
-        }
-    }
-    
-    @MainActor
-    public func switchCockpitAccount(id: String) async throws {
-        guard let url = settings.serverURL else { return }
-        try await apiClient.switchCockpitAccount(baseURL: url, accountId: id)
-        await fetchQuotas(force: true)
-        await ModelCatalogStore.shared.refresh(settings: settings, baseURL: url, force: true)
-    }
-    
-    @MainActor
-    public func refreshCockpitQuotas() async throws {
-        guard let url = settings.serverURL else { return }
-        let initialUpdatedAt = self.quotaResponse?.updatedAt ?? 0
-        
-        // 1. Trigger refresh on gateway (gateway will wait up to 10s for updates)
-        let directRes = try? await apiClient.refreshCockpitQuotas(baseURL: url)
-        if let direct = directRes, direct.updatedAt > initialUpdatedAt {
-            self.quotaResponse = direct
-            self.lastQuotaFetchTime = Date()
-            publishQuotaToWidget()
-            return
-        }
-        
-        // 2. Poll for updated data if background batch refresh across accounts takes longer (e.g. 5 accounts take ~70-90s)
-        let startTime = Date()
-        while Date().timeIntervalSince(startTime) < 90 {
-            try await Task.sleep(nanoseconds: 1_500_000_000)
-            if let res = try? await apiClient.fetchCockpitQuotas(baseURL: url) {
-                if res.updatedAt > initialUpdatedAt {
-                    self.quotaResponse = res
-                    self.lastQuotaFetchTime = Date()
-                    publishQuotaToWidget()
-                    return
-                }
+            if self.isSearchingContent {
+                self.isSearchingContent = false
             }
         }
-        
-        // Final fallback fetch
-        if let res = try? await apiClient.fetchCockpitQuotas(baseURL: url) {
-            self.quotaResponse = res
-            self.lastQuotaFetchTime = Date()
-            publishQuotaToWidget()
-        }
-    }
-    
-    private func markReorderedNow() {
-        lastReorderUptime = ProcessInfo.processInfo.systemUptime
-        pendingReorderTask?.cancel()
-        pendingReorderTask = nil
     }
 
-    private func applyReorderBuffer(sorted: [ConversationItem], forceReorder: Bool) -> [ConversationItem] {
-        let now = ProcessInfo.processInfo.systemUptime
-        if forceReorder || conversations.isEmpty || lastReorderUptime == 0 || (now - lastReorderUptime) >= Self.reorderCooldownSeconds {
-            markReorderedNow()
-            return sorted
-        }
-
-        let newById = Dictionary(uniqueKeysWithValues: sorted.map { ($0.id, $0) })
-        let prevIDs = conversations.map(\.id)
-        let prevIDSet = Set(prevIDs)
-        let preserved = prevIDs.compactMap { newById[$0] }
-        let added = sorted.filter { !prevIDSet.contains($0.id) }
-
-        let buffered = (added.filter { $0.isPinned } + preserved.filter { $0.isPinned }) +
-            (added.filter { !$0.isPinned } + preserved.filter { !$0.isPinned })
-
-        let orderChanged = buffered.map(\.id) != sorted.map(\.id)
-        if orderChanged {
-            if pendingReorderTask == nil {
-                let remaining = max(0.05, Self.reorderCooldownSeconds - (now - lastReorderUptime))
-                pendingReorderTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
-                    self?.flushPendingReorder()
-                }
-            }
-        } else {
-            pendingReorderTask?.cancel()
-            pendingReorderTask = nil
-        }
-        return buffered
+    public var isGroupedByWorkspace: Bool {
+        let allowsGrouping = selectedWorkspaceFilter == nil || selectedWorkspaceFilter == .archived
+        return allowsGrouping && settings.conversationGroupBy != .none
     }
 
-    private func flushPendingReorder() {
-        pendingReorderTask = nil
-        guard !conversations.isEmpty else { return }
-        let sorted = Self.sortItems(conversations)
-        lastReorderUptime = ProcessInfo.processInfo.systemUptime
-        if sorted.map(\.id) != conversations.map(\.id) {
-            updateConversationsWithAnimation(sorted)
-            cacheManager.saveConversations(sorted.filter { !$0.isDraft && !$0.isSubagent })
-        }
+    var canReorderConversations: Bool {
+        settings.conversationListOrder == .creationTime &&
+            selectedStatusFilter == .all &&
+            (selectedWorkspaceFilter != nil || settings.conversationGroupBy == .project) &&
+            selectedWorkspaceFilter != .archived && selectedWorkspaceFilter != .starred &&
+            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private func updateConversationsWithAnimation(_ newItems: [ConversationItem]) {
-        let oldIDs = self.conversations.map(\.id)
-        let newIDs = newItems.map(\.id)
-        if oldIDs != newIDs && !oldIDs.isEmpty {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                self.conversations = newItems
-            }
-        } else {
-            self.conversations = newItems
-        }
+    var canDragReorderConversations: Bool {
+        selectedStatusFilter == .all &&
+            (selectedWorkspaceFilter != nil || settings.conversationGroupBy == .project) &&
+            selectedWorkspaceFilter != .archived && selectedWorkspaceFilter != .starred &&
+            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    @MainActor
-    public func upsertConversation(_ item: ConversationItem) {
-        guard !item.isSubagent && !item.isDraft && !pendingDeleteCascadeIDs.contains(item.id) && recentlyDeletedIDs[item.id] == nil else { return }
-        let resolved = item.withPinned(cacheManager.isPinned(cascadeId: item.id))
-        var updated = conversations
-        if let idx = updated.firstIndex(where: { $0.id == resolved.id }) {
-            updated[idx] = resolved
-        } else {
-            updated.append(resolved)
-        }
-        let sorted = Self.sortItems(updated)
-        markReorderedNow()
-        updateConversationsWithAnimation(sorted)
+    var canDragReorderFolders: Bool {
+        selectedStatusFilter == .all &&
+            selectedWorkspaceFilter == nil &&
+            settings.conversationGroupBy == .project &&
+            searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
-    
-    @MainActor
-    public func togglePin(item: ConversationItem) {
-        let newPinned = cacheManager.togglePin(cascadeId: item.id)
-        if let idx = conversations.firstIndex(where: { $0.id == item.id }) {
-            var updated = conversations
-            updated[idx] = updated[idx].withPinned(newPinned)
-            let sorted = Self.sortItems(updated)
-            markReorderedNow()
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.72)) {
-                self.conversations = sorted
-            }
-            cacheManager.saveConversations(sorted.filter { !$0.isDraft && !$0.isSubagent })
-        }
-        
-        guard let url = settings.serverURL, settings.isPaired else { return }
-        Task {
-            try? await apiClient.setConversationPinned(cascadeId: item.id, pinned: newPinned, baseURL: url)
-        }
-    }
-    
-    @MainActor
-    public func deleteConversation(item: ConversationItem) async {
-        if item.isDraft {
-            cacheManager.deleteLocalDraftSession(id: item.id)
-            cacheManager.clearDraft(key: item.id)
-            self.conversations.removeAll(where: { $0.id == item.id })
-            NotificationCenter.default.post(name: .conversationDraftDeleted, object: item.id)
-            return
-        }
-        
-        guard let url = settings.serverURL else {
-            self.errorMessage = String(localized: "请在设置中配置有效的服务器地址")
-            return
-        }
-        
-        // Immediately record tombstone to prevent polling/concurrent responses from reviving it
-        pendingDeleteCascadeIDs.insert(item.id)
-        recentlyDeletedIDs[item.id] = Date()
-        
-        let originalConversations = self.conversations
-        // Optimistic UI removal
-        self.conversations.removeAll(where: { $0.id == item.id })
-        self.cacheManager.deleteConversation(cascadeId: item.id)
-        if ActivityManager.shared.hasActiveActivity(for: item.id) {
-            ActivityManager.shared.endActivity(for: item.id, finalStatus: "CANCELLED")
-        }
-        
-        do {
-            try await apiClient.deleteConversation(cascadeId: item.id, baseURL: url)
-            // Succeeded: remove from active pending, but retain in recentlyDeletedIDs for tombstoneTTL
-            self.pendingDeleteCascadeIDs.remove(item.id)
-        } catch {
-            // Revert on failure
-            self.pendingDeleteCascadeIDs.remove(item.id)
-            self.recentlyDeletedIDs.removeValue(forKey: item.id)
-            self.conversations = originalConversations
-            self.cacheManager.saveConversations(originalConversations)
-            self.errorMessage = String(localized: "删除会话失败: \(error.localizedDescription)")
-        }
-    }
-    
-    @MainActor
-    public func renameConversation(item: ConversationItem, newTitle: String) async {
-        guard !item.isDraft else { return }
-        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard trimmed != item.title else { return }
-        
-        guard let url = settings.serverURL else {
-            self.errorMessage = String(localized: "请在设置中配置有效的服务器地址")
-            return
-        }
-        
-        let originalTitle = item.title
-        // Optimistic UI update
-        if let idx = self.conversations.firstIndex(where: { $0.id == item.id }) {
-            let old = self.conversations[idx]
-            self.conversations[idx] = ConversationItem(
-                id: old.id,
-                title: trimmed,
-                status: old.status,
-                stepCount: old.stepCount,
-                workspaceName: old.workspaceName,
-                lastModified: old.lastModified,
-                isSubagent: old.isSubagent,
-                isUnread: old.isUnread
-            )
-        }
-        self.cacheManager.updateConversationTitle(cascadeId: item.id, newTitle: trimmed)
-        ActivityManager.shared.updateTitle(cascadeId: item.id, newTitle: trimmed)
-        
-        do {
-            try await apiClient.renameConversation(cascadeId: item.id, newTitle: trimmed, baseURL: url)
-        } catch {
-            // Revert on failure
-            ActivityManager.shared.updateTitle(cascadeId: item.id, newTitle: originalTitle)
-            if let idx = self.conversations.firstIndex(where: { $0.id == item.id }) {
-                let old = self.conversations[idx]
-                self.conversations[idx] = ConversationItem(
-                    id: old.id,
-                    title: originalTitle,
-                    status: old.status,
-                    stepCount: old.stepCount,
-                    workspaceName: old.workspaceName,
-                    lastModified: old.lastModified,
-                    isSubagent: old.isSubagent,
-                    isUnread: old.isUnread
-                )
-            }
-            self.cacheManager.updateConversationTitle(cascadeId: item.id, newTitle: originalTitle)
-            self.errorMessage = String(localized: "重命名会话失败: \(error.localizedDescription)")
-        }
-    }
+
+    // Stored properties accessed by sibling extension files
+    @ObservationIgnored var cachedManualOrder: [String: [String]]? = nil
+    @ObservationIgnored var cachedManualOrderKey: String = ""
+    @ObservationIgnored var _cachedFilteredConversations: (key: FilteredCacheKey, items: [ConversationItem])? = nil
+    @ObservationIgnored var _cachedDerivedListSnapshot: (key: DerivedListSnapshotKey, snapshot: DerivedListSnapshot)? = nil
+    var lastQuotaFetchTime: Date = .distantPast
+    var lastObservedAccountEmail: String? = nil
+    let quotaRefreshInterval: TimeInterval = 300 // 5 minutes
+    var lastTokenHistoryFetchTime: Date = .distantPast
+    var lastTokenHistorySessionKey: String? = nil
+    /// Short 15-second client cooldown aligned with gateway's 15s incremental ledger cache,
+    /// so entering Token History renders cached numbers immediately and rolls smoothly to fresh data.
+    let tokenHistoryRefreshInterval: TimeInterval = 15
+    var isLazyRefreshingQuotas: Bool = false
+
 }

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"antigravity-mobile/internal/auth"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -13,15 +14,67 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-//go:embed index.html style.css js manifest.json manifest-en.json manifest-ja.json sw.js icons mermaid.min.js favicon.ico
+//go:generate python3 ../scripts/sync-web-i18n-gz.py
+//go:embed index.html share.html css js i18n/*.json.gz manifest.json manifest-zh-hant.json manifest-en.json manifest-ja.json manifest-tr.json manifest-vi.json manifest-ko.json manifest-pt-br.json manifest-ru.json manifest-es.json manifest-de.json manifest-fr.json manifest-id.json manifest-th.json manifest-it.json manifest-pl.json manifest-ar.json manifest-uk.json manifest-he.json manifest-ms.json sw.js icons mermaid.min.js favicon.ico
 var staticFiles embed.FS
+
+type bundledAssetSpec struct {
+	dir string
+	ext string
+}
+
+// bundledAssets maps logical single-URL web assets (served to browsers with zero
+// extra HTTP requests and unchanged SW/HTML references) to their modular fragment
+// directories, concatenated in ASCII lexicographical order byte-for-byte.
+var bundledAssets = map[string]bundledAssetSpec{
+	"style.css":     {dir: "css", ext: ".css"},
+	"js/chat.js":    {dir: "js/chat", ext: ".js"},
+	"js/nav.js":     {dir: "js/nav", ext: ".js"},
+	"js/media.js":   {dir: "js/media", ext: ".js"},
+	"js/init.js":    {dir: "js/init", ext: ".js"},
+	"js/phase3.js":  {dir: "js/phase3", ext: ".js"},
+	"js/cockpit.js": {dir: "js/cockpit", ext: ".js"},
+	"js/e2ee.js":    {dir: "js/e2ee", ext: ".js"},
+	"js/actions.js": {dir: "js/actions", ext: ".js"},
+}
+
+func readEmbeddedAsset(assetPath string) ([]byte, error) {
+	if spec, ok := bundledAssets[assetPath]; ok {
+		entries, err := staticFiles.ReadDir(spec.dir)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(e.Name(), spec.ext) {
+				names = append(names, e.Name())
+			}
+		}
+		if len(names) == 0 {
+			return nil, fs.ErrNotExist
+		}
+		sort.Strings(names)
+		var buf bytes.Buffer
+		for _, name := range names {
+			chunk, err := staticFiles.ReadFile(path.Join(spec.dir, name))
+			if err != nil {
+				return nil, err
+			}
+			buf.Write(chunk)
+		}
+		return buf.Bytes(), nil
+	}
+	return staticFiles.ReadFile(assetPath)
+}
 
 var gzipPool = sync.Pool{
 	New: func() interface{} {
@@ -33,30 +86,76 @@ var gzipPool = sync.Pool{
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	writer      *gzip.Writer
+	status      int
 	wroteHeader bool
+	decided     bool
 	skipGzip    bool
+	hijacked    bool
+	buf         []byte
 }
 
-func (g *gzipResponseWriter) WriteHeader(status int) {
-	if g.wroteHeader {
-		return
-	}
-	g.wroteHeader = true
-	ct := strings.ToLower(g.ResponseWriter.Header().Get("Content-Type"))
-	if status == http.StatusNoContent || status == http.StatusNotModified ||
-		g.ResponseWriter.Header().Get("Content-Encoding") != "" ||
+func shouldSkipGzipForHeaders(status int, h http.Header) bool {
+	ct := strings.ToLower(h.Get("Content-Type"))
+	return status == http.StatusNoContent || status == http.StatusResetContent ||
+		status == http.StatusNotModified || status == http.StatusPartialContent ||
+		(status >= 100 && status < 200) ||
+		h.Get("Content-Encoding") != "" ||
+		h.Get("Content-Range") != "" ||
 		strings.HasPrefix(ct, "application/connect+") ||
 		strings.HasPrefix(ct, "application/grpc") ||
 		strings.HasPrefix(ct, "text/event-stream") ||
 		alreadyCompressedType(ct) ||
-		knownSmallBody(g.ResponseWriter.Header().Get("Content-Length")) {
-		g.skipGzip = true
+		knownSmallBody(h.Get("Content-Length"))
+}
+
+func (g *gzipResponseWriter) startGzip() {
+	g.decided = true
+	g.skipGzip = false
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.writer = gz
+	h := g.ResponseWriter.Header()
+	h.Del("Content-Length")
+	if etag := h.Get("ETag"); etag != "" && !strings.HasPrefix(etag, "W/") {
+		h.Set("ETag", "W/"+etag)
+	}
+	h.Set("Content-Encoding", "gzip")
+	g.ResponseWriter.WriteHeader(g.status)
+}
+
+func (g *gzipResponseWriter) startPlain(finalLen int) {
+	g.decided = true
+	g.skipGzip = true
+	if finalLen >= 0 && g.ResponseWriter.Header().Get("Content-Length") == "" {
+		g.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(finalLen))
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+}
+
+func (g *gzipResponseWriter) WriteHeader(status int) {
+	if status >= 100 && status <= 199 && status != http.StatusSwitchingProtocols {
 		g.ResponseWriter.WriteHeader(status)
 		return
 	}
-	g.ResponseWriter.Header().Del("Content-Length")
-	g.ResponseWriter.Header().Set("Content-Encoding", "gzip")
-	g.ResponseWriter.WriteHeader(status)
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	g.status = status
+	h := g.ResponseWriter.Header()
+	if shouldSkipGzipForHeaders(status, h) {
+		g.startPlain(-1)
+		return
+	}
+	// If Content-Length is already known >= gzipMinSize and Content-Type is already set,
+	// we can start streaming gzip immediately without buffering.
+	if cl := h.Get("Content-Length"); cl != "" && h.Get("Content-Type") != "" {
+		if n, err := strconv.Atoi(cl); err == nil && n >= gzipMinSize {
+			g.startGzip()
+			return
+		}
+	}
+	// Defer compression decision until >= gzipMinSize bytes are written or Close()/Flush().
 }
 
 // gzipMinSize is the smallest body worth compressing: below it the gzip header, trailer and chunked
@@ -82,7 +181,7 @@ func alreadyCompressedType(ct string) bool {
 		strings.HasPrefix(ct, "application/x-7z"), strings.HasPrefix(ct, "application/x-rar"),
 		strings.HasPrefix(ct, "application/x-xz"), strings.HasPrefix(ct, "application/zstd"),
 		strings.HasPrefix(ct, "application/vnd.openxmlformats-officedocument."),
-		strings.HasPrefix(ct, "application/x-iwork-"),
+		strings.HasPrefix(ct, "application/vnd.ms-"),
 		strings.HasPrefix(ct, "application/octet-stream"):
 		return true
 	}
@@ -93,13 +192,109 @@ func (g *gzipResponseWriter) Write(b []byte) (int, error) {
 	if !g.wroteHeader {
 		g.WriteHeader(http.StatusOK)
 	}
-	if g.skipGzip {
+	if g.decided {
+		if g.skipGzip {
+			return g.ResponseWriter.Write(b)
+		}
+		return g.writer.Write(b)
+	}
+	if len(g.buf)+len(b) < gzipMinSize {
+		g.buf = append(g.buf, b...)
+		return len(b), nil
+	}
+
+	h := g.ResponseWriter.Header()
+	if h.Get("Content-Type") == "" {
+		var sample [512]byte
+		n := copy(sample[:], g.buf)
+		if n < len(sample) {
+			n += copy(sample[n:], b)
+		}
+		h.Set("Content-Type", http.DetectContentType(sample[:n]))
+	}
+	if shouldSkipGzipForHeaders(g.status, h) {
+		g.startPlain(-1)
+		if len(g.buf) > 0 {
+			buffered := g.buf
+			g.buf = nil
+			if _, err := g.ResponseWriter.Write(buffered); err != nil {
+				return 0, err
+			}
+		}
 		return g.ResponseWriter.Write(b)
+	}
+
+	g.startGzip()
+	if len(g.buf) > 0 {
+		buffered := g.buf
+		g.buf = nil
+		if _, err := g.writer.Write(buffered); err != nil {
+			return 0, err
+		}
 	}
 	return g.writer.Write(b)
 }
 
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		segs := strings.Split(part, ";")
+		coding := strings.ToLower(strings.TrimSpace(segs[0]))
+		if coding != "gzip" && coding != "x-gzip" {
+			continue
+		}
+		allowed := true
+		for _, param := range segs[1:] {
+			eqIdx := strings.IndexByte(param, '=')
+			if eqIdx <= 0 {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(param[:eqIdx]), "q") {
+				q, err := strconv.ParseFloat(strings.TrimSpace(param[eqIdx+1:]), 64)
+				if err != nil || q <= 0 || q != q {
+					allowed = false
+				}
+			}
+		}
+		if allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func addVaryAcceptEncoding(h http.Header) {
+	for _, existing := range h.Values("Vary") {
+		for _, token := range strings.Split(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
 func (g *gzipResponseWriter) Flush() {
+	if g.hijacked {
+		return
+	}
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if !g.decided {
+		if len(g.buf) > 0 && g.ResponseWriter.Header().Get("Content-Type") == "" {
+			g.ResponseWriter.Header().Set("Content-Type", http.DetectContentType(g.buf))
+		}
+		g.startPlain(-1)
+		if len(g.buf) > 0 {
+			buffered := g.buf
+			g.buf = nil
+			_, _ = g.ResponseWriter.Write(buffered)
+		}
+	}
 	if !g.skipGzip && g.writer != nil {
 		_ = g.writer.Flush()
 	}
@@ -108,23 +303,56 @@ func (g *gzipResponseWriter) Flush() {
 	}
 }
 
+func (g *gzipResponseWriter) Close() {
+	if g.hijacked || !g.wroteHeader {
+		return
+	}
+	if !g.decided {
+		if len(g.buf) > 0 && g.ResponseWriter.Header().Get("Content-Type") == "" {
+			g.ResponseWriter.Header().Set("Content-Type", http.DetectContentType(g.buf))
+		}
+		g.startPlain(len(g.buf))
+		if len(g.buf) > 0 {
+			buffered := g.buf
+			g.buf = nil
+			_, _ = g.ResponseWriter.Write(buffered)
+		}
+		return
+	}
+	if !g.skipGzip && g.writer != nil {
+		_ = g.writer.Close()
+		gzipPool.Put(g.writer)
+		g.writer = nil
+	}
+}
+
 func (g *gzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if h, ok := g.ResponseWriter.(http.Hijacker); ok {
+		g.hijacked = true
 		return h.Hijack()
 	}
 	return nil, nil, fmt.Errorf("response writer does not support hijacking")
 }
 
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
 // staticAsset is one embedded file with its validator and (lazily built) gzip variant.
 // embed.FS reports a zero ModTime, so http.FileServer can never answer conditional
 // requests; we derive a content-hash ETag instead and compress each file only once.
+// Assets embedded pre-compressed as <path>.gz (e.g. i18n/<lang>.json.gz) serve their
+// gzip payload directly with zero copy/compression and only gunzip lazily for non-gzip clients.
 type staticAsset struct {
-	name     string
-	raw      []byte
-	etag     string
-	ctype    string
-	gzOnce   sync.Once
-	gzipBody []byte
+	name          string
+	raw           []byte
+	rawLen        int
+	rawOnce       sync.Once
+	precompressed bool
+	etag          string
+	ctype         string
+	gzOnce        sync.Once
+	gzipBody      []byte
 }
 
 var (
@@ -148,21 +376,60 @@ func loadAsset(path string) (*staticAsset, bool) {
 	if ok {
 		return a, true
 	}
-	raw, err := staticFiles.ReadFile(path)
+	raw, err := readEmbeddedAsset(path)
+	var preGz []byte
+	precompressed := false
 	if err != nil {
-		return nil, false
+		// Fall back to a pre-compressed embedded artifact (<path>.gz, e.g. i18n/<lang>.json.gz)
+		// to keep the compiled Go binary lean while serving gzip browsers zero-copy.
+		if !strings.HasSuffix(path, ".gz") {
+			gzBytes, gzErr := staticFiles.ReadFile(path + ".gz")
+			if gzErr == nil {
+				preGz = gzBytes
+				precompressed = true
+			}
+		}
+		if !precompressed {
+			return nil, false
+		}
 	}
-	sum := sha256.Sum256(raw)
+
+	var sum [32]byte
+	if precompressed {
+		sum = sha256.Sum256(preGz)
+	} else {
+		sum = sha256.Sum256(raw)
+	}
 	ext := strings.ToLower(filepath.Ext(path))
 	ctype := mime.TypeByExtension(ext)
 	if ctype == "" {
-		ctype = http.DetectContentType(raw)
+		switch ext {
+		case ".woff2":
+			ctype = "font/woff2"
+		case ".woff":
+			ctype = "font/woff"
+		case ".json":
+			ctype = "application/json"
+		default:
+			if precompressed {
+				ctype = "application/octet-stream"
+			} else {
+				ctype = http.DetectContentType(raw)
+			}
+		}
 	}
 	a = &staticAsset{
-		name:  path,
-		raw:   raw,
-		etag:  `"` + hex.EncodeToString(sum[:8]) + `"`,
-		ctype: ctype,
+		name:          path,
+		rawLen:        len(raw),
+		precompressed: precompressed,
+		gzipBody:      preGz,
+		etag:          `"` + hex.EncodeToString(sum[:8]) + `"`,
+		ctype:         ctype,
+	}
+	// Avoid retaining duplicate uncompressed heap copies for compressible embedded assets
+	// (embed.FS already lives in read-only binary memory and 99%+ of clients request gzip).
+	if !precompressed && (!compressibleAsset(ext) || len(raw) < 1024) {
+		a.raw = raw
 	}
 	assetsMu.Lock()
 	if existing, ok := assets[path]; ok {
@@ -174,17 +441,53 @@ func loadAsset(path string) (*staticAsset, bool) {
 	return a, true
 }
 
-// gzipped returns the cached gzip variant, or nil when it would not be smaller.
-func (a *staticAsset) gzipped() []byte {
-	a.gzOnce.Do(func() {
-		if !compressibleAsset(strings.ToLower(filepath.Ext(a.name))) || len(a.raw) < 1024 {
+// identityBytes returns the uncompressed bytes, reading from embed.FS or lazily gunzipping on demand.
+func (a *staticAsset) identityBytes() []byte {
+	if !a.precompressed {
+		if a.raw != nil {
+			return a.raw
+		}
+		if plain, err := readEmbeddedAsset(a.name); err == nil {
+			return plain
+		}
+		return nil
+	}
+	a.rawOnce.Do(func() {
+		zr, err := gzip.NewReader(bytes.NewReader(a.gzipBody))
+		if err != nil {
 			return
 		}
+		defer zr.Close()
+		if plain, err := io.ReadAll(zr); err == nil {
+			a.raw = plain
+		}
+	})
+	return a.raw
+}
+
+// gzipped returns the cached gzip variant, or nil when it would not be smaller.
+func (a *staticAsset) gzipped() []byte {
+	if a.precompressed {
+		return a.gzipBody
+	}
+	a.gzOnce.Do(func() {
+		if !compressibleAsset(strings.ToLower(filepath.Ext(a.name))) || a.rawLen < 1024 {
+			return
+		}
+		src := a.raw
+		if src == nil {
+			var err error
+			src, err = readEmbeddedAsset(a.name)
+			if err != nil || len(src) < 1024 {
+				return
+			}
+		}
 		var buf bytes.Buffer
-		gw, _ := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-		_, _ = gw.Write(a.raw)
+		buf.Grow(len(src) / 3)
+		gw, _ := gzip.NewWriterLevel(&buf, gzip.DefaultCompression)
+		_, _ = gw.Write(src)
 		_ = gw.Close()
-		if buf.Len() < len(a.raw) {
+		if buf.Len() < len(src) {
 			a.gzipBody = buf.Bytes()
 		}
 	})
@@ -193,13 +496,24 @@ func (a *staticAsset) gzipped() []byte {
 
 func serveAsset(w http.ResponseWriter, r *http.Request, a *staticAsset) {
 	h := w.Header()
+	// Ensure PWA HTML always receives strict CSP even when served via adaptive Desktop-UA fallback
+	// (e.g. PC browser on agy CLI upstream), and keep the isolated embed sandbox host locked down.
+	if a.name == "index.html" {
+		h.Set("Content-Security-Policy", auth.StrictPWACSP)
+	} else if a.name == "js/embed_sandbox.html" {
+		h.Set("X-Frame-Options", "SAMEORIGIN")
+		h.Set("Content-Security-Policy", auth.EmbedSandboxCSP)
+	}
 	h.Set("ETag", a.etag)
 	h.Set("Content-Type", a.ctype)
-	h.Add("Vary", "Accept-Encoding")
+	if h.Get("X-Content-Type-Options") == "" {
+		h.Set("X-Content-Type-Options", "nosniff")
+	}
+	addVaryAcceptEncoding(h)
 
-	body := a.raw
+	var body []byte
 	// Range requests address the identity representation, so only use gzip for full-body GETs.
-	if r.Header.Get("Range") == "" && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+	if r.Header.Get("Range") == "" && acceptsGzip(r.Header.Get("Accept-Encoding")) {
 		if gz := a.gzipped(); gz != nil {
 			body = gz
 			h.Set("Content-Encoding", "gzip")
@@ -208,6 +522,9 @@ func serveAsset(w http.ResponseWriter, r *http.Request, a *staticAsset) {
 			// Distinct validator per representation, as required for shared caches.
 			h.Set("ETag", strings.TrimSuffix(a.etag, `"`)+`-gz"`)
 		}
+	}
+	if body == nil {
+		body = a.identityBytes()
 	}
 	// ServeContent handles If-None-Match (304), HEAD, Range and Content-Length.
 	http.ServeContent(w, r, a.name, time.Time{}, bytes.NewReader(body))
@@ -220,6 +537,15 @@ func Handler() http.Handler {
 		path := strings.TrimPrefix(r.URL.Path, "/")
 		if path == "" {
 			path = "index.html"
+		}
+		// Keep `/i18n/*` reserved exclusively for upstream Antigravity Desktop Web catalogs;
+		// serve Multigravity PWA translation packs from `/mgy-i18n/<lang>.json` backed by embedded `i18n/*.json.gz`.
+		if strings.HasPrefix(path, "i18n/") {
+			http.NotFound(w, r)
+			return
+		}
+		if rest, ok := strings.CutPrefix(path, "mgy-i18n/"); ok {
+			path = "i18n/" + rest
 		}
 
 		if a, ok := loadAsset(path); ok {
@@ -250,7 +576,7 @@ func Handler() http.Handler {
 func GzipHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead ||
-			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") ||
+			!acceptsGzip(r.Header.Get("Accept-Encoding")) ||
 			r.Header.Get("Range") != "" || // a compressed body would not match the requested byte range
 			strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket") ||
 			r.Header.Get("Sec-WebSocket-Key") != "" ||
@@ -261,18 +587,9 @@ func GzipHandler(next http.Handler) http.Handler {
 			return
 		}
 
-		w.Header().Add("Vary", "Accept-Encoding")
-		gz := gzipPool.Get().(*gzip.Writer)
-		defer gzipPool.Put(gz)
-
-		gz.Reset(w)
-
-		gzw := &gzipResponseWriter{ResponseWriter: w, writer: gz}
-		defer func() {
-			if !gzw.skipGzip {
-				_ = gz.Close()
-			}
-		}()
+		addVaryAcceptEncoding(w.Header())
+		gzw := &gzipResponseWriter{ResponseWriter: w}
+		defer gzw.Close()
 
 		next.ServeHTTP(gzw, r)
 	})

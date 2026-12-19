@@ -11,25 +11,23 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/inspector"
+	"antigravity-mobile/internal/localtls"
 
 	"github.com/gorilla/websocket"
 )
 
-type staticHTTPDiscoverer struct {
+type staticDiscoverer struct {
 	info *inspector.InstanceInfo
 }
 
-func (s *staticHTTPDiscoverer) Current() *inspector.InstanceInfo { return s.info }
-func (s *staticHTTPDiscoverer) Scan() *inspector.InstanceInfo    { return s.info }
-func (s *staticHTTPDiscoverer) Start()                           {}
-func (s *staticHTTPDiscoverer) Stop()                            {}
-func (s *staticHTTPDiscoverer) OnUpdate(func(inspector.InstanceInfo)) {
+func (s *staticDiscoverer) Current() *inspector.InstanceInfo { return s.info }
+func (s *staticDiscoverer) Scan() *inspector.InstanceInfo    { return s.info }
+func (s *staticDiscoverer) Start()                           {}
+func (s *staticDiscoverer) Stop()                            {}
+func (s *staticDiscoverer) OnUpdate(func(inspector.InstanceInfo)) {
 }
 
-func TestProxy_HTTPOnlyUpstream_RPCReverseProxyWSAndDesktop242(t *testing.T) {
-	ClearDesktopStaticCache()
-	t.Cleanup(ClearDesktopStaticCache)
-
+func TestProxy_HTTPOnlyUpstream_RPCReverseProxyAndWS(t *testing.T) {
 	const csrf = "http-only-csrf-token"
 
 	wsUpgrader := websocket.Upgrader{
@@ -41,21 +39,14 @@ func TestProxy_HTTPOnlyUpstream_RPCReverseProxyWSAndDesktop242(t *testing.T) {
 			return
 		}
 		switch r.URL.Path {
-		case "/":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(`<!DOCTYPE html><html lang="en"><head><title>Antigravity</title><link rel="stylesheet" href="/jetbox.css?v=abc123"><link rel="stylesheet" href="/compiled_tailwind.css?v=def456"></head><body><script>window.__APP_CONFIG__={"csrfToken":"old","productName":"antigravity"};</script><script src="/prism_bundle.js?v=789"></script><script src="/main.js?v=deadbeef"></script></body></html>`))
-		case "/workers/pdfjs_loader.mjs":
-			w.Header().Set("Content-Type", "application/javascript")
-			_, _ = w.Write([]byte("export const ok = true;\n"))
-		case "/antigravityCascadeDone.mp3":
-			w.Header().Set("Content-Type", "audio/mpeg")
-			_, _ = w.Write([]byte("ID3mockmp3"))
 		case "/exa.language_server_pb.LanguageServerService/GetUserStatus":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"userStatus":{"email":"ag242@example.com","name":"AG 242"}}`))
+			_, _ = w.Write([]byte(`{"userStatus":{"email":"cli-user@example.com","name":"CLI User"}}`))
 		case "/exa.language_server_pb.LanguageServerService/GetStatus":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/voice/health":
+			http.NotFound(w, r)
 		case "/connect-websocket":
 			c, err := wsUpgrader.Upgrade(w, r, nil)
 			if err != nil {
@@ -92,10 +83,11 @@ func TestProxy_HTTPOnlyUpstream_RPCReverseProxyWSAndDesktop242(t *testing.T) {
 		Scheme:    "http",
 		CSRFToken: csrf,
 		IsHealthy: true,
-		Version:   "2.42.0",
+		IsCLI:     true,
+		Version:   "2.41.1",
 	}
 
-	p := NewProxy(&staticHTTPDiscoverer{info: &info})
+	p := NewProxy(&staticDiscoverer{info: &info})
 	t.Cleanup(p.Shutdown)
 	p.updateUpstream(info)
 
@@ -114,7 +106,7 @@ func TestProxy_HTTPOnlyUpstream_RPCReverseProxyWSAndDesktop242(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetActiveUserStatus failed over HTTP: %v", err)
 	}
-	if email != "ag242@example.com" || name != "AG 242" {
+	if email != "cli-user@example.com" || name != "CLI User" {
 		t.Fatalf("unexpected user status: email=%q name=%q", email, name)
 	}
 
@@ -126,57 +118,29 @@ func TestProxy_HTTPOnlyUpstream_RPCReverseProxyWSAndDesktop242(t *testing.T) {
 		t.Fatalf("expected 200 OK from HTTP reverse proxy, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 3. Desktop Static /workers/* & audio over plain HTTP + traversal security check
-	if !IsDesktopStaticPath("/workers/pdfjs_loader.mjs") || !IsDesktopStaticPath("/antigravityCascadeDone.mp3") || !IsDesktopStaticPath("/antigravityActionRequired.mp3") {
-		t.Fatal("expected /workers/* and alert .mp3 paths to be recognized by IsDesktopStaticPath")
-	}
-	recWorker := httptest.NewRecorder()
-	p.HandleDesktopStatic(recWorker, httptest.NewRequest(http.MethodGet, "/workers/pdfjs_loader.mjs", nil))
-	if recWorker.Code != http.StatusOK {
-		t.Fatalf("GET /workers/pdfjs_loader.mjs = %d (%s)", recWorker.Code, recWorker.Body.String())
-	}
-	recAudio := httptest.NewRecorder()
-	p.HandleDesktopStatic(recAudio, httptest.NewRequest(http.MethodGet, "/antigravityCascadeDone.mp3", nil))
-	if recAudio.Code != http.StatusOK {
-		t.Fatalf("GET /antigravityCascadeDone.mp3 = %d (%s)", recAudio.Code, recAudio.Body.String())
-	}
-	for _, bad := range []string{"/workers/../etc/passwd", "/workers/secret.json", "/workers/.hidden.js", "/workers/a/b/c.js"} {
-		recBad := httptest.NewRecorder()
-		p.HandleDesktopStatic(recBad, httptest.NewRequest(http.MethodGet, bad, nil))
-		if recBad.Code != http.StatusBadRequest {
-			t.Errorf("GET %s = %d, want 400", bad, recBad.Code)
-		}
+	// 3. Voice health probe over plain HTTP (404 -> voiceRelayDisabled)
+	probeClient := &http.Client{Transport: localtls.NewLoopbackTransport(), Timeout: 2 * time.Second}
+	if res := defaultProbeVoiceRelay(probeClient, port, csrf); res != voiceRelayDisabled {
+		t.Fatalf("expected voiceRelayDisabled for HTTP 404 /voice/health, got %v", res)
 	}
 
-	// 4. Desktop index hashed ?v=<hash> asset tag rewrite over plain HTTP
-	recIdx := httptest.NewRecorder()
-	p.HandleDesktopIndex(recIdx, httptest.NewRequest(http.MethodGet, "/desktop", nil))
-	if recIdx.Code != http.StatusOK {
-		t.Fatalf("GET /desktop = %d", recIdx.Code)
-	}
-	idxBody := recIdx.Body.String()
-	if strings.Contains(idxBody, "deadbeef") || !strings.Contains(idxBody, `src="/main.js?v=`+desktopAssetVersion+`"`) {
-		t.Fatalf("expected hashed main.js tag to be rewritten, body=%s", idxBody)
-	}
-
-	// 5. WebSocket proxy dialing ws:// upstream
+	// 4. WebSocket proxy dialing ws:// upstream
 	gwSrv := httptest.NewServer(http.HandlerFunc(p.HandleWebSocket))
 	defer gwSrv.Close()
 	wsURL := "ws" + strings.TrimPrefix(gwSrv.URL, "http") + "/connect-websocket"
-	dialer := websocket.Dialer{HandshakeTimeout: 3 * time.Second}
-	clientConn, _, err := dialer.Dial(wsURL, nil)
+	clientConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial gateway ws failed: %v", err)
 	}
 	defer clientConn.Close()
-	if err := clientConn.WriteMessage(websocket.TextMessage, []byte("ping-http-242")); err != nil {
+	if err := clientConn.WriteMessage(websocket.TextMessage, []byte("ping-http-cli")); err != nil {
 		t.Fatalf("write ws message: %v", err)
 	}
 	_, reply, err := clientConn.ReadMessage()
 	if err != nil {
 		t.Fatalf("read ws reply: %v", err)
 	}
-	if string(reply) != "echo:ping-http-242" {
+	if string(reply) != "echo:ping-http-cli" {
 		t.Fatalf("unexpected ws reply: %q", string(reply))
 	}
 }

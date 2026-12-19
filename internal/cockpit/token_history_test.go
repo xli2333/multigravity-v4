@@ -1,7 +1,9 @@
 package cockpit
 
 import (
+	"bufio"
 	"encoding/hex"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,14 @@ import (
 )
 
 func TestCalculateCostUSD(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
+	t.Setenv("MULTIGRAVITY_DATA_DIR", "")
+	t.Setenv("COCKPIT_DATA_DIR", "")
+	t.Setenv("MGY_DISABLE_PRICING_SYNC", "1")
+	ResetDynamicPricingCache()
+	t.Cleanup(ResetDynamicPricingCache)
 	tests := []struct {
 		name      string
 		model     string
@@ -165,6 +175,7 @@ func TestParseModelFromUserSettings(t *testing.T) {
 func TestGetTokenHistory_PreservesDeletedSessionsAfterScan(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -225,6 +236,7 @@ func TestGetTokenHistory_PreservesDeletedSessionsAfterScan(t *testing.T) {
 func TestArchiveConversationTokens_BeforeDelete(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -259,6 +271,7 @@ func TestArchiveConversationTokens_BeforeDelete(t *testing.T) {
 func TestGetTokenHistory_LargeJSONLLineOver64KB(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -361,6 +374,7 @@ func TestGetTokenHistory_ResolvesSubagentModelFromConversationDB(t *testing.T) {
 
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -437,6 +451,7 @@ func TestGetTokenHistory_ResolvesSubagentModelFromConversationDB(t *testing.T) {
 func TestGetTokenHistory_ResolvesSubagentModelFromParentFallback(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -487,6 +502,7 @@ func TestGetTokenHistory_ResolvesSubagentModelFromParentFallback(t *testing.T) {
 func TestGetTokenHistory_NeverEmitsDefaultAndCleansLegacyDefaultLedger(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	cockpitDir := filepath.Join(tempHome, ".cockpit_tools")
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", cockpitDir)
 	t.Setenv("COCKPIT_DATA_DIR", "")
@@ -624,6 +640,7 @@ func TestTokenHistory_RejectsUnsafeConversationIdentifiers(t *testing.T) {
 
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	cockpitDir := filepath.Join(tempHome, ".cockpit_tools")
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", cockpitDir)
 	t.Setenv("COCKPIT_DATA_DIR", "")
@@ -658,6 +675,7 @@ func TestGetTokenHistory_StreamingMemoizesSiblingSubagentsAndBatchSummariesDB(t 
 
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -789,6 +807,7 @@ func encodeTestGenMetadataBlobWithUsage(slug, modelEnum, displayName, lastStepIn
 func TestGetTokenHistory_TopLevelModelAndPerModelBreakdown(t *testing.T) {
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -852,6 +871,7 @@ func TestGetTokenHistory_PureGoSQLiteReaderWithoutExternalTools(t *testing.T) {
 
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
 	t.Setenv("COCKPIT_TOOLS_DATA_DIR", filepath.Join(tempHome, ".cockpit_tools"))
 	t.Setenv("COCKPIT_DATA_DIR", "")
 
@@ -1038,6 +1058,216 @@ func TestPureGoSQLiteReader_MultiPageInteriorAndWAL(t *testing.T) {
 	}
 	if parents["child-a-12345678"] != "parent-1-12345678" || parents["child-b-12345678"] != "parent-2-12345678" {
 		t.Fatalf("unexpected parent map: %+v", parents)
+	}
+}
+
+func TestResolveConversationRuntimeModel_ReadsLatestAndTracksMtime(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not available")
+	}
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
+	ClearRuntimeModelCache()
+	t.Cleanup(ClearRuntimeModelCache)
+
+	convID := "subagent-rt-model-1"
+	convDBDir := filepath.Join(tempHome, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDBDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ResolveConversationRuntimeModel(convID); got != "" {
+		t.Fatalf("expected empty model before DB exists, got %q", got)
+	}
+
+	blob0 := hex.EncodeToString(encodeTestGenMetadataBlob("gemini-flash-worker-agy", "MODEL_PLACEHOLDER_M669", "", "1"))
+	dbPath := filepath.Join(convDBDir, convID+".db")
+	sqlInit := "CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);" +
+		"INSERT INTO gen_metadata (idx, data, size) VALUES (0, X'" + blob0 + "', 10);"
+	if out, err := exec.Command(sqliteBin, dbPath, sqlInit).CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 init failed: %v (%s)", err, string(out))
+	}
+
+	ClearRuntimeModelCache()
+	if got := ResolveConversationRuntimeModel(convID); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("got %q, want %q", got, "Gemini 4 Hydrogen (Orchestrator)")
+	}
+
+	blob1 := hex.EncodeToString(encodeTestGenMetadataBlob("gemini-4-neon-high", "MODEL_PLACEHOLDER_M532", "Gemini 4 Neon (High)", "2"))
+	sqlUpdate := "INSERT INTO gen_metadata (idx, data, size) VALUES (1, X'" + blob1 + "', 10);"
+	if out, err := exec.Command(sqliteBin, dbPath, sqlUpdate).CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 update failed: %v (%s)", err, string(out))
+	}
+	if got := ResolveConversationRuntimeModel(convID); got != "Gemini 4 Neon (High)" {
+		t.Fatalf("after append got %q, want %q", got, "Gemini 4 Neon (High)")
+	}
+}
+
+func TestResolveConversationRuntimeModel_TracksWALWithoutCheckpoint(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not available")
+	}
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
+	ClearRuntimeModelCache()
+	t.Cleanup(ClearRuntimeModelCache)
+
+	convID := "subagent-wal-model-1"
+	convDBDir := filepath.Join(tempHome, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDBDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(convDBDir, convID+".db")
+
+	// Keep a single sqlite3 session open in WAL mode with autocheckpoint=0 so committed
+	// writes remain strictly inside the -wal companion file while the main .db stays unchanged.
+	cmd := exec.Command(sqliteBin, dbPath)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sqlite3: %v", err)
+	}
+	defer func() {
+		_ = stdin.Close()
+		_ = cmd.Wait()
+	}()
+
+	scanner := bufio.NewScanner(stdout)
+	waitForMarker := func(marker string) {
+		t.Helper()
+		for scanner.Scan() {
+			if strings.TrimSpace(scanner.Text()) == marker {
+				return
+			}
+		}
+		t.Fatalf("sqlite3 closed before marker %q (err=%v)", marker, scanner.Err())
+	}
+
+	blob0 := hex.EncodeToString(encodeTestGenMetadataBlob("gemini-flash-worker-agy", "MODEL_PLACEHOLDER_M669", "", "1"))
+	_, _ = io.WriteString(stdin,
+		"PRAGMA journal_mode=WAL;\n"+
+			"PRAGMA wal_autocheckpoint=0;\n"+
+			"CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);\n"+
+			"INSERT INTO gen_metadata (idx, data, size) VALUES (0, X'"+blob0+"', 10);\n"+
+			"SELECT 'READY1';\n")
+	waitForMarker("READY1")
+
+	if got := ResolveConversationRuntimeModel(convID); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("initial WAL read got %q, want %q", got, "Gemini 4 Hydrogen (Orchestrator)")
+	}
+
+	walBefore, err := os.Stat(dbPath + "-wal")
+	if err != nil || walBefore.Size() == 0 {
+		t.Fatalf("expected non-empty -wal file while sqlite3 session is open, err=%v", err)
+	}
+
+	blob1 := hex.EncodeToString(encodeTestGenMetadataBlob("gemini-4-neon-xhigh", "MODEL_PLACEHOLDER_M535", "Gemini 4 Neon (XHigh)", "2"))
+	_, _ = io.WriteString(stdin,
+		"INSERT INTO gen_metadata (idx, data, size) VALUES (1, X'"+blob1+"', 10);\n"+
+			"SELECT 'READY2';\n")
+	waitForMarker("READY2")
+
+	walAfter, err := os.Stat(dbPath + "-wal")
+	if err != nil || walAfter.Size() <= walBefore.Size() {
+		t.Fatalf("expected -wal to grow on uncheckpointed insert (before=%d, after=%v, err=%v)", walBefore.Size(), walAfter, err)
+	}
+
+	if got := ResolveConversationRuntimeModel(convID); got != "Gemini 4 Neon (XHigh)" {
+		t.Fatalf("after WAL-only append got %q, want %q", got, "Gemini 4 Neon (XHigh)")
+	}
+}
+
+func TestLookupKnownModelDisplayName_WorkerModels(t *testing.T) {
+	if got := LookupKnownModelDisplayName("MODEL_PLACEHOLDER_M669"); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("M669 got %q", got)
+	}
+	if got := LookupKnownModelDisplayName("gemini-flash-worker-agy"); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("gemini-flash-worker-agy got %q", got)
+	}
+	if got := LookupKnownModelDisplayName("totally-unknown-model"); got != "" {
+		t.Fatalf("unknown model should return empty string, got %q", got)
+	}
+}
+
+func TestResolveConversationSessionUsage_SumsDeduplicatedStepsAndTracksMtime(t *testing.T) {
+	sqliteBin, err := exec.LookPath("sqlite3")
+	if err != nil {
+		t.Skip("sqlite3 not available")
+	}
+
+	tempHome := t.TempDir()
+	t.Setenv("HOME", tempHome)
+	t.Setenv("USERPROFILE", tempHome)
+	ClearSessionUsageCache()
+	t.Cleanup(ClearSessionUsageCache)
+
+	convID := "session-usage-sum-1"
+	convDBDir := filepath.Join(tempHome, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDBDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := ResolveConversationSessionUsage(convID); got != nil {
+		t.Fatalf("expected nil before DB exists, got %+v", got)
+	}
+
+	// Step 0: Claude Opus 5.5 (10k input + 2k cache create = 12k input, 48k cache read, 2k output, 800 thinking)
+	blob0 := encodeTestGenMetadataBlobWithUsage("claude-opus-5-5-high", "MODEL_PLACEHOLDER_M402", "Claude Opus 5.5 (High)", "0", true, 10000, 2000, 2000, 48000, 800, "resp-1")
+	// Duplicate responseID must be deduplicated
+	blobDup := encodeTestGenMetadataBlobWithUsage("claude-opus-5-5-high", "MODEL_PLACEHOLDER_M402", "Claude Opus 5.5 (High)", "0", true, 10000, 2000, 2000, 48000, 800, "resp-1")
+	// Step 1: Claude Opus 5.5 (8k input, 72k cache read, 3k output, 1200 thinking)
+	blob1 := encodeTestGenMetadataBlobWithUsage("claude-opus-5-5-high", "MODEL_PLACEHOLDER_M402", "Claude Opus 5.5 (High)", "1", true, 8000, 3000, 0, 72000, 1200, "resp-2")
+
+	dbPath := filepath.Join(convDBDir, convID+".db")
+	sqlInit := "CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);" +
+		"INSERT INTO gen_metadata (idx, data, size) VALUES (0, X'" + hex.EncodeToString(blob0) + "', 100);" +
+		"INSERT INTO gen_metadata (idx, data, size) VALUES (1, X'" + hex.EncodeToString(blobDup) + "', 100);" +
+		"INSERT INTO gen_metadata (idx, data, size) VALUES (2, X'" + hex.EncodeToString(blob1) + "', 100);"
+	if out, err := exec.Command(sqliteBin, dbPath, sqlInit).CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 init failed: %v (%s)", err, string(out))
+	}
+
+	ClearSessionUsageCache()
+	got := ResolveConversationSessionUsage(convID)
+	if got == nil {
+		t.Fatalf("expected non-nil session usage")
+	}
+	if got.Steps != 2 || got.InputTokens != 20000 || got.CacheReadTokens != 120000 || got.OutputTokens != 5000 || got.ThinkingTokens != 2000 {
+		t.Fatalf("unexpected summed session usage: %+v", got)
+	}
+	// Cache hit rate = 120000 / (20000 + 120000) = 85.7%
+	if got.CacheHitRate == nil || *got.CacheHitRate != 85.7 {
+		t.Fatalf("expected CacheHitRate=85.7, got %v", got.CacheHitRate)
+	}
+	// Opus rates: 20k * 5/1e6 ($0.10) + 120k * 0.5/1e6 ($0.06) + 5k * 25/1e6 ($0.125) = $0.285
+	if got.EstimatedCostUSD < 0.284 || got.EstimatedCostUSD > 0.286 {
+		t.Fatalf("expected EstimatedCostUSD≈0.285, got %.4f", got.EstimatedCostUSD)
+	}
+
+	// Append a third step and bump mtime so cache invalidates cleanly across filesystems
+	blob2 := encodeTestGenMetadataBlobWithUsage("claude-opus-5-5-high", "MODEL_PLACEHOLDER_M402", "Claude Opus 5.5 (High)", "2", true, 5000, 1000, 0, 55000, 500, "resp-3")
+	sqlAppend := "INSERT INTO gen_metadata (idx, data, size) VALUES (3, X'" + hex.EncodeToString(blob2) + "', 100);"
+	if out, err := exec.Command(sqliteBin, dbPath, sqlAppend).CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 append failed: %v (%s)", err, string(out))
+	}
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(dbPath, future, future)
+
+	updated := ResolveConversationSessionUsage(convID)
+	if updated == nil || updated.Steps != 3 || updated.InputTokens != 25000 || updated.CacheReadTokens != 175000 || updated.OutputTokens != 6000 || updated.ThinkingTokens != 2500 {
+		t.Fatalf("expected refreshed session usage after append, got %+v", updated)
 	}
 }
 

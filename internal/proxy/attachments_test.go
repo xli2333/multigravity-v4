@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"antigravity-mobile/internal/e2ee"
 )
 
 func setupInbox(t *testing.T) string {
@@ -167,8 +169,8 @@ func TestSanitizeAttachmentName(t *testing.T) {
 }
 
 func TestApplySmallAttachmentUsesNativeMedia(t *testing.T) {
-	setupInbox(t)
-	a := decodeAttachment(t, upload(t, "spec.pdf", []byte("%PDF-1.4\nspec")))
+	inbox := setupInbox(t)
+	a := decodeAttachment(t, upload(t, "plan.pdf", []byte("%PDF-1.7\nhello")))
 
 	msg := map[string]interface{}{
 		"cascadeId":   "c1",
@@ -183,7 +185,7 @@ func TestApplySmallAttachmentUsesNativeMedia(t *testing.T) {
 	if _, still := msg["attachments"]; still {
 		t.Error("attachments key must be removed before forwarding")
 	}
-	// Small multimodal files (PDF/image/audio/video <= cap) are passed as native media items AND retain attachment block in prompt text
+	// Supported native multimodal files (e.g. PDF <= 20MB) are passed as native media items AND retain attachment block in prompt text
 	if gotText := msg["text"].(string); !strings.HasPrefix(gotText, "看看这个\n\n"+attachmentHeader) || !strings.Contains(gotText, a.Path) {
 		t.Errorf("prompt text should include attachment block, got: %q", gotText)
 	}
@@ -192,34 +194,60 @@ func TestApplySmallAttachmentUsesNativeMedia(t *testing.T) {
 		t.Fatalf("expected 1 media entry, got: %v", msg["media"])
 	}
 	mItem := media[0].(map[string]interface{})
-	wantURI := localPathToFileURI(a.Path)
-	if mItem["uri"] != wantURI {
-		t.Errorf("expected uri %s, got %v", wantURI, mItem["uri"])
+	uri, _ := mItem["uri"].(string)
+	if !strings.HasPrefix(uri, "file:///") {
+		t.Fatalf("expected RFC 8089 file:/// uri, got %v", uri)
 	}
-	if strings.Contains(mItem["mimeType"].(string), ";") {
-		t.Errorf("expected stripped base mimeType without parameters, got %v", mItem["mimeType"])
+	if gotMime, _ := mItem["mimeType"].(string); gotMime != "application/pdf" {
+		t.Fatalf("expected application/pdf mimeType, got %q", gotMime)
 	}
-}
-
-func TestApplyOfficeAttachmentSkipsNativeMedia(t *testing.T) {
-	setupInbox(t)
-	a := decodeAttachment(t, upload(t, "报价单模板.xlsx", []byte("PK\x03\x04dummy-xlsx")))
-
-	msg := map[string]interface{}{
-		"cascadeId":   "c1",
-		"text":        "删掉不含税字样",
-		"items":       []interface{}{map[string]interface{}{"text": "删掉不含税字样"}},
-		"attachments": []interface{}{map[string]interface{}{"id": a.ID}},
+	stagedPath := uriToFilePath(uri)
+	sameCanonical := stagedPath == a.Path
+	if runtime.GOOS == "windows" {
+		sameCanonical = strings.EqualFold(stagedPath, a.Path)
 	}
-	changed, err := applyAttachmentsToMessage(msg)
-	if err != nil || !changed {
-		t.Fatalf("changed=%v err=%v", changed, err)
+	if sameCanonical {
+		t.Fatalf("media uri must be staged separately so upstream move cannot delete canonical Inbox file: %s", stagedPath)
 	}
-	if _, hasMedia := msg["media"]; hasMedia {
-		t.Fatalf("xlsx attachment must not be placed in native media[] (Gemini rejects file:// xlsx URIs), got: %v", msg["media"])
+	expectedPrefix := filepath.Join(inbox, ".tmp", "media-")
+	hasPrefix := strings.HasPrefix(stagedPath, expectedPrefix)
+	if runtime.GOOS == "windows" {
+		hasPrefix = len(stagedPath) >= len(expectedPrefix) && strings.EqualFold(stagedPath[:len(expectedPrefix)], expectedPrefix)
 	}
-	if gotText := msg["text"].(string); !strings.Contains(gotText, a.Path) {
-		t.Errorf("prompt text should include local inbox path, got: %q", gotText)
+	if !hasPrefix || filepath.Base(stagedPath) != filepath.Base(a.Path) {
+		t.Fatalf("unexpected staged media path: %s (canonical=%s)", stagedPath, a.Path)
+	}
+	// Simulate Antigravity Language Server moving the staged media file into brain/<cid>/.user_uploaded/.
+	movedDest := filepath.Join(t.TempDir(), filepath.Base(stagedPath))
+	if err := os.Rename(stagedPath, movedDest); err != nil {
+		t.Fatalf("simulated upstream rename failed: %v", err)
+	}
+	// Canonical Inbox file referenced by the prompt text MUST remain intact and readable.
+	gotBytes, err := os.ReadFile(a.Path)
+	if err != nil || string(gotBytes) != "%PDF-1.7\nhello" {
+		t.Fatalf("canonical Inbox file must stay intact after upstream move: err=%v data=%q", err, string(gotBytes))
+	}
+	// Re-sending a queued message via "Send Now" (text block only, no attachments[]) re-attaches staged native media.
+	resend := map[string]interface{}{
+		"cascadeId": "c1",
+		"text":      msg["text"],
+		"items":     []interface{}{map[string]interface{}{"text": msg["text"]}},
+	}
+	changedResend, err := applyAttachmentsToMessage(resend)
+	if err != nil || !changedResend {
+		t.Fatalf("resend changed=%v err=%v", changedResend, err)
+	}
+	resendMedia, ok := resend["media"].([]interface{})
+	if !ok || len(resendMedia) != 1 {
+		t.Fatalf("expected 1 re-hydrated media entry on resend, got %v", resend["media"])
+	}
+	if resend["text"] != msg["text"] {
+		t.Errorf("resend must not duplicate attachment text block: got %q", resend["text"])
+	}
+	// CleanupInbox must prune empty .tmp/media-* staging dirs left after upstream moves the file.
+	CleanupInbox(inbox, 30*24*time.Hour)
+	if _, err := os.Stat(filepath.Dir(stagedPath)); !os.IsNotExist(err) {
+		t.Errorf("empty staged media dir should be pruned by CleanupInbox: %s", filepath.Dir(stagedPath))
 	}
 }
 
@@ -310,15 +338,78 @@ func TestApplyAttachmentsWithSlashCommandOnly(t *testing.T) {
 	}
 }
 
+func TestApplyAttachmentsWithMultipleSlashCommandsAndText(t *testing.T) {
+	setupInbox(t)
+	a := decodeAttachment(t, upload(t, "spec.bin", []byte("bin-data")))
+	if err := os.Truncate(a.Path, 25*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	msg := map[string]interface{}{
+		"cascadeId": "c1",
+		"items": []interface{}{
+			slashItem("teamwork"),
+			map[string]interface{}{"text": " "},
+			slashItem("goal"),
+			map[string]interface{}{"text": " 开始执行"},
+		},
+		"attachments": []interface{}{map[string]interface{}{"id": a.ID}},
+	}
+	if _, err := applyAttachmentsToMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	items := msg["items"].([]interface{})
+	if len(items) != 4 {
+		t.Fatalf("items = %v", items)
+	}
+	if gotSpacer := items[1].(map[string]interface{})["text"].(string); gotSpacer != " " {
+		t.Errorf("spacer item between slash commands must remain untouched, got %q", gotSpacer)
+	}
+	if got := items[3].(map[string]interface{})["text"].(string); !strings.HasPrefix(got, " 开始执行\n\n"+attachmentHeader) || !strings.Contains(got, a.Path) {
+		t.Errorf("attachment block must merge into trailing text item, got %q", got)
+	}
+}
+
+func TestApplyAttachmentsWithMultipleSlashCommandsOnly(t *testing.T) {
+	setupInbox(t)
+	a := decodeAttachment(t, upload(t, "spec2.bin", []byte("bin-data")))
+	if err := os.Truncate(a.Path, 25*1024*1024); err != nil {
+		t.Fatal(err)
+	}
+	msg := map[string]interface{}{
+		"cascadeId": "c1",
+		"items": []interface{}{
+			slashItem("teamwork"),
+			map[string]interface{}{"text": " "},
+			slashItem("goal"),
+		},
+		"attachments": []interface{}{map[string]interface{}{"id": a.ID}},
+	}
+	if _, err := applyAttachmentsToMessage(msg); err != nil {
+		t.Fatal(err)
+	}
+	items := msg["items"].([]interface{})
+	if len(items) != 4 {
+		t.Fatalf("expected attachment block appended after last slash item, got %v", items)
+	}
+	if gotSpacer := items[1].(map[string]interface{})["text"].(string); gotSpacer != " " {
+		t.Errorf("spacer item between slash commands must remain untouched, got %q", gotSpacer)
+	}
+	if got := items[3].(map[string]interface{})["text"].(string); !strings.HasPrefix(got, " "+attachmentHeader) || !strings.Contains(got, a.Path) {
+		t.Errorf("appended attachment block must be space-separated from last slash item, got %q", got)
+	}
+}
+
 func TestApplyAttachmentsOnlyNoText(t *testing.T) {
 	setupInbox(t)
-	a := decodeAttachment(t, upload(t, "x.csv", []byte("a,b")))
+	a := decodeAttachment(t, upload(t, "doc.pdf", []byte("%PDF-1.4\nbody")))
 	msg := map[string]interface{}{"cascadeId": "c1", "attachments": []interface{}{map[string]interface{}{"id": a.ID}}}
 	if _, err := applyAttachmentsToMessage(msg); err != nil {
 		t.Fatal(err)
 	}
-	if _, hasMedia := msg["media"]; hasMedia {
-		t.Fatalf("non-multimodal csv should not produce media entry, got: %v", msg["media"])
+	// Native multimodal attachment without text produces media entry and synthesized items block
+	media, ok := msg["media"].([]interface{})
+	if !ok || len(media) != 1 {
+		t.Fatalf("expected 1 media entry for PDF, got: %v", msg["media"])
 	}
 	items, ok := msg["items"].([]interface{})
 	if !ok || len(items) != 1 {
@@ -341,11 +432,257 @@ func TestApplyAttachmentsErrors(t *testing.T) {
 	if _, err := applyAttachmentsToMessage(mk("../../etc/passwd")); err == nil {
 		t.Error("path-like id should fail")
 	}
-	if _, err := applyAttachmentsToMessage(mk("a", "b", "c", "d", "e", "f")); err == nil {
-		t.Error("too many attachments should fail")
+	tooMany := make([]string, maxAttachmentsPerMsg+1)
+	for i := range tooMany {
+		tooMany[i] = "0123456789abcdef"
+	}
+	if _, err := applyAttachmentsToMessage(mk(tooMany...)); err == nil || !strings.Contains(err.Error(), "24") {
+		t.Errorf("more than %d attachments should fail with 24-file limit, got err=%v", maxAttachmentsPerMsg, err)
 	}
 	if changed, err := applyAttachmentsToMessage(map[string]interface{}{"text": "t"}); changed || err != nil {
 		t.Error("no attachments key must be a no-op")
+	}
+}
+
+func TestApplyAttachmentsAllows24Files(t *testing.T) {
+	setupInbox(t)
+	if maxAttachmentsPerMsg != 24 {
+		t.Fatalf("maxAttachmentsPerMsg = %d, want 24", maxAttachmentsPerMsg)
+	}
+	attList := make([]interface{}, 0, 24)
+	for i := 0; i < 24; i++ {
+		a := decodeAttachment(t, upload(t, "f"+string(rune('a'+i))+".pdf", []byte("%PDF-1.4\nbody-"+string(rune('A'+i)))))
+		attList = append(attList, map[string]interface{}{"id": a.ID})
+	}
+	msg := map[string]interface{}{
+		"cascadeId":   "c-24",
+		"text":        "batch",
+		"items":       []interface{}{map[string]interface{}{"text": "batch"}},
+		"attachments": attList,
+	}
+	changed, err := applyAttachmentsToMessage(msg)
+	if err != nil || !changed {
+		t.Fatalf("24 attachments should succeed cleanly, got changed=%v err=%v", changed, err)
+	}
+	if media, ok := msg["media"].([]interface{}); !ok || len(media) != 24 {
+		t.Fatalf("expected 24 staged media entries, got %d", len(media))
+	}
+}
+
+func TestApplyNonNativeAttachmentsStayTextOnlyAndSkipMedia(t *testing.T) {
+	inbox := setupInbox(t)
+	nonNative := []struct {
+		name string
+		body []byte
+	}{
+		{"财务明细.xlsx", []byte("PK\x03\x04xlsx-bytes")},
+		{"legacy.xls", []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1}},
+		{"方案.docx", []byte("PK\x03\x04docx-bytes")},
+		{"slides.pptx", []byte("PK\x03\x04pptx-bytes")},
+		{"table.csv", []byte("a,b,c\n1,2,3\n")},
+		{"bundle.zip", []byte("PK\x03\x04zip-bytes")},
+		{"notes.md", []byte("# notes")},
+		{"plain.txt", []byte("hello world")},
+		{"vector.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)},
+		{"video.mkv", []byte{0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02}},
+		{"audio.wma", []byte("wma-bytes")},
+		{"voice.caf", []byte("caff-bytes")},
+		{"tool.bin", []byte("bin-bytes")},
+	}
+
+	for _, tc := range nonNative {
+		t.Run(tc.name, func(t *testing.T) {
+			a := decodeAttachment(t, upload(t, tc.name, tc.body))
+			msg := map[string]interface{}{
+				"cascadeId":   "c-xlsx",
+				"text":        "请分析这个文件",
+				"items":       []interface{}{map[string]interface{}{"text": "请分析这个文件"}},
+				"attachments": []interface{}{map[string]interface{}{"id": a.ID}},
+			}
+			changed, err := applyAttachmentsToMessage(msg)
+			if err != nil || !changed {
+				t.Fatalf("applyAttachmentsToMessage(%s): changed=%v err=%v", tc.name, changed, err)
+			}
+			if media, exists := msg["media"]; exists {
+				t.Fatalf("non-native attachment %s must NOT be added to media[], got: %v", tc.name, media)
+			}
+			gotText, _ := msg["text"].(string)
+			if !strings.Contains(gotText, attachmentHeader) || !strings.Contains(gotText, a.Path) {
+				t.Fatalf("non-native attachment %s must remain referenced in prompt text, got: %q", tc.name, gotText)
+			}
+			// Queued-message resend ("Send Now") without attachments[] must also keep media[] absent.
+			resend := map[string]interface{}{
+				"cascadeId": "c-xlsx",
+				"text":      gotText,
+				"items":     []interface{}{map[string]interface{}{"text": gotText}},
+			}
+			changedResend, err := applyAttachmentsToMessage(resend)
+			if err != nil {
+				t.Fatalf("resend(%s) err=%v", tc.name, err)
+			}
+			if changedResend {
+				t.Fatalf("resend(%s) must not mutate message by adding native media", tc.name)
+			}
+			if media, exists := resend["media"]; exists {
+				t.Fatalf("resend(%s) must NOT add non-native attachment to media[], got: %v", tc.name, media)
+			}
+		})
+	}
+
+	// No .tmp/media-* staging directories should have been created for non-native attachments.
+	if entries, err := os.ReadDir(filepath.Join(inbox, ".tmp")); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "media-") {
+				t.Errorf("unexpected staging dir created for non-native attachments: %s", e.Name())
+			}
+		}
+	}
+}
+
+func TestSupportsNativeAttachmentAllowlistAndSizeCaps(t *testing.T) {
+	cases := []struct {
+		name string
+		att  Attachment
+		want bool
+	}{
+		{"png within 20MB", Attachment{Name: "a.png", Mime: "image/png", Size: 5 << 20}, true},
+		{"jpeg within 20MB", Attachment{Name: "a.jpg", Mime: "image/jpeg", Size: 1 << 20}, true},
+		{"webp within 20MB", Attachment{Name: "a.webp", Mime: "image/webp", Size: 1 << 20}, true},
+		{"heic within 20MB", Attachment{Name: "a.heic", Mime: "image/heic", Size: 1 << 20}, true},
+		{"png over 20MB", Attachment{Name: "big.png", Mime: "image/png", Size: 21 << 20}, false},
+		{"svg rejected", Attachment{Name: "icon.svg", Mime: "image/svg+xml", Size: 1024}, false},
+		{"pdf within 20MB", Attachment{Name: "report.pdf", Mime: "application/pdf", Size: 15 << 20}, true},
+		{"pdf over 20MB", Attachment{Name: "huge.pdf", Mime: "application/pdf", Size: 25 << 20}, false},
+		{"mp3 within 200MB", Attachment{Name: "song.mp3", Mime: "audio/mpeg", Size: 100 << 20}, true},
+		{"amr within 200MB", Attachment{Name: "voice.amr", Mime: "audio/amr", Size: 2 << 20}, true},
+		{"mp4 within 200MB", Attachment{Name: "clip.mp4", Mime: "video/mp4", Size: 180 << 20}, true},
+		{"mov within 200MB", Attachment{Name: "clip.mov", Mime: "video/quicktime", Size: 50 << 20}, true},
+		{"mp4 over 200MB", Attachment{Name: "huge.mp4", Mime: "video/mp4", Size: 201 << 20}, false},
+		{"xlsx rejected", Attachment{Name: "sheet.xlsx", Mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", Size: 1024}, false},
+		{"docx rejected", Attachment{Name: "doc.docx", Mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document", Size: 1024}, false},
+		{"pptx rejected", Attachment{Name: "deck.pptx", Mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation", Size: 1024}, false},
+		{"csv rejected", Attachment{Name: "data.csv", Mime: "text/csv; charset=utf-8", Size: 1024}, false},
+		{"zip rejected", Attachment{Name: "arch.zip", Mime: "application/zip", Size: 1024}, false},
+		{"markdown rejected", Attachment{Name: "readme.md", Mime: "text/markdown; charset=utf-8", Size: 1024}, false},
+		{"txt rejected", Attachment{Name: "notes.txt", Mime: "text/plain; charset=utf-8", Size: 1024}, false},
+		{"mkv rejected", Attachment{Name: "clip.mkv", Mime: "video/x-matroska", Size: 1024}, false},
+		{"wma rejected", Attachment{Name: "old.wma", Mime: "audio/x-ms-wma", Size: 1024}, false},
+		{"octet-stream unknown ext rejected", Attachment{Name: "file.custom", Mime: "application/octet-stream", Size: 1024}, false},
+		{"empty mime inferred from pdf name", Attachment{Name: "REPORT.PDF", Size: 1024}, true},
+		{"empty mime inferred from xlsx name", Attachment{Name: "SHEET.XLSX", Size: 1024}, false},
+	}
+	for _, tc := range cases {
+		if got := supportsNativeAttachment(tc.att); got != tc.want {
+			t.Errorf("%s: supportsNativeAttachment(%+v) = %v, want %v", tc.name, tc.att, got, tc.want)
+		}
+	}
+}
+
+func TestStagedMediaURI_RFC8089DedupAndCleanup(t *testing.T) {
+	inbox := setupInbox(t)
+	a := decodeAttachment(t, upload(t, "季度 报告.pdf", []byte("%PDF-1.7\ncontent")))
+	msg := map[string]interface{}{
+		"cascadeId":   "c-uri",
+		"text":        "看下PDF",
+		"items":       []interface{}{map[string]interface{}{"text": "看下PDF"}},
+		"attachments": []interface{}{map[string]interface{}{"id": a.ID}},
+	}
+	if _, err := applyAttachmentsToMessage(msg); err != nil {
+		t.Fatalf("applyAttachmentsToMessage: %v", err)
+	}
+	media, _ := msg["media"].([]interface{})
+	if len(media) != 1 {
+		t.Fatalf("expected 1 media entry, got %v", msg["media"])
+	}
+	uri, _ := media[0].(map[string]interface{})["uri"].(string)
+	if !strings.HasPrefix(uri, "file:///") {
+		t.Fatalf("expected RFC 8089 file:/// URI, got %q", uri)
+	}
+	if got := canonicalMediaURIForDedup(uri); got != "staged:"+filepath.Base(a.Path) {
+		t.Fatalf("canonicalMediaURIForDedup(%q) = %q, want %q", uri, got, "staged:"+filepath.Base(a.Path))
+	}
+	// Windows RFC 8089 URI normalization check (cross-platform).
+	winURI := "file:///C:/Users/alice/Multigravity/Inbox/.tmp/media-deadbeef/0123456789abcdef-report.pdf"
+	if got := canonicalMediaURIForDedup(winURI); got != "staged:0123456789abcdef-report.pdf" {
+		t.Fatalf("canonicalMediaURIForDedup(windows) = %q, want staged:0123456789abcdef-report.pdf", got)
+	}
+	// cleanupStagedMediaPaths must decode percent-encoded URIs and remove the .tmp/media-* staging dir.
+	stagedPath := uriToFilePath(uri)
+	stageDir := filepath.Dir(stagedPath)
+	if _, err := os.Stat(stagedPath); err != nil {
+		t.Fatalf("expected staged file to exist at %s: %v", stagedPath, err)
+	}
+	cleanupStagedMediaPaths(msg)
+	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
+		t.Fatalf("expected cleanupStagedMediaPaths to remove %s, err=%v", stageDir, err)
+	}
+	if _, err := os.Stat(a.Path); err != nil {
+		t.Fatalf("canonical Inbox file %s must remain intact: %v", a.Path, err)
+	}
+	_ = inbox
+}
+
+func TestAttachmentLifecycle_24hOrphanVs30dSentRetention(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
+	inbox := filepath.Join(tmp, "inbox")
+	t.Setenv("MGY_INBOX_DIR", inbox)
+
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsPath = ""
+	draftsGlobalRev = 0
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsMu.Unlock()
+
+	sentAtt := decodeAttachment(t, upload(t, "sent.txt", []byte("sent payload")))
+	orphanRecent := decodeAttachment(t, upload(t, "orphan_recent.txt", []byte("orphan recent payload")))
+	orphanExpired := decodeAttachment(t, upload(t, "orphan_expired.txt", []byte("orphan expired payload")))
+	abandonedOld := decodeAttachment(t, upload(t, "abandoned.txt", []byte("abandoned upload payload")))
+
+	// Mark sentAtt as sent via applyAttachmentsToMessage
+	_, err := applyAttachmentsToMessage(map[string]interface{}{
+		"cascadeId":   "c-life",
+		"text":        "hi",
+		"attachments": []interface{}{map[string]interface{}{"id": sentAtt.ID}},
+	})
+	if err != nil {
+		t.Fatalf("apply sent attachment: %v", err)
+	}
+
+	// Age sentAtt to 48 hours (past 24h orphan window, well within 30d sent TTL)
+	t48h := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(sentAtt.Path, t48h, t48h)
+	// Age abandonedOld (never attached or sent) to 25 hours
+	t25h := time.Now().Add(-25 * time.Hour)
+	_ = os.Chtimes(abandonedOld.Path, t25h, t25h)
+
+	// Mark orphanRecent as orphaned 12 hours ago, orphanExpired as orphaned 25 hours ago
+	MarkAttachmentsOrphanedInInbox(inbox, []string{orphanRecent.ID}, time.Now().Add(-12*time.Hour))
+	MarkAttachmentsOrphanedInInbox(inbox, []string{orphanExpired.ID}, time.Now().Add(-25*time.Hour))
+
+	removed := CleanupInbox(inbox, 30*24*time.Hour)
+	if removed != 2 {
+		t.Fatalf("expected 2 expired orphans removed, got %d", removed)
+	}
+	if _, err := os.Stat(sentAtt.Path); err != nil {
+		t.Errorf("sent attachment must survive 48h under 30d TTL: %v", err)
+	}
+	if _, err := os.Stat(orphanRecent.Path); err != nil {
+		t.Errorf("orphan within 24h grace period must survive: %v", err)
+	}
+	if _, err := os.Stat(orphanExpired.Path); !os.IsNotExist(err) {
+		t.Errorf("orphan older than 24h must be removed")
+	}
+	if _, err := os.Stat(abandonedOld.Path); !os.IsNotExist(err) {
+		t.Errorf("abandoned unreferenced upload older than 24h must be removed")
+	}
+
+	// Aging sentAtt past 30 days removes it cleanly
+	t31d := time.Now().Add(-31 * 24 * time.Hour)
+	_ = os.Chtimes(sentAtt.Path, t31d, t31d)
+	if removed2 := CleanupInbox(inbox, 30*24*time.Hour); removed2 != 1 {
+		t.Fatalf("expected sent attachment past 30d removed, got %d", removed2)
 	}
 }
 
@@ -397,5 +734,109 @@ func TestBuildTrajectoryMessages_NonImageMediaDoesNotBecomeImageURL(t *testing.T
 	// The text must contain the attachment block for record.m4a
 	if !strings.Contains(msg.Text, attachmentHeader) || !strings.Contains(msg.Text, "record.m4a") {
 		t.Errorf("expected Text to contain synthesized attachment block for record.m4a, got %q", msg.Text)
+	}
+}
+
+func TestAttachmentUploadRelayVsDirectLimit(t *testing.T) {
+	setupInbox(t)
+	tmpData := t.TempDir()
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmpData)
+	ResetFileTransferPrefsCache()
+	t.Cleanup(ResetFileTransferPrefsCache)
+	t.Setenv("MGY_MAX_UPLOAD_MB", "")
+
+	if defaultInboxQuotaMB != 4096 {
+		t.Fatalf("defaultInboxQuotaMB = %d, want 4096", defaultInboxQuotaMB)
+	}
+	if got := DirectAttachmentRouteMaxBytes(); got != 200*1024*1024 {
+		t.Fatalf("DirectAttachmentRouteMaxBytes() = %d, want 200MB", got)
+	}
+
+	directReq := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", nil)
+	if lim, capped := maxUploadBytesForRequest(directReq, "video"); lim != 200*1024*1024 || capped {
+		t.Fatalf("direct video limit = (%d, %v), want (200MB, false)", lim, capped)
+	}
+	if lim, capped := maxUploadBytesForRequest(directReq, "archive"); lim != 200*1024*1024 || capped {
+		t.Fatalf("direct archive (e.g. WeChat zip) limit = (%d, %v), want (200MB, false)", lim, capped)
+	}
+
+	relayReq := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", nil)
+	relayReq = relayReq.WithContext(e2ee.WithRelayTransport(relayReq.Context()))
+	if lim, capped := maxUploadBytesForRequest(relayReq, "video"); lim != 64*1024*1024 || !capped {
+		t.Fatalf("relay video limit = (%d, %v), want (64MB, true)", lim, capped)
+	}
+	if lim, capped := maxUploadBytesForRequest(relayReq, "document"); lim != 64*1024*1024 || !capped {
+		t.Fatalf("relay document limit = (%d, %v), want (64MB, true)", lim, capped)
+	}
+
+	// Declared Content-Length > 64MB on relay is rejected with relay-specific 413 message.
+	overRelay := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", nil)
+	overRelay = overRelay.WithContext(e2ee.WithRelayTransport(overRelay.Context()))
+	overRelay.Header.Set("X-File-Name", "clip.mp4")
+	overRelay.ContentLength = 65 * 1024 * 1024
+	rec := httptest.NewRecorder()
+	(&Proxy{}).HandleAttachmentUpload(rec, overRelay)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("relay 65MB status = %d, want 413", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "64MB") || !strings.Contains(rec.Body.String(), "200MB") {
+		t.Fatalf("relay 413 body missing expected hint: %s", rec.Body.String())
+	}
+
+	// Raising FileTransferPrefs.MaxUploadMB to 1024MB dynamically lifts direct cap and route cap
+	// while keeping Relay strictly capped at 64MB and reflecting 1024MB in the LAN hint.
+	p := &Proxy{}
+	if _, err := p.ApplyFileTransferPrefsPatch(FileTransferPrefsPatch{MaxUploadMB: intPtr(1024)}); err != nil {
+		t.Fatalf("ApplyFileTransferPrefsPatch(1024): %v", err)
+	}
+	if got := DirectAttachmentRouteMaxBytes(); got != 1024*1024*1024 {
+		t.Fatalf("DirectAttachmentRouteMaxBytes(1024) = %d, want 1024MB", got)
+	}
+	if lim, capped := maxUploadBytesForRequest(directReq, "archive"); lim != 1024*1024*1024 || capped {
+		t.Fatalf("direct archive limit @1024MB = (%d, %v), want (1024MB, false)", lim, capped)
+	}
+	if lim, capped := maxUploadBytesForRequest(relayReq, "archive"); lim != 64*1024*1024 || !capped {
+		t.Fatalf("relay archive limit @1024MB = (%d, %v), want (64MB, true)", lim, capped)
+	}
+	overRelay1024 := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", nil)
+	overRelay1024 = overRelay1024.WithContext(e2ee.WithRelayTransport(overRelay1024.Context()))
+	overRelay1024.Header.Set("X-File-Name", "wechat_chat.zip")
+	overRelay1024.ContentLength = 80 * 1024 * 1024
+	rec1024 := httptest.NewRecorder()
+	p.HandleAttachmentUpload(rec1024, overRelay1024)
+	if rec1024.Code != http.StatusRequestEntityTooLarge || !strings.Contains(rec1024.Body.String(), "64MB") || !strings.Contains(rec1024.Body.String(), "1024MB") {
+		t.Fatalf("relay 80MB @1024MB got %d body=%s", rec1024.Code, rec1024.Body.String())
+	}
+
+	// Stricter user cap (32MB < 64MB) applies on both direct LAN and Relay without claiming relay-capped.
+	if _, err := p.ApplyFileTransferPrefsPatch(FileTransferPrefsPatch{MaxUploadMB: intPtr(32)}); err != nil {
+		t.Fatalf("ApplyFileTransferPrefsPatch(32): %v", err)
+	}
+	if lim, capped := maxUploadBytesForRequest(relayReq, "document"); lim != 32*1024*1024 || capped {
+		t.Fatalf("relay document limit @32MB = (%d, %v), want (32MB, false)", lim, capped)
+	}
+}
+
+func TestExceedsRelayRawDownloadLimit(t *testing.T) {
+	const limit = 64 << 20
+	const fileSize = 150 << 20
+
+	if exceedsRelayRawDownloadLimit(32<<20, "", limit) {
+		t.Error("32MB file should not exceed 64MB relay download limit")
+	}
+	if exceedsRelayRawDownloadLimit(limit, "bytes=0-1048575", limit) {
+		t.Error("exact 64MB file with Range should be allowed")
+	}
+	if !exceedsRelayRawDownloadLimit(fileSize, "", limit) {
+		t.Error("150MB full download without Range should exceed 64MB limit")
+	}
+	if !exceedsRelayRawDownloadLimit(fileSize, "bytes=0-", limit) {
+		t.Error("open-ended Range bytes=0- on 150MB file should exceed 64MB limit")
+	}
+	if !exceedsRelayRawDownloadLimit(fileSize, "bytes=0-1048575", limit) {
+		t.Error("150MB file must remain blocked on relay even with bounded Range header")
+	}
+	if !exceedsRelayRawDownloadLimit(fileSize, "bytes=-1048576", limit) {
+		t.Error("150MB file must remain blocked on relay even with suffix Range header")
 	}
 }

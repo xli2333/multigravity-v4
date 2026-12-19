@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -315,5 +316,193 @@ func TestEnrichSubagentMessages_DoesNotMutateInput(t *testing.T) {
 	plain := []CascadeMessageItem{{ID: "x", Type: "agent"}}
 	if got := p.enrichSubagentMessages(plain); &got[0] != &plain[0] {
 		t.Fatal("no subagent cards → same slice returned")
+	}
+}
+
+func TestEnrichSubagents_PopulatesRuntimeModelAndWorkflowCards(t *testing.T) {
+	origResolver := resolveSubagentRuntimeModel
+	resolveSubagentRuntimeModel = func(convID string) string {
+		switch convID {
+		case "child-a":
+			return "Gemini 4 Hydrogen (Orchestrator)"
+		case "child-b":
+			return "Gemini 4 Neon (High)"
+		default:
+			return ""
+		}
+	}
+	t.Cleanup(func() { resolveSubagentRuntimeModel = origResolver })
+
+	_, p := newFakeSubagentUpstream(t, subagentListFixture)
+	steps := []TrajectoryStep{parseStep(t, invokeSubagentStepJSON)}
+
+	// 1. enrichSubagents populates RuntimeModel while keeping requested ModelTier intact
+	subs := p.enrichSubagents(p.buildSubagents(steps))
+	if subs[0].ModelTier != "MODEL_TIER_FLASH" || subs[0].RuntimeModel != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("sub[0] unexpected model fields: %+v", subs[0])
+	}
+	if subs[1].RuntimeModel != "Gemini 4 Neon (High)" {
+		t.Fatalf("sub[1] unexpected runtimeModel: %+v", subs[1])
+	}
+
+	// 2. enrichSubagentMessages populates both inline Subagent cards and Workflow phase Subagents without mutating input
+	wfMsg := CascadeMessageItem{
+		ID:   "wf-1",
+		Type: "workflow",
+		Workflow: &WorkflowItem{
+			Status: "running",
+			Phases: []WorkflowPhaseItem{{
+				Name:   "Plan",
+				Status: "running",
+				Subagents: []SubagentItem{{
+					ConversationID: "child-a",
+					Role:           "Planner",
+					ModelTier:      "inherit",
+				}},
+			}},
+		},
+	}
+	msgs, _ := buildTrajectoryMessages(steps)
+	msgs = append(msgs, wfMsg)
+
+	out := p.enrichSubagentMessages(msgs)
+	if out[0].Subagent.RuntimeModel != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("inline subagent missing runtimeModel: %+v", out[0].Subagent)
+	}
+	gotWfSub := out[len(out)-1].Workflow.Phases[0].Subagents[0]
+	if gotWfSub.RuntimeModel != "Gemini 4 Hydrogen (Orchestrator)" || gotWfSub.Status != "running" || gotWfSub.StepCount != 12 {
+		t.Fatalf("workflow subagent not enriched: %+v", gotWfSub)
+	}
+	if wfMsg.Workflow.Phases[0].Subagents[0].RuntimeModel != "" {
+		t.Fatal("cached workflow message must not be mutated")
+	}
+
+	// 3. subagentLiveSignature includes runtimeModel so live stream pushes when model resolves
+	raw := &upstreamTrajectoryResp{}
+	raw.Trajectory.Steps = steps
+	sig := p.subagentLiveSignature(raw)
+	if !strings.Contains(sig, "Gemini 4 Hydrogen (Orchestrator)") {
+		t.Fatalf("subagentLiveSignature missing runtimeModel: %q", sig)
+	}
+}
+
+func TestSubagentNestedGrandchildRunningPropagation(t *testing.T) {
+	ClearSubagentTokenCaches()
+	defer ClearSubagentTokenCaches()
+
+	grandchildStatus := "CASCADE_RUN_STATUS_RUNNING"
+	grandchildSteps := 5
+
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories") {
+			fmt.Fprintf(w, `{"trajectorySummaries":{
+				"parent-1":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":10,"summary":"Parent"},
+				"child-1":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":20,"summary":"DeepCoder","trajectoryMetadata":{"parentConversationId":"parent-1"}},
+				"grand-1":{"status":%q,"stepCount":%d,"summary":"Worker","trajectoryMetadata":{"parentConversationId":"child-1"}}
+			}}`, grandchildStatus, grandchildSteps)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	// 1. Even though child-1 is IDLE, its own child grand-1 is RUNNING -> child-1 must report "running"
+	enriched := p.enrichSubagents([]SubagentItem{{ConversationID: "child-1", Role: "DeepCoder"}})
+	if len(enriched) != 1 || enriched[0].Status != subagentStatusRunning {
+		t.Fatalf("expected child-1 to be promoted to running while grand-1 runs, got: %+v", enriched)
+	}
+	if !p.hasRunningSubagentDescendant("parent-1") {
+		t.Fatal("expected hasRunningSubagentDescendant(parent-1) = true while grand-1 is running")
+	}
+
+	raw := &upstreamTrajectoryResp{}
+	raw.Trajectory.Steps = []TrajectoryStep{parseStep(t, `{"type":"CORTEX_STEP_TYPE_INVOKE_SUBAGENT","invokeSubagent":{"results":[{"conversationId":"child-1"}]}}`)}
+	sig1 := p.subagentLiveSignature(raw)
+
+	// 2. When grand-1 makes progress, subagentLiveSignature changes so parent stream pushes updates
+	grandchildSteps = 12
+	p.allTrajectories.mu.Lock()
+	p.allTrajectories.fetchedAt = time.Time{}
+	p.allTrajectories.mu.Unlock()
+	sig2 := p.subagentLiveSignature(raw)
+	if sig1 == sig2 {
+		t.Fatalf("expected subagentLiveSignature to change when grandchild steps advance (%q vs %q)", sig1, sig2)
+	}
+
+	// 3. When grand-1 finishes, child-1 returns to done and parent no longer has running descendants
+	grandchildStatus = "CASCADE_RUN_STATUS_IDLE"
+	p.allTrajectories.mu.Lock()
+	p.allTrajectories.fetchedAt = time.Time{}
+	p.allTrajectories.mu.Unlock()
+	enrichedDone := p.enrichSubagents([]SubagentItem{{ConversationID: "child-1", Role: "DeepCoder"}})
+	if len(enrichedDone) != 1 || enrichedDone[0].Status != subagentStatusDone {
+		t.Fatalf("expected child-1 to settle to done once grand-1 finishes, got: %+v", enrichedDone)
+	}
+	if p.hasRunningSubagentDescendant("parent-1") {
+		t.Fatal("expected hasRunningSubagentDescendant(parent-1) = false once grand-1 is idle")
+	}
+}
+
+func TestEnrichSubagents_LiveRPCModelFallbackAndSubagentSessionModel(t *testing.T) {
+	ClearSubagentTokenCaches()
+	t.Cleanup(ClearSubagentTokenCaches)
+
+	origResolve := resolveSubagentRuntimeModel
+	resolveSubagentRuntimeModel = func(string) string { return "" }
+	t.Cleanup(func() { resolveSubagentRuntimeModel = origResolve })
+
+	var genMetaCalls int
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{
+				"child-live":{"status":"CASCADE_RUN_STATUS_RUNNING","stepCount":4,"trajectoryMetadata":{"parentConversationId":"parent-live"}}
+			}}`))
+		case "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata":
+			genMetaCalls++
+			_, _ = w.Write([]byte(`{"generatorMetadata":[{"chatModel":{"model":"MODEL_PLACEHOLDER_M669","responseModelFull":"gemini-flash-worker-agy","modelDisplayName":"Gemini 4 Hydrogen (Orchestrator)"}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	enriched := p.enrichSubagents([]SubagentItem{{ConversationID: "child-live", Role: "Researcher", ModelTier: "inherit"}})
+	if len(enriched) != 1 {
+		t.Fatalf("expected 1 enriched subagent, got %d", len(enriched))
+	}
+	if enriched[0].RuntimeModel != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("expected live RPC RuntimeModel, got %q", enriched[0].RuntimeModel)
+	}
+	if genMetaCalls != 1 {
+		t.Fatalf("expected 1 live RPC call, got %d", genMetaCalls)
+	}
+
+	// Second call within TTL must hit cache (0 additional RPCs).
+	enriched2 := p.enrichSubagents([]SubagentItem{{ConversationID: "child-live", Role: "Researcher", ModelTier: "inherit"}})
+	if enriched2[0].RuntimeModel != "Gemini 4 Hydrogen (Orchestrator)" || genMetaCalls != 1 {
+		t.Fatalf("expected cached RuntimeModel without extra RPC: model=%q calls=%d", enriched2[0].RuntimeModel, genMetaCalls)
+	}
+
+	// Subagent's own read-only session model prefers ContextMeter.ModelName > live cache > details.SubagentModel.
+	details := &TrajectoryDetails{
+		ParentConversation: "parent-live",
+		SubagentModel:      "Gemini 4 Neon (High)",
+		ContextMeter:       &ContextMeterItem{ModelName: "Gemini 4 Hydrogen (Orchestrator)"},
+	}
+	if got := resolveSubagentSessionModel("child-live", details); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("resolveSubagentSessionModel with contextMeter got %q", got)
+	}
+	details.ContextMeter = nil
+	if got := resolveSubagentSessionModel("child-live", details); got != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("resolveSubagentSessionModel with live cache got %q", got)
+	}
+
+	// Internal worker enum resolves cleanly in generatorModelOf.
+	step := TrajectoryStep{}
+	step.Metadata.GeneratorModel = "MODEL_PLACEHOLDER_M669"
+	id, name := generatorModelOf(step)
+	if id != "gemini-flash-worker-agy" || name != "Gemini 4 Hydrogen (Orchestrator)" {
+		t.Fatalf("generatorModelOf(M669) = (%q, %q), want (gemini-flash-worker-agy, Gemini 4 Hydrogen (Orchestrator))", id, name)
 	}
 }

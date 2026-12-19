@@ -97,10 +97,24 @@ private enum DemoRouter {
             return json(gw.statusPayload())
         case ("GET", "/gateway/models"):
             return rawJSON(gw.modelsPayload())
+        case ("GET", "/gateway/model-preferences"):
+            return rawJSON(gw.modelPreferencesPayload())
+        case ("PUT", "/gateway/model-preferences"), ("POST", "/gateway/model-preferences"):
+            return rawJSON(gw.saveModelPreferences(data: body))
+        case ("DELETE", "/gateway/model-preferences"):
+            return rawJSON(gw.resetModelPreferences())
         case ("POST", "/gateway/slash-commands"):
             return json(gw.slashCommandsPayload())
         case ("GET", "/gateway/projects"):
-            return json(gw.projectsPayload())
+            let archivedOnly = param("archived") == "only" || param("archived") == "1" || param("archived") == "true"
+            let includeArchived = param("include_archived") == "1" || param("include_archived") == "true"
+            return json(gw.projectsPayload(includeArchived: includeArchived, archivedOnly: archivedOnly))
+        case ("POST", "/gateway/projects/archive"):
+            let obj = bodyJSON(body)
+            let pid = (obj["id"] as? String) ?? ""
+            let archived = (obj["archived"] as? Bool) ?? true
+            gw.setProjectArchived(id: pid, archived: archived)
+            return json(["ok": true, "id": pid, "archived": archived])
         case ("POST", "/gateway/projects/alias"):
             let obj = bodyJSON(body)
             let p = (obj["path"] as? String) ?? ""
@@ -112,6 +126,26 @@ private enum DemoRouter {
             let p = (obj["path"] as? String) ?? ""
             let name = obj["name"] as? String
             return json(gw.createProject(path: p, name: name))
+        case ("GET", "/gateway/fs/dirs"):
+            let p = param("path")
+            return json(gw.listLocalDirs(path: p))
+        case ("POST", "/gateway/fs/mkdir"):
+            let obj = bodyJSON(body)
+            return json(gw.createLocalDir(
+                parentPath: obj["parentPath"] as? String,
+                name: obj["name"] as? String,
+                path: obj["path"] as? String
+            ))
+        case ("POST", "/gateway/projects/clone"):
+            let obj = bodyJSON(body)
+            let slug = (obj["repoSlug"] as? String) ?? (obj["repoUrl"] as? String) ?? ""
+            return json(gw.cloneGitHubRepo(
+                repoSlug: slug,
+                parentDir: obj["parentDir"] as? String,
+                folderName: obj["folderName"] as? String
+            ))
+        case ("POST", "/gateway/projects/clone/cancel"):
+            return json(["ok": true, "status": "cancelled"])
 
         case ("POST", "/gateway/cascade/interaction"):
             let obj = bodyJSON(body)
@@ -236,6 +270,9 @@ private enum DemoRouter {
             let pluginId = (obj["pluginId"] as? String) ?? ""
             return json(gw.installPlugin(pluginId: pluginId))
 
+        case ("POST", "/gateway/plugins/updates/dismiss"):
+            return json(["ok": true])
+
         case ("GET", "/gateway/automations"):
             return json(gw.automationsPayload())
 
@@ -245,10 +282,34 @@ private enum DemoRouter {
             let action = (obj["action"] as? String) ?? ""
             return json(gw.manageAutomation(sidecarId: sidecarId, action: action))
 
+        case ("POST", "/gateway/automations/create"):
+            let obj = bodyJSON(body)
+            let name = (obj["name"] as? String) ?? ""
+            let cron = (obj["cron"] as? String) ?? (obj["schedule"] as? String) ?? "0 9 * * *"
+            let prompt = (obj["prompt"] as? String) ?? ""
+            let model = obj["model"] as? String
+            let projectId = obj["projectId"] as? String
+            let reuseConversation = obj["reuseConversation"] as? Bool
+            return json(gw.createAutomation(name: name, cron: cron, prompt: prompt, model: model, projectId: projectId, reuseConversation: reuseConversation))
+
         case ("POST", "/gateway/automations/update"):
             let obj = bodyJSON(body)
             let sidecarId = (obj["sidecarId"] as? String) ?? ""
-            return json(["ok": true, "sidecarId": sidecarId])
+            return json(gw.updateAutomation(
+                sidecarId: sidecarId,
+                name: obj["name"] as? String,
+                description: obj["description"] as? String,
+                cron: obj["cron"] as? String,
+                model: obj["model"] as? String,
+                prompt: obj["prompt"] as? String,
+                projectId: obj["projectId"] as? String,
+                reuseConversation: obj["reuseConversation"] as? Bool
+            ))
+
+        case ("POST", "/gateway/automations/delete"):
+            let obj = bodyJSON(body)
+            let sidecarId = (obj["sidecarId"] as? String) ?? ""
+            return json(gw.deleteAutomation(sidecarId: sidecarId))
 
         case ("GET", "/gateway/automations/logs"):
             let sid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
@@ -272,6 +333,15 @@ private enum DemoRouter {
         case ("DELETE", "/gateway/workflow-templates"):
             return rawJSON(gw.resetWorkflowTemplates())
 
+        case ("GET", "/gateway/launchpad-shortcuts"):
+            return rawJSON(gw.launchpadShortcutsPayload())
+
+        case ("PUT", "/gateway/launchpad-shortcuts"), ("POST", "/gateway/launchpad-shortcuts"):
+            return rawJSON(gw.saveLaunchpadShortcuts(data: body))
+
+        case ("DELETE", "/gateway/launchpad-shortcuts"):
+            return rawJSON(gw.resetLaunchpadShortcuts())
+
         case ("POST", "/gateway/tasks/background"):
             return json(gw.globalBackgroundTasksPayload())
 
@@ -280,6 +350,28 @@ private enum DemoRouter {
             let convId = (obj["conversationId"] as? String) ?? ""
             let taskId = (obj["taskId"] as? String) ?? ""
             return json(gw.backgroundTaskLogPayload(conversationId: convId, taskId: taskId))
+
+        case ("GET", "/gateway/permissions"):
+            return json(gw.permissionsPayload(cascadeId: param("cascadeId")))
+
+        case ("POST", "/gateway/permissions"):
+            let obj = bodyJSON(body)
+            return json(gw.updateGlobalPermission(
+                mode: obj["mode"] as? String,
+                preset: obj["preset"] as? String
+            ))
+
+        case ("GET", "/gateway/cascade/permissions"):
+            return json(gw.permissionsPayload(cascadeId: param("cascadeId")))
+
+        case ("POST", "/gateway/cascade/permissions"):
+            let obj = bodyJSON(body)
+            let cid = (obj["cascadeId"] as? String) ?? ""
+            return json(gw.updateCascadePermission(
+                cascadeId: cid,
+                mode: obj["mode"] as? String,
+                preset: obj["preset"] as? String
+            ))
 
         case ("GET", "/api/v1/cockpit/quotas"):
             return json(gw.quotasPayload())
@@ -294,11 +386,33 @@ private enum DemoRouter {
             gw.switchAccount(to: target)
             return json(["ok": true])
 
+        case ("POST", "/api/v1/cockpit/claim-banked-reset"):
+            let obj = bodyJSON(body)
+            let resetId = (obj["reset_id"] as? String) ?? (obj["resetId"] as? String) ?? ""
+            let (status, payload) = gw.claimBankedReset(resetId: resetId)
+            return json(payload, status: status)
+
         case ("GET", "/api/v1/cockpit/tokens/history"):
             return rawJSON(gw.tokenHistoryPayload())
 
+        case ("GET", "/api/v1/cockpit/auto-switch"), ("POST", "/api/v1/cockpit/auto-switch"):
+            return json([
+                "config": [
+                    "enabled": false,
+                    "target_bucket": "gemini_5h",
+                    "threshold_percent": 10,
+                    "wait_until_idle": true,
+                    "strategy": "highest_quota",
+                    "candidates": [],
+                    "debounce_sec": 15,
+                    "cooldown_sec": 180
+                ],
+                "status": ["state": "disabled"],
+                "cockpit_installed": true
+            ])
+
         case ("GET", "/api/v1/version"):
-            return json(["version": "2.35.0-demo", "gateway": "multigravity-demo"])
+            return json(["version": "2.36.0-demo", "gateway": "multigravity-demo"])
 
         case ("POST", "/api/v1/attachments"):
             let headerName = request.value(forHTTPHeaderField: "X-File-Name")?.removingPercentEncoding
@@ -340,7 +454,19 @@ private enum DemoRouter {
             var slashCommands: [[String: Any]] = []
             var textParts: [String] = []
             for item in items {
-                if let slashName = (item["slashCommand"] as? String) ?? (item["commandName"] as? String), !slashName.isEmpty {
+                if let inner = item["item"] as? [String: Any],
+                   let sc = inner["slashCommand"] as? [String: Any],
+                   let info = sc["info"] as? [String: Any],
+                   let name = (info["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !name.isEmpty {
+                    let isSystem = SlashCommandIconCatalog.defaultSystemIcons[name] != nil
+                    slashCommands.append([
+                        "name": name,
+                        "icon": SlashCommandIconCatalog.defaultSystemIcons[name] ?? "code_blocks",
+                        "kind": isSystem ? "system" : "skill"
+                    ])
+                    textParts.append("/\(name)")
+                } else if let slashName = (item["slashCommand"] as? String) ?? (item["commandName"] as? String), !slashName.isEmpty {
                     slashCommands.append([
                         "name": slashName,
                         "icon": SlashCommandIconCatalog.defaultSystemIcons[slashName] ?? "code_blocks",
@@ -384,7 +510,8 @@ private enum DemoRouter {
                 cascadeId: id,
                 title: ann?["title"] as? String,
                 markedAsUnread: ann?["markedAsUnread"] as? Bool,
-                pinned: ann?["pinned"] as? Bool
+                pinned: ann?["pinned"] as? Bool,
+                projectId: ann?["projectId"] as? String
             )
             return json([:])
 

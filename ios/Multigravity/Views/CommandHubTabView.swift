@@ -16,6 +16,8 @@ public struct CommandHubTabView: View {
     public let onStartTemplateSession: (String) -> Void
 
     @State private var projects: [ProjectItem] = ProjectCacheManager.shared.loadProjects()
+    @State private var archivedProjects: [ProjectItem] = []
+    @State private var showArchivedProjectsSheet: Bool = false
     @State private var terminals: [TerminalItem] = []
     @State private var automations: [AutomationSidecarItem] = []
     @State private var automationEvents: [AutomationEventItem] = []
@@ -172,6 +174,55 @@ public struct CommandHubTabView: View {
                     onOpenConversationId(cid)
                 }
             )
+        }
+        .sheet(isPresented: $showArchivedProjectsSheet) {
+            NavigationStack {
+                List {
+                    if archivedProjects.isEmpty {
+                        Text("暂无已归档项目")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 20)
+                    } else {
+                        ForEach(archivedProjects) { project in
+                            let pid = (project.rawId ?? project.id).trimmingCharacters(in: .whitespacesAndNewlines)
+                            HStack(spacing: 12) {
+                                Image(systemName: "archivebox")
+                                    .foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(project.displayName)
+                                        .font(.system(size: 15, weight: .medium))
+                                    if !project.path.isEmpty {
+                                        Text(project.path)
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                }
+                                Spacer()
+                                Button("恢复") {
+                                    Task { await setProjectArchived(projectId: pid, archived: false) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("已归档项目")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("完成") { showArchivedProjectsSheet = false }
+                    }
+                }
+                .task {
+                    await refreshArchivedProjects()
+                }
+            }
+            .presentationDragIndicator(.visible)
         }
         .sheet(
             isPresented: Binding(
@@ -429,6 +480,15 @@ public struct CommandHubTabView: View {
                     } label: {
                         Label("全部工作区与新建会话...", systemImage: "plus.bubble")
                     }
+                    Divider()
+                    Button {
+                        showArchivedProjectsSheet = true
+                    } label: {
+                        Label(
+                            archivedProjects.isEmpty ? String(localized: "已归档项目") : String(localized: "已归档项目 (\(archivedProjects.count))"),
+                            systemImage: "archivebox"
+                        )
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         if isCloning || isAddingWorkspace || isCreatingWorktree {
@@ -567,6 +627,15 @@ public struct CommandHubTabView: View {
                 Task { await createWorktreeSession(for: project) }
             } label: {
                 Label("在独立 Worktree 开启会话", systemImage: "arrow.triangle.branch")
+            }
+            if let pid = project.rawId?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !pid.isEmpty, pid != "outside-of-project" {
+                Divider()
+                Button {
+                    Task { await setProjectArchived(projectId: pid, archived: true) }
+                } label: {
+                    Label("归档此项目", systemImage: "archivebox")
+                }
             }
         }
     }
@@ -831,12 +900,16 @@ public struct CommandHubTabView: View {
         async let mFetch = try? APIClient.shared.fetchMcpServerStates(baseURL: url)
         async let sFetch = try? APIClient.shared.fetchAllSkills(baseURL: url)
         async let memFetch = try? APIClient.shared.fetchMemories(baseURL: url)
+        async let archFetch = try? APIClient.shared.fetchArchivedProjects(baseURL: url)
 
-        let (pRes, tRes, bgRes, aRes, mRes, sRes, memRes) = await (pFetch, tFetch, bgFetch, aFetch, mFetch, sFetch, memFetch)
+        let (pRes, tRes, bgRes, aRes, mRes, sRes, memRes, archRes) = await (pFetch, tFetch, bgFetch, aFetch, mFetch, sFetch, memFetch, archFetch)
 
         if let pRes, !pRes.isEmpty {
             self.projects = pRes
             ProjectCacheManager.shared.saveProjects(pRes)
+        }
+        if let archRes {
+            self.archivedProjects = archRes
         }
         if let tRes {
             self.terminals = tRes
@@ -858,6 +931,24 @@ public struct CommandHubTabView: View {
         }
         if let memRes {
             self.memories = memRes
+        }
+    }
+
+    private func refreshArchivedProjects() async {
+        guard let url = settings.serverURL else { return }
+        if let fetched = try? await APIClient.shared.fetchArchivedProjects(baseURL: url) {
+            self.archivedProjects = fetched
+        }
+    }
+
+    private func setProjectArchived(projectId: String, archived: Bool) async {
+        guard let url = settings.serverURL, !projectId.isEmpty else { return }
+        do {
+            try await APIClient.shared.setProjectArchived(projectId: projectId, archived: archived, baseURL: url)
+            await refreshHubData()
+            showToast(archived ? String(localized: "已归档项目") : String(localized: "已恢复项目"))
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 

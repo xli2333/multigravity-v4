@@ -1,14 +1,156 @@
 import SwiftUI
 
-extension MarkdownContentView {
-    // MARK: - Plan Link Segmentation & Paragraph Flow
-    
+/// Renders inline Markdown rich text while asynchronously upgrading any complex inline
+/// LaTeX formulas (fractions, radicals, limits, matrices, etc.) via KaTeXRenderEngine.
+/// Plain paragraphs without complex inline math incur zero Task or State overhead.
+struct MathAwareInlineTextView: View {
+    let text: String
+    let size: CGFloat
+    let weight: Font.Weight
+    let colorScheme: ColorScheme
+    let isStreaming: Bool
+
+    @Environment(\.isShareExport) private var isShareExport
+    @Environment(\.markdownAvailableWidth) private var markdownAvailableWidth
+    @State private var inlineMathImages: [String: RenderedMathFormula] = [:]
+
+    init(text: String, size: CGFloat = 15, weight: Font.Weight = .regular, colorScheme: ColorScheme, isStreaming: Bool = false) {
+        self.text = text
+        self.size = size
+        self.weight = weight
+        self.colorScheme = colorScheme
+        self.isStreaming = isStreaming
+    }
+
+    private var mayContainInlineCode: Bool {
+        text.contains("`")
+            || text.localizedCaseInsensitiveContains("<code")
+            || text.localizedCaseInsensitiveContains("<kbd")
+    }
+
     @ViewBuilder
-    func paragraphView(text: String, size: CGFloat = 15) -> some View {
-        let cleanText = Self.replaceHtmlBreaks(in: text).trimmingCharacters(in: .whitespacesAndNewlines)
-        let segments = Self.parsePlanSegments(cleanText)
+    private func renderStyledText(_ richText: Text) -> some View {
+        if mayContainInlineCode {
+            if #available(iOS 18.0, *) {
+                richText.textRenderer(InlineCodePillTextRenderer(isDark: colorScheme == .dark))
+            } else {
+                richText
+            }
+        } else {
+            richText
+        }
+    }
+
+    var body: some View {
+        let complexFormulas = MathSymbolProcessor.complexInlineFormulas(in: text)
+        if complexFormulas.isEmpty {
+            renderStyledText(
+                MarkdownContentView.renderRichText(
+                    text,
+                    size: size,
+                    weight: weight,
+                    colorScheme: colorScheme,
+                    isStreaming: isStreaming,
+                    enableInlineCopyLinks: !isShareExport
+                )
+            )
+        } else {
+            let isDark = (colorScheme == .dark)
+            let mathFontSize = size
+            let taskKey = "\(text)|\(mathFontSize)|\(isDark)|\(isStreaming)"
+            renderStyledText(
+                MarkdownContentView.renderRichText(
+                    text,
+                    size: size,
+                    weight: weight,
+                    colorScheme: colorScheme,
+                    inlineMathImages: inlineMathImages,
+                    isStreaming: isStreaming,
+                    enableInlineCopyLinks: !isShareExport,
+                    maxInlineWidth: markdownAvailableWidth
+                )
+            )
+            .task(id: taskKey) {
+                if isShareExport { return }
+                var updated = inlineMathImages
+                var changed = false
+                var uncached: [(key: String, latex: String, isDisplay: Bool)] = []
+                var seenUncachedKeys = Set<String>()
+                for item in complexFormulas {
+                    let key = KaTeXRenderEngine.cacheKey(
+                        latex: item.latex,
+                        displayMode: item.isDisplay,
+                        fontSize: mathFontSize,
+                        isDark: isDark
+                    )
+                    if updated[key] != nil { continue }
+                    if let hit = KaTeXRenderEngine.shared.cached(
+                        latex: item.latex,
+                        displayMode: item.isDisplay,
+                        fontSize: mathFontSize,
+                        isDark: isDark
+                    ) {
+                        updated[key] = hit
+                        changed = true
+                    } else if seenUncachedKeys.insert(key).inserted {
+                        uncached.append((key: key, latex: item.latex, isDisplay: item.isDisplay))
+                    }
+                }
+                if changed {
+                    inlineMathImages = updated
+                }
+                guard !uncached.isEmpty else { return }
+                if isStreaming {
+                    // 流式末尾段落的未缓存公式防抖 200ms，避免每帧吐字反复启动 WebView 渲染导致行高跳动
+                    try? await Task.sleep(nanoseconds: 200_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+                // Submit all uncached inline formulas concurrently so KaTeXRenderEngine coalesces
+                // them into a single Batch Atlas snapshot instead of serializing one by one.
+                let renderedBatch: [(String, RenderedMathFormula)] = await withTaskGroup(
+                    of: (String, RenderedMathFormula?).self
+                ) { group in
+                    for item in uncached {
+                        group.addTask {
+                            let rendered = await KaTeXRenderEngine.shared.render(
+                                latex: item.latex,
+                                displayMode: item.isDisplay,
+                                fontSize: mathFontSize,
+                                isDark: isDark
+                            )
+                            return (item.key, rendered)
+                        }
+                    }
+                    var results: [(String, RenderedMathFormula)] = []
+                    results.reserveCapacity(uncached.count)
+                    for await (key, rendered) in group {
+                        if let rendered {
+                            results.append((key, rendered))
+                        }
+                    }
+                    return results
+                }
+                guard !Task.isCancelled, !renderedBatch.isEmpty else { return }
+                for (key, rendered) in renderedBatch {
+                    updated[key] = rendered
+                }
+                inlineMathImages = updated
+            }
+        }
+    }
+}
+
+struct EquatableMarkdownParagraphView: View, Equatable {
+    let text: String
+    let size: CGFloat
+    let colorScheme: ColorScheme
+    var isStreaming: Bool = false
+
+    var body: some View {
+        let cleanText = MarkdownContentView.replaceHtmlBreaks(in: text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let segments = MarkdownContentView.parsePlanSegments(cleanText)
         if segments.count <= 1 && (segments.first?.isPlanButton != true) {
-            Self.renderRichText(cleanText, size: size)
+            MathAwareInlineTextView(text: cleanText, size: size, colorScheme: colorScheme, isStreaming: isStreaming)
                 .font(.system(size: size))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -19,9 +161,10 @@ extension MarkdownContentView {
                     case .text(_, let content):
                         let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            Self.renderRichText(trimmed, size: size)
+                            MathAwareInlineTextView(text: trimmed, size: size, colorScheme: colorScheme, isStreaming: isStreaming)
                                 .font(.system(size: size))
                                 .lineSpacing(3)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     case .planButton(_, let title, let uri):
                         PlanButtonView(title: title, uri: uri)
@@ -29,6 +172,15 @@ extension MarkdownContentView {
                 }
             }
         }
+    }
+}
+
+extension MarkdownContentView {
+    // MARK: - Plan Link Segmentation & Paragraph Flow
+    
+    @ViewBuilder
+    func paragraphView(text: String, size: CGFloat = 15, isStreaming: Bool = false) -> some View {
+        EquatableMarkdownParagraphView(text: text, size: size, colorScheme: colorScheme, isStreaming: isStreaming)
     }
     
     static let planRegex = try? NSRegularExpression(
@@ -100,6 +252,10 @@ extension MarkdownContentView {
                 prefix = String(prefix.dropLast(2))
                 strippedLength = 2
             } else if prefix.hasSuffix("`") && suffixPreview.hasPrefix("`") {
+                prefix = String(prefix.dropLast(1))
+                strippedLength = 1
+            } else if prefix.hasSuffix(String(MarkdownContentView.highlightStartMarker))
+                && suffixPreview.hasPrefix(String(MarkdownContentView.highlightEndMarker)) {
                 prefix = String(prefix.dropLast(1))
                 strippedLength = 1
             }

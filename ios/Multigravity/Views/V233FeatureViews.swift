@@ -386,6 +386,7 @@ public struct BtwSideQuestionSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     public let parentCascadeId: String
     public let activeModel: String
+    public let anchorStepIndex: Int?
     public let initialQuote: String?
     public let onInsertIntoMain: (String) -> Void
     public let onOpenStandalone: ((String) -> Void)?
@@ -400,6 +401,9 @@ public struct BtwSideQuestionSheet: View {
     @State private var resolvedSideThinking: String = ""
     @State private var resolvedSideRunning: Bool = false
     @State private var isStarting: Bool = false
+    @State private var isPromoting: Bool = false
+    @State private var selectedModelId: String? = nil
+    @State private var modelCatalog = ModelCatalogStore.shared
     @State private var errorMsg: String? = nil
     @State private var expandedThinkingTurns: Set<Int> = []
     @State private var pollNonce: Int = 0
@@ -409,12 +413,14 @@ public struct BtwSideQuestionSheet: View {
     public init(
         parentCascadeId: String,
         activeModel: String,
+        anchorStepIndex: Int? = nil,
         initialQuote: String? = nil,
         onInsertIntoMain: @escaping (String) -> Void,
         onOpenStandalone: ((String) -> Void)? = nil
     ) {
         self.parentCascadeId = parentCascadeId
         self.activeModel = activeModel
+        self.anchorStepIndex = anchorStepIndex
         self.initialQuote = initialQuote
         self.onInsertIntoMain = onInsertIntoMain
         self.onOpenStandalone = onOpenStandalone
@@ -433,6 +439,25 @@ public struct BtwSideQuestionSheet: View {
             .map { "> \($0)" }
             .joined(separator: "\n")
         return "**\(header)**\n\(quoted)"
+    }
+
+    private var effectiveModelId: String {
+        if let overridden = selectedModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !overridden.isEmpty {
+            return overridden
+        }
+        return activeModel
+    }
+
+    private var isModelOverridden: Bool {
+        guard let overridden = selectedModelId?.trimmingCharacters(in: .whitespacesAndNewlines), !overridden.isEmpty else {
+            return false
+        }
+        return overridden.caseInsensitiveCompare(activeModel) != .orderedSame
+    }
+
+    private var effectiveCompactModelName: String {
+        let name = ModelDefaultsLogic.compactDisplayName(forID: effectiveModelId, options: modelCatalog.allOptions)
+        return name.isEmpty ? effectiveModelId : name
     }
 
     private func startNewBtwDraft() {
@@ -685,17 +710,27 @@ public struct BtwSideQuestionSheet: View {
 
                                             if let onOpenStandalone {
                                                 Button {
-                                                    dismiss()
-                                                    onOpenStandalone(sid)
+                                                    Task { await promoteCurrentSideQuestion(sid: sid) }
                                                 } label: {
-                                                    Image(systemName: "arrow.up.right.square")
-                                                        .font(.system(size: 15, weight: .semibold))
-                                                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                                                        .frame(width: 40, height: 38)
-                                                        .agCard(cornerRadius: 10)
+                                                    HStack(spacing: 4) {
+                                                        if isPromoting {
+                                                            ProgressView().controlSize(.mini)
+                                                        } else {
+                                                            Image(systemName: "arrow.up.right.square")
+                                                                .font(.system(size: 13, weight: .semibold))
+                                                        }
+                                                        Text(isPromoting ? String(localized: "转换中…") : String(localized: "转独立"))
+                                                            .font(.system(size: 12.5, weight: .semibold))
+                                                            .lineLimit(1)
+                                                    }
+                                                    .foregroundColor(AGPalette.textPrimary(colorScheme))
+                                                    .padding(.horizontal, 11)
+                                                    .frame(height: 38)
+                                                    .agCard(cornerRadius: 10)
                                                 }
                                                 .buttonStyle(.plain)
-                                                .accessibilityLabel("在独立会话打开")
+                                                .disabled(isPromoting)
+                                                .accessibilityLabel("转为独立对话")
                                             }
                                         }
                                     }
@@ -743,46 +778,112 @@ public struct BtwSideQuestionSheet: View {
 
                 let canSubmit = !isStarting && (!questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !quoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 let inputPlaceholder = activeSideId != nil ? "在当前旁问中继续追问..." : "输入旁路快问（/btw）..."
-                HStack(spacing: 8) {
-                    TextField(inputPlaceholder, text: $questionText, axis: .vertical)
-                        .focused($isInputFocused)
-                        .lineLimit(1...4)
-                        .font(.system(size: 14.5))
-                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .background(AGPalette.recessedWell(colorScheme))
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .stroke(AGPalette.border(colorScheme), lineWidth: 1)
-                        )
+                VStack(spacing: 6) {
+                    // Per-branch lightweight model quick-switcher (does not alter parent conversation's model)
+                    HStack(spacing: 6) {
+                        Menu {
+                            Button {
+                                selectedModelId = nil
+                            } label: {
+                                let parentName = ModelDefaultsLogic.compactDisplayName(forID: activeModel, options: modelCatalog.allOptions)
+                                let label = "\(parentName.isEmpty ? activeModel : parentName) (\(String(localized: "跟随主会话")))"
+                                if !isModelOverridden {
+                                    Label(label, systemImage: "checkmark")
+                                } else {
+                                    Text(label)
+                                }
+                            }
+                            Divider()
+                            ForEach(modelCatalog.allOptions) { opt in
+                                let isPicked = isModelOverridden && selectedModelId?.caseInsensitiveCompare(opt.id) == .orderedSame
+                                let label = ModelDefaultsLogic.displayName(forID: opt.id, options: modelCatalog.allOptions)
+                                Button {
+                                    if opt.id.caseInsensitiveCompare(activeModel) == .orderedSame {
+                                        selectedModelId = nil
+                                    } else {
+                                        selectedModelId = opt.id
+                                    }
+                                } label: {
+                                    if isPicked {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "cpu")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(effectiveCompactModelName)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9, weight: .semibold))
+                            }
+                            .foregroundColor(isModelOverridden ? AGPalette.accentText(colorScheme) : AGPalette.textSecondary(colorScheme))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(isModelOverridden ? AGPalette.accentSoft(colorScheme) : AGPalette.recessedWell(colorScheme))
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule()
+                                    .stroke(isModelOverridden ? AGPalette.accentFill(colorScheme).opacity(0.4) : AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+                            )
+                        }
 
-                    Button {
-                        Task { await submitQuestion() }
-                    } label: {
-                        if isStarting {
-                            ProgressView().controlSize(.small)
-                                .frame(width: 34, height: 34)
-                        } else {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(canSubmit ? AGPalette.accentFill(colorScheme) : AGPalette.recessedWell(colorScheme))
+                        if isModelOverridden {
+                            Text("仅当前旁问生效")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(AGPalette.textTertiary(colorScheme))
+                        }
+
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+
+                    HStack(spacing: 8) {
+                        TextField(inputPlaceholder, text: $questionText, axis: .vertical)
+                            .focused($isInputFocused)
+                            .lineLimit(1...4)
+                            .font(.system(size: 14.5))
+                            .foregroundColor(AGPalette.textPrimary(colorScheme))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(AGPalette.recessedWell(colorScheme))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(AGPalette.border(colorScheme), lineWidth: 1)
+                            )
+
+                        Button {
+                            Task { await submitQuestion() }
+                        } label: {
+                            if isStarting {
+                                ProgressView().controlSize(.small)
                                     .frame(width: 34, height: 34)
-                                AGLinearIcon(
-                                    .arrowUp,
-                                    size: 15,
-                                    color: canSubmit ? .white : AGPalette.textTertiary(colorScheme),
-                                    lineWidth: 2.2
-                                )
+                            } else {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(canSubmit ? AGPalette.accentFill(colorScheme) : AGPalette.recessedWell(colorScheme))
+                                        .frame(width: 34, height: 34)
+                                    AGLinearIcon(
+                                        .arrowUp,
+                                        size: 15,
+                                        color: canSubmit ? .white : AGPalette.textTertiary(colorScheme),
+                                        lineWidth: 2.2
+                                    )
+                                }
                             }
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!canSubmit)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmit)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
                 .background(AGPalette.cardBackground(colorScheme))
             }
             .background(AGPageBackgroundView())
@@ -880,6 +981,9 @@ public struct BtwSideQuestionSheet: View {
                             question: entries[idx].question,
                             quote: entries[idx].quote,
                             status: newStatus,
+                            forkStepIndex: entries[idx].forkStepIndex,
+                            answerPreview: entries[idx].answerPreview,
+                            turnCount: sideTurns.isEmpty ? entries[idx].turnCount : sideTurns.count,
                             createdAt: entries[idx].createdAt
                         )
                         entries[idx] = updated
@@ -918,7 +1022,7 @@ public struct BtwSideQuestionSheet: View {
                     cascadeId: existingSideId,
                     question: q,
                     quote: qt.isEmpty ? nil : qt,
-                    model: activeModel,
+                    model: effectiveModelId,
                     baseURL: baseURL
                 )
                 questionText = ""
@@ -937,6 +1041,9 @@ public struct BtwSideQuestionSheet: View {
                         question: old.question,
                         quote: old.quote,
                         status: "CASCADE_RUN_STATUS_RUNNING",
+                        forkStepIndex: old.forkStepIndex,
+                        answerPreview: old.answerPreview,
+                        turnCount: sideTurns.count,
                         createdAt: old.createdAt
                     )
                 }
@@ -946,7 +1053,8 @@ public struct BtwSideQuestionSheet: View {
                     parentCascadeId: parentCascadeId,
                     question: q,
                     quote: qt.isEmpty ? nil : qt,
-                    model: activeModel,
+                    stepIndex: anchorStepIndex,
+                    model: effectiveModelId,
                     baseURL: baseURL
                 )
                 questionText = ""
@@ -964,6 +1072,9 @@ public struct BtwSideQuestionSheet: View {
                     question: res.question,
                     quote: res.quote,
                     status: "CASCADE_RUN_STATUS_RUNNING",
+                    forkStepIndex: res.forkStepIndex,
+                    answerPreview: nil,
+                    turnCount: 1,
                     createdAt: res.createdAt
                 )
                 entries.append(entry)
@@ -972,6 +1083,34 @@ public struct BtwSideQuestionSheet: View {
             }
         } catch {
             errorMsg = error.localizedDescription
+        }
+    }
+
+    private func promoteCurrentSideQuestion(sid: String) async {
+        guard let onOpenStandalone else { return }
+        guard let baseURL = AppSettings.shared.gatewayURL else {
+            dismiss()
+            onOpenStandalone(sid)
+            return
+        }
+        isPromoting = true
+        errorMsg = nil
+        defer { isPromoting = false }
+        do {
+            let res = try await APIClient.shared.promoteBtwSideQuestion(
+                cascadeId: sid,
+                parentCascadeId: parentCascadeId,
+                createWorktree: false,
+                baseURL: baseURL
+            )
+            let targetId = (res.cascadeId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? sid
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            dismiss()
+            onOpenStandalone(targetId)
+        } catch {
+            // Fallback to opening the branch conversation directly if gateway promotion is unavailable
+            dismiss()
+            onOpenStandalone(sid)
         }
     }
 }

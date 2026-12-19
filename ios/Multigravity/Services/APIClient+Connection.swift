@@ -17,7 +17,13 @@ extension APIClient {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if let token = KeychainHelper.shared.read(key: .deviceToken) ?? AppSettings.shared.deviceToken, !token.isEmpty {
+        let fallbackDeviceToken: String?
+        if let keychainToken = KeychainHelper.shared.read(key: .deviceToken) {
+            fallbackDeviceToken = keychainToken
+        } else {
+            fallbackDeviceToken = await MainActor.run { AppSettings.shared.deviceToken }
+        }
+        if let token = fallbackDeviceToken, !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(token, forHTTPHeaderField: "x-device-token")
         }
@@ -34,6 +40,8 @@ extension APIClient {
 
     // Test gateway connection
     public func testConnection(baseURL: URL) async throws -> GatewayStatusResponse {
+        let reqEpoch = GatewayRuntimeState.shared.epoch
+        let reqProfileId = GatewayRuntimeState.shared.activeProfileId
         let endpoint = baseURL.appendingPathComponent("gateway/status")
         var request = URLRequest(url: endpoint)
         request.httpMethod = "GET"
@@ -46,12 +54,28 @@ extension APIClient {
             }
             
             guard httpResp.statusCode == 200 else {
-                throw APIError.networkError(String(localized: "网关未返回 200 (HTTP \(httpResp.statusCode))"))
+                throw APIError.networkError(String(localized: "网关未返回 200 (HTTP \(httpResp.statusCode))", locale: AppUILanguage.westernDigitLocale))
             }
             
             var decoded = try JSONDecoder().decode(GatewayStatusResponse.self, from: data)
-            if let plat = decoded.platform ?? decoded.os {
-                AppSettings.shared.gatewayPlatform = plat
+            await MainActor.run {
+                guard GatewayRuntimeState.shared.epoch == reqEpoch,
+                      GatewayRuntimeState.shared.activeProfileId == reqProfileId else {
+                    return
+                }
+                if let decodedGwId = decoded.gatewayId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !decodedGwId.isEmpty,
+                   GatewayRuntimeState.shared.isGatewayIdOwnedByInactiveProfile(decodedGwId) {
+                    return
+                }
+                if let plat = decoded.platform ?? decoded.os {
+                    AppSettings.shared.gatewayPlatform = plat
+                }
+                GatewayVersionGuard.shared.observeGatewayStatus(
+                    decoded,
+                    expectedEpoch: reqEpoch,
+                    expectedProfileId: reqProfileId
+                )
             }
             let ifaceHeader = (httpResp.allHeaderFields["X-Antigravity-Interface"] as? String) ??
                               (httpResp.allHeaderFields["x-antigravity-interface"] as? String)
@@ -62,7 +86,9 @@ extension APIClient {
                 isCellular = NetworkTransport.shared.isCellular && !NetworkTransport.shared.isWifi
             }
             decoded.usedInterface = isCellular ? "cellular" : "wifi"
-            decoded.connectionDescription = AppSettings.describeEndpoint(url: baseURL, isCellular: isCellular)
+            decoded.connectionDescription = await MainActor.run {
+                AppSettings.describeEndpoint(url: baseURL, isCellular: isCellular)
+            }
             return decoded
         } catch {
             let desc = error.localizedDescription
@@ -71,6 +97,37 @@ extension APIClient {
             }
             throw error
         }
+    }
+
+    /// Triggers POST /gateway/upstream/launch to wake Antigravity Desktop (or managed CLI) on the host.
+    public func launchUpstream(baseURL: URL) async throws -> UpstreamLaunchResponse {
+        let endpoint = baseURL.appendingPathComponent("gateway/upstream/launch")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12.0
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = "{}".data(using: .utf8)
+
+        let (data, response) = try await transport.send(request: request)
+        guard let httpResp = response as? HTTPURLResponse else {
+            throw APIError.networkError("Invalid response type")
+        }
+        if let decoded = try? JSONDecoder().decode(UpstreamLaunchResponse.self, from: data) {
+            return decoded
+        }
+        if (200...299).contains(httpResp.statusCode) {
+            return UpstreamLaunchResponse(
+                ok: true,
+                status: "launching",
+                target: nil,
+                code: nil,
+                error: nil,
+                message: nil,
+                cooldownRemainingSec: nil
+            )
+        }
+        let rawMsg = String(data: data.prefix(256), encoding: .utf8) ?? "HTTP \(httpResp.statusCode)"
+        throw APIError.serverError(statusCode: httpResp.statusCode, message: rawMsg)
     }
     
 }

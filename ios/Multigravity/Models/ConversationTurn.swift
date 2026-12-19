@@ -15,6 +15,7 @@ public struct TurnOutlineItem: Codable, Sendable, Hashable {
     public let modelName: String?
     public let timestamp: String?
     public let isVoiceTurn: Bool?
+    public let isScheduledTask: Bool?
 
     public init(
         turnIndex: Int,
@@ -29,7 +30,8 @@ public struct TurnOutlineItem: Codable, Sendable, Hashable {
         hasError: Bool? = nil,
         modelName: String? = nil,
         timestamp: String? = nil,
-        isVoiceTurn: Bool? = nil
+        isVoiceTurn: Bool? = nil,
+        isScheduledTask: Bool? = nil
     ) {
         self.turnIndex = turnIndex
         self.firstMessageId = firstMessageId
@@ -44,6 +46,7 @@ public struct TurnOutlineItem: Codable, Sendable, Hashable {
         self.modelName = modelName
         self.timestamp = timestamp
         self.isVoiceTurn = isVoiceTurn
+        self.isScheduledTask = isScheduledTask
     }
 }
 
@@ -75,6 +78,8 @@ public struct ConversationTurn: Identifiable, Sendable, Hashable {
     public let timestamp: String?
     /// 本轮是否为语音交互提问
     public let isVoiceTurn: Bool
+    /// 本轮是否为定时任务自动下发的首条提示词
+    public let isScheduledTask: Bool
     /// 本轮起始的步骤索引（用于 Antigravity 2.30.0 GetChapterTitles 章节标题生成）
     public let startStepIndex: Int?
     /// 本轮结束的步骤索引（可选，用于未加载历史轮次的章节范围估算）
@@ -99,6 +104,7 @@ public struct ConversationTurn: Identifiable, Sendable, Hashable {
         modelName: String?,
         timestamp: String? = nil,
         isVoiceTurn: Bool = false,
+        isScheduledTask: Bool = false,
         startStepIndex: Int? = nil,
         endStepIndex: Int? = nil,
         messageOffset: Int? = nil,
@@ -118,6 +124,7 @@ public struct ConversationTurn: Identifiable, Sendable, Hashable {
         self.modelName = modelName
         self.timestamp = timestamp
         self.isVoiceTurn = isVoiceTurn
+        self.isScheduledTask = isScheduledTask
         self.startStepIndex = startStepIndex
         self.endStepIndex = endStepIndex
         self.messageOffset = messageOffset
@@ -255,7 +262,7 @@ public enum ConversationTurnBuilder {
                 case "用户消息":
                     return String(localized: "用户消息")
                 default:
-                    return item.promptSummary
+                    return localizeServerOutlineSummary(item.promptSummary)
                 }
             }()
 
@@ -313,6 +320,7 @@ public enum ConversationTurnBuilder {
                 modelName: model,
                 timestamp: turnTimestamp,
                 isVoiceTurn: isVoice,
+                isScheduledTask: !isVoice && ((userMsg?.isScheduledTask == true) || (item.isScheduledTask == true)),
                 startStepIndex: startStep,
                 endStepIndex: endStep,
                 messageOffset: item.messageOffset,
@@ -345,6 +353,7 @@ public enum ConversationTurnBuilder {
                     modelName: b.modelName,
                     timestamp: b.timestamp,
                     isVoiceTurn: b.isVoiceTurn,
+                    isScheduledTask: b.isScheduledTask,
                     startStepIndex: b.startStepIndex,
                     endStepIndex: b.endStepIndex,
                     messageOffset: nil,
@@ -355,6 +364,32 @@ public enum ConversationTurnBuilder {
         }
 
         return turns
+    }
+
+    private static let serverOutlineMultiAttRegex = try! NSRegularExpression(pattern: #"^\[附件: (.+) 等 (\d+) 个文件\]$"#)
+    private static let serverOutlineSingleAttRegex = try! NSRegularExpression(pattern: #"^\[附件: (.+)\]$"#)
+    private static let serverOutlineImagesRegex = try! NSRegularExpression(pattern: #"^\[包含 (\d+) 张图片\]$"#)
+
+    private static func localizeServerOutlineSummary(_ raw: String) -> String {
+        let ns = raw as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let m = serverOutlineMultiAttRegex.firstMatch(in: raw, range: fullRange),
+           m.numberOfRanges == 3,
+           let count = Int(ns.substring(with: m.range(at: 2))) {
+            let firstFile = ns.substring(with: m.range(at: 1))
+            return String(localized: "[附件: \(firstFile) 等 \(count) 个文件]", locale: AppUILanguage.westernDigitLocale)
+        }
+        if let m = serverOutlineSingleAttRegex.firstMatch(in: raw, range: fullRange),
+           m.numberOfRanges == 2 {
+            let firstFile = ns.substring(with: m.range(at: 1))
+            return String(localized: "[附件: \(firstFile)]")
+        }
+        if let m = serverOutlineImagesRegex.firstMatch(in: raw, range: fullRange),
+           m.numberOfRanges == 2,
+           let count = Int(ns.substring(with: m.range(at: 1))) {
+            return String(localized: "[包含 \(count) 张图片]", locale: AppUILanguage.westernDigitLocale)
+        }
+        return raw
     }
 
     private static func summarizeUserMessage(
@@ -388,16 +423,16 @@ public enum ConversationTurnBuilder {
             return combined
         }
         if let files = parsed?.files, !files.isEmpty {
-            let firstFile = files.first?.name ?? String(localized: "文件")
+            let firstFile = files.first?.name ?? String(localized: "file.singular", defaultValue: "文件")
             if files.count == 1 {
                 return String(localized: "[附件: \(firstFile)]")
             } else {
-                return String(localized: "[附件: \(firstFile) 等 \(files.count) 个文件]")
+                return String(localized: "[附件: \(firstFile) 等 \(files.count) 个文件]", locale: AppUILanguage.westernDigitLocale)
             }
         }
         if !u.imageDataList.isEmpty || !u.imageUrls.isEmpty {
             let count = max(u.imageDataList.count, u.imageUrls.count)
-            return String(localized: "[包含 \(count) 张图片]")
+            return String(localized: "[包含 \(count) 张图片]", locale: AppUILanguage.westernDigitLocale)
         }
         return String(localized: "会话开场与初始化")
     }
@@ -449,16 +484,16 @@ public enum ConversationTurnBuilder {
                         return combined
                     }
                     if let files = parsed?.files, !files.isEmpty {
-                        let firstFile = files.first?.name ?? String(localized: "文件")
+                        let firstFile = files.first?.name ?? String(localized: "file.singular", defaultValue: "文件")
                         if files.count == 1 {
                             return String(localized: "[附件: \(firstFile)]")
                         } else {
-                            return String(localized: "[附件: \(firstFile) 等 \(files.count) 个文件]")
+                            return String(localized: "[附件: \(firstFile) 等 \(files.count) 个文件]", locale: AppUILanguage.westernDigitLocale)
                         }
                     }
                     if !u.imageDataList.isEmpty || !u.imageUrls.isEmpty {
                         let count = max(u.imageDataList.count, u.imageUrls.count)
-                        return String(localized: "[包含 \(count) 张图片]")
+                        return String(localized: "[包含 \(count) 张图片]", locale: AppUILanguage.westernDigitLocale)
                     }
                 }
                 // 无用户消息的开场轮
@@ -505,6 +540,7 @@ public enum ConversationTurnBuilder {
                 modelName: model,
                 timestamp: turnTimestamp,
                 isVoiceTurn: isVoice,
+                isScheduledTask: !isVoice && (userMsg?.isScheduledTask == true),
                 startStepIndex: turnStartStep,
                 endStepIndex: turnEndStep
             ))
@@ -561,13 +597,50 @@ public enum ConversationTurnBuilder {
         
         let nowYear = calendar.component(.year, from: Date())
         let dateYear = calendar.component(.year, from: date)
-        let formatter = DateFormatter()
-        if nowYear == dateYear {
-            formatter.setLocalizedDateFormatFromTemplate("MMMd")
-        } else {
-            formatter.setLocalizedDateFormatFromTemplate("yyyyMMMd")
+        return Self.formatLocalizedDateLabel(date, sameYear: nowYear == dateYear)
+    }
+
+    private nonisolated static let dateFormatLock = NSLock()
+    private nonisolated(unsafe) static var cachedLocaleIdentifier: String = ""
+    private nonisolated static let sameYearDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.timeZone = .autoupdatingCurrent
+        df.setLocalizedDateFormatFromTemplate("MMMd")
+        return df
+    }()
+    private nonisolated static let otherYearDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.timeZone = .autoupdatingCurrent
+        df.setLocalizedDateFormatFromTemplate("yyyyMMMd")
+        return df
+    }()
+    private nonisolated static let chapterDayKeyFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = .autoupdatingCurrent
+        df.dateFormat = "yyyy-MM-dd"
+        return df
+    }()
+
+    private nonisolated static func formatLocalizedDateLabel(_ date: Date, sameYear: Bool) -> String {
+        dateFormatLock.lock()
+        defer { dateFormatLock.unlock() }
+        let effectiveLocale = AppUILanguage.westernDigitLocale
+        let currentLocaleID = effectiveLocale.identifier
+        if cachedLocaleIdentifier != currentLocaleID {
+            cachedLocaleIdentifier = currentLocaleID
+            sameYearDateFormatter.locale = effectiveLocale
+            sameYearDateFormatter.setLocalizedDateFormatFromTemplate("MMMd")
+            otherYearDateFormatter.locale = effectiveLocale
+            otherYearDateFormatter.setLocalizedDateFormatFromTemplate("yyyyMMMd")
         }
-        return formatter.string(from: date)
+        return sameYear ? sameYearDateFormatter.string(from: date) : otherYearDateFormatter.string(from: date)
+    }
+
+    private nonisolated static func formatChapterDayKey(_ date: Date) -> String {
+        dateFormatLock.lock()
+        defer { dateFormatLock.unlock() }
+        return chapterDayKeyFormatter.string(from: date)
     }
 
     public static func buildChapters(
@@ -640,12 +713,10 @@ public enum ConversationTurnBuilder {
         
         // 尝试按日期跨度分组（跨天长会话自动激活日期章节）
         var turnsWithDates: [(turn: ConversationTurn, date: Date, dayKey: String)] = []
-        let dayKeyFormatter = DateFormatter()
-        dayKeyFormatter.dateFormat = "yyyy-MM-dd"
         
         for turn in turns {
             if let date = parseTurnDate(from: turn.timestamp) {
-                turnsWithDates.append((turn, date, dayKeyFormatter.string(from: date)))
+                turnsWithDates.append((turn, date, Self.formatChapterDayKey(date)))
             }
         }
         
@@ -665,7 +736,7 @@ public enum ConversationTurnBuilder {
                 if currentDayTurns.count <= max(chunkSize, 8) {
                     let firstTurn = currentDayTurns.first?.turnIndex ?? 1
                     let lastTurn = currentDayTurns.last?.turnIndex ?? firstTurn
-                    let range = firstTurn == lastTurn ? String(localized: "第 \(firstTurn) 轮") : String(localized: "第 \(firstTurn)–\(lastTurn) 轮")
+                    let range = firstTurn == lastTurn ? String(localized: "第 \(firstTurn) 轮", locale: AppUILanguage.westernDigitLocale) : String(localized: "第 \(firstTurn)–\(lastTurn) 轮", locale: AppUILanguage.westernDigitLocale)
                     let title = "\(label) · \(range)"
                     dateChapters.append(ConversationChapter(
                         id: "chapter-date-\(chapterIdx)",
@@ -684,8 +755,8 @@ public enum ConversationTurnBuilder {
                         let subTurns = Array(currentDayTurns[start..<end])
                         let firstTurn = subTurns.first?.turnIndex ?? (start + 1)
                         let lastTurn = subTurns.last?.turnIndex ?? end
-                        let range = String(localized: "第 \(firstTurn)–\(lastTurn) 轮")
-                        let title = String(localized: "\(label) (第 \(subIdx) 段) · \(range)")
+                        let range = String(localized: "第 \(firstTurn)–\(lastTurn) 轮", locale: AppUILanguage.westernDigitLocale)
+                        let title = String(localized: "\(label) (第 \(subIdx) 段) · \(range)", locale: AppUILanguage.westernDigitLocale)
                         dateChapters.append(ConversationChapter(
                             id: "chapter-date-\(chapterIdx)-\(subIdx)",
                             title: title,
@@ -719,7 +790,7 @@ public enum ConversationTurnBuilder {
         
         // 当总轮次不多时，直接作为一个主章节展示
         if turns.count <= chunkSize {
-            let range = turns.count == 1 ? String(localized: "第 1 轮") : String(localized: "第 1–\(turns.count) 轮")
+            let range = turns.count == 1 ? String(localized: "第 1 轮") : String(localized: "第 1–\(turns.count) 轮", locale: AppUILanguage.westernDigitLocale)
             let dateLabel = turns.first?.timestamp.flatMap(parseTurnDate).map(formatDateLabel)
             let title = dateLabel != nil ? "\(dateLabel!) · \(range)" : String(localized: "全部轮次")
             return [ConversationChapter(id: "chapter-all", title: title, rangeText: range, dateText: dateLabel, turns: turns)]
@@ -736,9 +807,9 @@ public enum ConversationTurnBuilder {
             let firstTurn = chunkTurns.first?.turnIndex ?? (startIndex + 1)
             let lastTurn = chunkTurns.last?.turnIndex ?? endIndex
             
-            let range = String(localized: "第 \(firstTurn)–\(lastTurn) 轮")
+            let range = String(localized: "第 \(firstTurn)–\(lastTurn) 轮", locale: AppUILanguage.westernDigitLocale)
             let chunkDate = chunkTurns.first?.timestamp.flatMap(parseTurnDate).map(formatDateLabel)
-            let chapterPart = String(localized: "第 \(chapterNum) 章节 (\(range))")
+            let chapterPart = String(localized: "第 \(chapterNum) 章节 (\(range))", locale: AppUILanguage.westernDigitLocale)
             let title = chunkDate != nil ? "\(chunkDate!) · \(chapterPart)" : chapterPart
             
             chapters.append(ConversationChapter(
@@ -754,5 +825,193 @@ public enum ConversationTurnBuilder {
         }
         
         return chapters
+    }
+}
+
+// MARK: - Message Timestamp Formatting (Scheme A: Smart Dividers, Left-Swipe Rail, Context Menu, Turn Outline)
+
+@MainActor
+public enum MessageTimestampFormatter {
+    private static let isoFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    private static let hmFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    private static let hmsFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
+
+    private static let mdHMFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+
+    private static let ymdHMFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm"
+        return f
+    }()
+
+    private static let ymdFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let fullHMSFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    private static var dateCache: [String: Date] = [:]
+
+    public static func isoNow() -> String {
+        isoStandard.string(from: Date())
+    }
+
+    public static func parseDate(_ raw: String?) -> Date? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let hit = dateCache[trimmed] {
+            return hit
+        }
+        guard let parsed = isoFractional.date(from: trimmed) ?? isoStandard.date(from: trimmed) else {
+            return nil
+        }
+        if dateCache.count >= 512 {
+            dateCache.removeAll(keepingCapacity: true)
+        }
+        dateCache[trimmed] = parsed
+        return parsed
+    }
+
+    /// Returns a centered smart time divider label when `date` starts the list, crosses a local calendar day,
+    /// or has a gap >= 5 minutes (300s) from `previousDate`.
+    public static func dividerLabel(for date: Date, previousDate: Date?, now: Date = Date()) -> String? {
+        let cal = Calendar.current
+        let isCrossDay: Bool
+        if let prev = previousDate {
+            isCrossDay = !cal.isDate(date, inSameDayAs: prev)
+        } else {
+            isCrossDay = true
+        }
+        let gapSec = previousDate.map { abs(date.timeIntervalSince($0)) } ?? .infinity
+        guard isCrossDay || gapSec >= 300 else { return nil }
+
+        let hm = hmFormatter.string(from: date)
+        if cal.isDateInToday(date) {
+            return hm
+        }
+        if cal.isDateInYesterday(date) {
+            return "\(String(localized: "昨天")) \(hm)"
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return mdHMFormatter.string(from: date)
+        }
+        return ymdHMFormatter.string(from: date)
+    }
+
+    /// Compact timestamp for Turn Outline rows (`HH:mm`, `昨天 HH:mm`, `MM-dd HH:mm`, or `yyyy-MM-dd`).
+    public static func outlineLabel(for raw: String?, now: Date = Date()) -> String? {
+        guard let date = parseDate(raw) else { return nil }
+        let cal = Calendar.current
+        let hm = hmFormatter.string(from: date)
+        if cal.isDateInToday(date) {
+            return hm
+        }
+        if cal.isDateInYesterday(date) {
+            return "\(String(localized: "昨天")) \(hm)"
+        }
+        if cal.component(.year, from: date) == cal.component(.year, from: now) {
+            return mdHMFormatter.string(from: date)
+        }
+        return ymdFormatter.string(from: date)
+    }
+
+    /// Exact second-precision time (`HH:mm:ss`) for the iMessage-style right-edge swipe rail.
+    public static func railTimeLabel(for raw: String?) -> String? {
+        guard let date = parseDate(raw) else { return nil }
+        return hmsFormatter.string(from: date)
+    }
+
+    /// Formats AI reply duration (`用时 57s` / `用时 1m12s`), using server `durationMs` or fallback `date - previousDate`.
+    public static func durationLabel(
+        durationMs: Int64?,
+        messageTimestamp: String?,
+        previousTimestamp: String?
+    ) -> String? {
+        let effectiveMs: Int64
+        if let ms = durationMs, ms > 0 {
+            effectiveMs = ms
+        } else if let cur = parseDate(messageTimestamp),
+                  let prev = parseDate(previousTimestamp) {
+            let delta = cur.timeIntervalSince(prev)
+            guard delta > 0 && delta <= 3600 else { return nil }
+            effectiveMs = Int64((delta * 1000.0).rounded())
+        } else {
+            return nil
+        }
+
+        guard effectiveMs > 0 && effectiveMs < 86_400_000 else { return nil }
+        let formattedSpan: String
+        if effectiveMs < 1000 {
+            formattedSpan = "<1s"
+        } else {
+            let totalSec = Int(effectiveMs / 1000)
+            if totalSec < 60 {
+                formattedSpan = "\(totalSec)s"
+            } else {
+                let mins = totalSec / 60
+                let secs = totalSec % 60
+                if mins < 60 {
+                    formattedSpan = secs > 0 ? "\(mins)m\(secs)s" : "\(mins)m"
+                } else {
+                    let hrs = mins / 60
+                    let remM = mins % 60
+                    formattedSpan = remM > 0 ? "\(hrs)h\(remM)m" : "\(hrs)h"
+                }
+            }
+        }
+        return String(localized: "用时 \(formattedSpan)")
+    }
+
+    /// Full date-and-seconds header for long-press contextMenu (`2026-12-05 16:25:50 · 用时 57s`).
+    public static func fullMenuHeader(
+        for raw: String?,
+        isAgent: Bool,
+        durationMs: Int64?,
+        previousTimestamp: String?
+    ) -> String? {
+        guard let date = parseDate(raw) else { return nil }
+        let full = fullHMSFormatter.string(from: date)
+        if isAgent,
+           let dur = durationLabel(durationMs: durationMs, messageTimestamp: raw, previousTimestamp: previousTimestamp) {
+            return "\(full) · \(dur)"
+        }
+        return full
     }
 }

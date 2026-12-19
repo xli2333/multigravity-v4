@@ -9,6 +9,7 @@ import UserNotifications
 /// dual favorite models with official Gemini/Claude icons, and appearance/notification controls.
 public struct SystemConnectionTabView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     public let linkMonitor: ConversationEventsClient?
     public let onScanQRPair: (() -> Void)?
@@ -37,9 +38,17 @@ public struct SystemConnectionTabView: View {
     @State private var showPrivacyPolicySheet: Bool = false
     @State private var showLicensesSheet: Bool = false
     @State private var showSoundSettingsSheet: Bool = false
-    @State private var showCompactModeSheet: Bool = false
+    @State private var showChatInterfaceSheet: Bool = false
+    @State private var showAIAssistSheet: Bool = false
+    @State private var showHooksSheet: Bool = false
     @State private var showGesturesGuideSheet: Bool = false
     @State private var showArtifactManagerSheet: Bool = false
+
+    @State private var canRemoteLaunchDesktop: Bool = false
+    @State private var remoteLaunchTarget: String? = nil
+    @State private var isLaunchingDesktop: Bool = false
+    @State private var desktopLaunchStatus: String? = nil
+    @State private var desktopLaunchError: String? = nil
 
     public init(
         linkMonitor: ConversationEventsClient? = nil,
@@ -103,6 +112,11 @@ public struct SystemConnectionTabView: View {
                 settings.cachedPermissionPreset = state.preset
                 confirmedPermissionPreset = state.preset
                 permissionPreset = state.preset
+            }
+            if !settings.isDemoMode && settings.isPaired {
+                let cap = await UpstreamLaunchRunner.probeCapability()
+                canRemoteLaunchDesktop = cap.canLaunch && !cap.alreadyConnected
+                remoteLaunchTarget = cap.target
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .permissionPresetDidChange)) { notif in
@@ -183,17 +197,56 @@ public struct SystemConnectionTabView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showCompactModeSheet) {
+        .sheet(isPresented: $showChatInterfaceSheet) {
             NavigationStack {
-                CompactModeSettingsView()
+                ChatInterfaceSettingsView()
                     .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Menu {
+                                NavigationLink(String(localized: "首页列表展示")) {
+                                    HomeListSettingsView()
+                                }
+                                NavigationLink(String(localized: "输入与交互策略")) {
+                                    InputInteractionSettingsView()
+                                }
+                            } label: {
+                                Text("更多界面项")
+                                    .font(.system(size: 14, weight: .medium))
+                            }
+                        }
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("完成") { showCompactModeSheet = false }
+                            Button("完成") { showChatInterfaceSheet = false }
                                 .fontWeight(.semibold)
                         }
                     }
             }
             .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showAIAssistSheet) {
+            NavigationStack {
+                AIAssistSettingsView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showAIAssistSheet = false }
+                                .fontWeight(.semibold)
+                        }
+                    }
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showHooksSheet) {
+            NavigationStack {
+                LifecycleHooksViewerView()
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showHooksSheet = false }
+                                .fontWeight(.semibold)
+                        }
+                    }
+            }
+            .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
         .sheet(isPresented: $showGesturesGuideSheet) {
@@ -351,6 +404,54 @@ public struct SystemConnectionTabView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
             )
+
+            // Remote on-demand Antigravity desktop launch when upstream is down
+            if !settings.isDemoMode && (linkMonitor?.desktopState == "down" || canRemoteLaunchDesktop || isLaunchingDesktop) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(AGPalette.accentText(colorScheme))
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(isLaunchingDesktop
+                                 ? (desktopLaunchStatus ?? String(localized: "正在唤醒电脑端 Antigravity..."))
+                                 : String(localized: "电脑端 Antigravity 未运行"))
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(AGPalette.textPrimary(colorScheme))
+                            if let err = desktopLaunchError, !err.isEmpty {
+                                Text(err)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(.orange)
+                                    .lineLimit(2)
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Button {
+                            triggerRemoteLaunchDesktop()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isLaunchingDesktop {
+                                    ProgressView().controlSize(.mini).tint(.white)
+                                } else {
+                                    Image(systemName: "play.fill")
+                                        .font(.system(size: 10, weight: .bold))
+                                }
+                                Text(isLaunchingDesktop ? String(localized: "启动中") : String(localized: "远程启动"))
+                                    .font(.system(size: 11.5, weight: .bold))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(Capsule().fill(AGPalette.accentFill(colorScheme)))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isLaunchingDesktop)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8.5)
+                .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(AGPalette.accentSoft(colorScheme)))
+            }
 
             // 4-Channel Route Pills (LAN / Tailscale / E2EE Relay / Cloudflare)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)], spacing: 6) {
@@ -859,7 +960,35 @@ public struct SystemConnectionTabView: View {
                     }
                 }
 
+            if horizontalSizeClass == .regular && !settings.isDemoMode {
+                Toggle(isOn: $settings.tabletDesktopWorkbenchEnabled) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("iPad 完整桌面工作台视图")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(AGPalette.textPrimary(colorScheme))
+                        Text("通过原生加密通道直接呈现电脑端完整桌面工作台")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(AGPalette.textSecondary(colorScheme))
+                    }
+                }
+                .tint(AGPalette.accentFill(colorScheme))
+            }
+
             Divider().overlay(AGPalette.borderSubtle(colorScheme))
+
+            Button {
+                showAIAssistSheet = true
+            } label: {
+                navRow(icon: .sparkles, title: "AI 助手、智能翻译与压缩回灌", value: "配置")
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                showHooksSheet = true
+            } label: {
+                navRow(icon: .shield, title: "生命周期 Hooks", value: "查看与开关")
+            }
+            .buttonStyle(.plain)
 
             Button {
                 showSoundSettingsSheet = true
@@ -869,9 +998,9 @@ public struct SystemConnectionTabView: View {
             .buttonStyle(.plain)
 
             Button {
-                showCompactModeSheet = true
+                showChatInterfaceSheet = true
             } label: {
-                navRow(icon: .layers, title: "对话精简降噪模式", value: settings.isKnowledgeModeEnabled ? "已开启" : "已关闭")
+                navRow(icon: .layers, title: "对话与界面显示", value: settings.showToolExecutionDetails ? "展开详情" : "精简摘要")
             }
             .buttonStyle(.plain)
         }
@@ -904,7 +1033,7 @@ public struct SystemConnectionTabView: View {
                     webSheetURL = IdentifiableURL(url: url)
                 }
             } label: {
-                navRow(icon: .globe, title: "GitHub 开源仓库", value: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.2.5")")
+                navRow(icon: .globe, title: "GitHub 开源仓库", value: "v\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.3.8")")
             }
             .buttonStyle(.plain)
 
@@ -1085,6 +1214,33 @@ public struct SystemConnectionTabView: View {
             try? await Task.sleep(nanoseconds: 450_000_000)
             guard !Task.isCancelled else { return }
             await connectionManager.probeEndpoints()
+        }
+    }
+
+    private func triggerRemoteLaunchDesktop() {
+        guard !isLaunchingDesktop else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isLaunchingDesktop = true
+        desktopLaunchError = nil
+        desktopLaunchStatus = String(localized: "正在启动电脑端 Antigravity...")
+        Task {
+            let outcome = await UpstreamLaunchRunner.launchAndWait(targetHint: remoteLaunchTarget) { msg in
+                desktopLaunchStatus = msg
+            }
+            isLaunchingDesktop = false
+            switch outcome {
+            case .connected:
+                desktopLaunchStatus = nil
+                desktopLaunchError = nil
+                canRemoteLaunchDesktop = false
+                linkMonitor?.reconnect()
+                await connectionManager.probeEndpoints()
+            case .failed(let msg), .timedOut(let msg):
+                desktopLaunchStatus = nil
+                desktopLaunchError = msg
+            case .cancelled:
+                desktopLaunchStatus = nil
+            }
         }
     }
 

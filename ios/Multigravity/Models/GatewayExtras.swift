@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UIKit
 import CoreGraphics
 
@@ -11,11 +12,57 @@ public struct CascadeChangesResponse: Codable, Sendable {
     public let additions: Int
     public let deletions: Int
     public let hasChanges: Bool
+    public let totalFileCount: Int?
+    public let offset: Int?
+    public let hasMore: Bool?
+
+    public var effectiveTotalFileCount: Int {
+        totalFileCount ?? files.count
+    }
+
+    public var effectiveHasMore: Bool {
+        hasMore ?? false
+    }
+
+    public init(
+        cascadeId: String,
+        files: [RevertPreviewFile],
+        additions: Int,
+        deletions: Int,
+        hasChanges: Bool,
+        totalFileCount: Int? = nil,
+        offset: Int? = nil,
+        hasMore: Bool? = nil
+    ) {
+        self.cascadeId = cascadeId
+        self.files = files
+        self.additions = additions
+        self.deletions = deletions
+        self.hasChanges = hasChanges
+        self.totalFileCount = totalFileCount
+        self.offset = offset
+        self.hasMore = hasMore
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cascadeId = try c.decodeIfPresent(String.self, forKey: .cascadeId) ?? ""
+        self.files = try c.decodeIfPresent([RevertPreviewFile].self, forKey: .files) ?? []
+        self.additions = try c.decodeIfPresent(Int.self, forKey: .additions) ?? 0
+        self.deletions = try c.decodeIfPresent(Int.self, forKey: .deletions) ?? 0
+        self.hasChanges = try c.decodeIfPresent(Bool.self, forKey: .hasChanges) ?? false
+        self.totalFileCount = try c.decodeIfPresent(Int.self, forKey: .totalFileCount)
+        self.offset = try c.decodeIfPresent(Int.self, forKey: .offset)
+        self.hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore)
+    }
 }
 
 struct CascadeChangesRequest: Encodable {
     let cascadeId: String
     var fromStepIndex: Int? = nil
+    var summaryOnly: Bool? = nil
+    var offset: Int? = nil
+    var limit: Int? = nil
 }
 
 // MARK: - Git
@@ -38,7 +85,7 @@ public struct GitHubBranchTarget: Codable, Sendable, Hashable {
     public let branch: String?
 }
 
-public struct GitPullRequestItem: Codable, Sendable, Identifiable, Hashable {
+public nonisolated struct GitPullRequestItem: Codable, Sendable, Identifiable, Hashable {
     public var id: String { "\(number)-\(url)" }
     public let host: String?
     public let owner: String?
@@ -80,6 +127,117 @@ public struct ProjectTrustStatusResponse: Codable, Sendable, Equatable {
 
 // MARK: - /btw Side Questions (Antigravity 2.33.0 CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION)
 
+public struct SideQuestionOrigin: Codable, Sendable, Hashable {
+    public let parentCascadeId: String
+    public let parentTitle: String?
+    public let forkStepIndex: Int
+    public let forkTurnNumber: Int?
+    public let isSideQuestion: Bool
+
+    public init(
+        parentCascadeId: String,
+        parentTitle: String? = nil,
+        forkStepIndex: Int = 0,
+        forkTurnNumber: Int? = nil,
+        isSideQuestion: Bool = true
+    ) {
+        self.parentCascadeId = parentCascadeId
+        self.parentTitle = parentTitle
+        self.forkStepIndex = forkStepIndex
+        self.forkTurnNumber = forkTurnNumber
+        self.isSideQuestion = isSideQuestion
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case parentCascadeId, parentTitle, forkStepIndex, forkTurnNumber, isSideQuestion
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        parentCascadeId = try c.decodeIfPresent(String.self, forKey: .parentCascadeId) ?? ""
+        parentTitle = try c.decodeIfPresent(String.self, forKey: .parentTitle)
+        forkStepIndex = try c.decodeIfPresent(Int.self, forKey: .forkStepIndex) ?? 0
+        forkTurnNumber = try c.decodeIfPresent(Int.self, forKey: .forkTurnNumber)
+        isSideQuestion = try c.decodeIfPresent(Bool.self, forKey: .isSideQuestion) ?? false
+    }
+}
+
+public struct BtwSheetPresentation: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public let anchorStepIndex: Int?
+    public let anchorPreview: String?
+    /// Explicit partial text selection to send as a native Desktop `textBlock(label: "Quote")`.
+    public let selectedQuote: String?
+
+    public init(
+        id: UUID = UUID(),
+        anchorStepIndex: Int? = nil,
+        anchorPreview: String? = nil,
+        selectedQuote: String? = nil
+    ) {
+        self.id = id
+        self.anchorStepIndex = anchorStepIndex
+        self.anchorPreview = anchorPreview
+        self.selectedQuote = selectedQuote
+    }
+}
+
+public struct SideQuestionCardItem: Codable, Sendable, Identifiable, Hashable {
+    public var id: String { cascadeId }
+    public let cascadeId: String
+    public let parentCascadeId: String?
+    public let title: String?
+    public let question: String?
+    public let answerPreview: String?
+    public let status: String?
+    public let forkStepIndex: Int?
+    public let anchorMessageId: String?
+    public let turnCount: Int?
+    public let createdAt: String?
+
+    public var isRunning: Bool {
+        status == "running" || status == "CASCADE_RUN_STATUS_RUNNING"
+    }
+
+    public var isError: Bool {
+        status == "error" || status == "CASCADE_RUN_STATUS_ERROR"
+    }
+
+    public var displayTitle: String {
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        if let q = question?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+            return q
+        }
+        return String(localized: "旁路提问")
+    }
+
+    public init(
+        cascadeId: String,
+        parentCascadeId: String? = nil,
+        title: String? = nil,
+        question: String? = nil,
+        answerPreview: String? = nil,
+        status: String? = nil,
+        forkStepIndex: Int? = nil,
+        anchorMessageId: String? = nil,
+        turnCount: Int? = nil,
+        createdAt: String? = nil
+    ) {
+        self.cascadeId = cascadeId
+        self.parentCascadeId = parentCascadeId
+        self.title = title
+        self.question = question
+        self.answerPreview = answerPreview
+        self.status = status
+        self.forkStepIndex = forkStepIndex
+        self.anchorMessageId = anchorMessageId
+        self.turnCount = turnCount
+        self.createdAt = createdAt
+    }
+}
+
 public struct BtwSideQuestionEntry: Codable, Sendable, Identifiable, Hashable {
     public var id: String { cascadeId }
     public let cascadeId: String
@@ -88,6 +246,9 @@ public struct BtwSideQuestionEntry: Codable, Sendable, Identifiable, Hashable {
     public let question: String?
     public let quote: String?
     public let status: String?
+    public let forkStepIndex: Int?
+    public let answerPreview: String?
+    public let turnCount: Int?
     public let createdAt: String?
 }
 
@@ -98,6 +259,7 @@ public struct BtwStartResponse: Codable, Sendable {
     public let title: String?
     public let question: String?
     public let quote: String?
+    public let forkStepIndex: Int?
     public let createdAt: String?
 }
 
@@ -119,6 +281,17 @@ public struct BtwTurn: Codable, Sendable, Hashable {
     }
 }
 
+public struct BtwPromoteResponse: Codable, Sendable {
+    public let ok: Bool?
+    public let cascadeId: String?
+    public let title: String?
+    public let promotedFromCascadeId: String?
+    public let parentCascadeId: String?
+    public let parentTitle: String?
+    public let createWorktree: Bool?
+    public let error: String?
+}
+
 public struct BtwListResponse: Codable, Sendable {
     public let parentCascadeId: String?
     public let items: [BtwSideQuestionEntry]?
@@ -127,6 +300,9 @@ public struct BtwListResponse: Codable, Sendable {
 public struct BtwStatusResponse: Codable, Sendable {
     public let cascadeId: String
     public let parentCascadeId: String?
+    public let parentTitle: String?
+    public let forkStepIndex: Int?
+    public let forkTurnNumber: Int?
     public let status: String?
     public let isRunning: Bool?
     public let hasError: Bool?
@@ -137,6 +313,7 @@ public struct BtwStatusResponse: Codable, Sendable {
     public let thinking: String?
     public let answer: String?
     public let turns: [BtwTurn]?
+    public let answerPreview: String?
     public let insertText: String?
     public let totalSteps: Int?
 }
@@ -148,6 +325,7 @@ public struct GitStatusResponse: Codable, Sendable {
     public let ahead: Int
     public let behind: Int
     public let detached: Bool
+    public let isWorktree: Bool?
     public let files: [GitFileStatus]
     public let clean: Bool
     public let githubTarget: GitHubBranchTarget?
@@ -196,6 +374,7 @@ public struct CascadeChaptersResponse: Codable, Sendable {
 
 struct GitCascadeRequest: Encodable {
     let cascadeId: String
+    var workspaceUri: String? = nil
 }
 
 struct GitCommitRequest: Encodable {
@@ -217,12 +396,12 @@ public struct GitCommitResponse: Codable, Sendable {
 // MARK: - 会话内容搜索 / 导出
 
 /// 命中区间，偏移量按 Unicode 码点（scalar）计，不是 UTF-16 单元。
-public struct SearchMatchRange: Codable, Sendable, Hashable {
+public nonisolated struct SearchMatchRange: Codable, Sendable, Hashable {
     public let startOffset: Int
     public let endOffsetExclusive: Int
 }
 
-public struct ConversationSearchResult: Codable, Sendable, Identifiable, Hashable {
+public nonisolated struct ConversationSearchResult: Codable, Sendable, Identifiable, Hashable {
     public var id: String { cascadeId }
     public let cascadeId: String
     public let title: String
@@ -232,9 +411,11 @@ public struct ConversationSearchResult: Codable, Sendable, Identifiable, Hashabl
     public let snippetMatchRanges: [SearchMatchRange]
     public let matchSource: String?
     public let matchedStepIndex: Int?
+    public let isSideQuestion: Bool?
+    public let parentConversationId: String?
 
     enum CodingKeys: String, CodingKey {
-        case cascadeId, title, workspaceName, lastModifiedTime, snippet, snippetMatchRanges, matchSource, matchedStepIndex
+        case cascadeId, title, workspaceName, lastModifiedTime, snippet, snippetMatchRanges, matchSource, matchedStepIndex, isSideQuestion, parentConversationId
     }
 
     public init(from decoder: Decoder) throws {
@@ -247,14 +428,16 @@ public struct ConversationSearchResult: Codable, Sendable, Identifiable, Hashabl
         snippetMatchRanges = try c.decodeIfPresent([SearchMatchRange].self, forKey: .snippetMatchRanges) ?? []
         matchSource = try c.decodeIfPresent(String.self, forKey: .matchSource)
         matchedStepIndex = try c.decodeIfPresent(Int.self, forKey: .matchedStepIndex)
+        isSideQuestion = try c.decodeIfPresent(Bool.self, forKey: .isSideQuestion)
+        parentConversationId = try c.decodeIfPresent(String.self, forKey: .parentConversationId)
     }
 }
 
-struct ConversationSearchRequest: Encodable {
+nonisolated struct ConversationSearchRequest: Encodable, Sendable {
     let query: String
 }
 
-struct ConversationSearchResponse: Decodable {
+nonisolated struct ConversationSearchResponse: Decodable, Sendable {
     let results: [ConversationSearchResult]
 
     init(from decoder: Decoder) throws {
@@ -264,11 +447,11 @@ struct ConversationSearchResponse: Decodable {
     enum CodingKeys: String, CodingKey { case results }
 }
 
-struct MarkdownExportRequest: Encodable {
+nonisolated struct MarkdownExportRequest: Encodable, Sendable {
     let conversationId: String
 }
 
-struct MarkdownExportResponse: Decodable {
+nonisolated struct MarkdownExportResponse: Decodable, Sendable {
     let markdown: String
 }
 
@@ -318,14 +501,17 @@ public struct SlashCommandOption: Codable, Sendable, Identifiable, Hashable {
     /// "system" 系统命令 | "skill" 技能。
     public let kind: String
     public let definitionPath: String?
+    /// 网关统计的历史调用次数（含桌面端、CLI 与手机端实时调用），用于新对话启动台优先推荐常用指令。
+    public let usageCount: Int
 
-    public init(name: String, title: String = "", description: String = "", icon: String? = nil, kind: String = "system", definitionPath: String? = nil) {
+    public init(name: String, title: String = "", description: String = "", icon: String? = nil, kind: String = "system", definitionPath: String? = nil, usageCount: Int = 0) {
         self.name = name
         self.title = title
         self.description = description
         self.icon = icon
         self.kind = kind
         self.definitionPath = definitionPath
+        self.usageCount = usageCount
     }
 
     public init(from decoder: Decoder) throws {
@@ -336,8 +522,9 @@ public struct SlashCommandOption: Codable, Sendable, Identifiable, Hashable {
         icon = try c.decodeIfPresent(String.self, forKey: .icon)
         kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "system"
         definitionPath = try c.decodeIfPresent(String.self, forKey: .definitionPath)
+        usageCount = try c.decodeIfPresent(Int.self, forKey: .usageCount) ?? 0
     }
-    enum CodingKeys: String, CodingKey { case name, title, description, icon, kind, definitionPath }
+    enum CodingKeys: String, CodingKey { case name, title, description, icon, kind, definitionPath, usageCount }
 }
 
 struct SlashCommandsResponse: Decodable {
@@ -352,35 +539,174 @@ struct SlashCommandsResponse: Decodable {
 
 /// 输入框里 "/xxx" 的筛选规则（纯函数，便于单测）。
 public enum SlashCommandFilter {
-    /// 检测输入框末尾是否正在键入 "/xxx" 斜杠命令；若命中则返回要筛选的关键字（不含 "/"），否则返回 nil。
-    /// 支持在空框开头输入（"/" -> ""，"/pl" -> "pl"），也支持在已有文字、空格、换行或标点后输入（"思路。/" -> ""，"hello /pl" -> "pl"）。
-    /// 为避免误触 URL（https://...）、文件路径（/Users/foo）或英文斜杠词组（Go/Rust），"/" 前紧邻 ASCII 字母数字或路径符号时不触发。
-    public static func query(of input: String) -> String? {
-        guard let slashIdx = trailingSlashIndex(in: input) else { return nil }
-        let afterIdx = input.index(after: slashIdx)
-        return String(input[afterIdx...])
-    }
+    public struct SlashQueryMatch: Equatable, Sendable {
+        public let slashUTF16Offset: Int
+        public let endUTF16Offset: Int
+        public let query: String
 
-    /// 选中命令后，仅剥离输入框末尾触发菜单的 "/xxx" 片段（及紧邻其前的水平空格），完整保留此前已输入的正文。
-    public static func stripTrailingQuery(from input: String) -> String {
-        guard let slashIdx = trailingSlashIndex(in: input) else { return input }
-        var prefix = Substring(input[..<slashIdx])
-        while let last = prefix.last, last == " " || last == "\t" {
-            prefix = prefix.dropLast()
+        public init(slashUTF16Offset: Int, endUTF16Offset: Int, query: String) {
+            self.slashUTF16Offset = slashUTF16Offset
+            self.endUTF16Offset = endUTF16Offset
+            self.query = query
         }
-        return String(prefix)
     }
 
-    private static func trailingSlashIndex(in input: String) -> String.Index? {
-        guard let slashIdx = input.lastIndex(of: "/") else { return nil }
-        let afterIdx = input.index(after: slashIdx)
+    /// 检测光标位置（默认字符串末尾）是否正在键入 "/xxx" 斜杠命令；若命中则返回区间与筛选关键字（不含 "/"），否则返回 nil。
+    /// 支持在空框开头输入、在已有文字最前面移回光标输入（"/帮我..." -> ""、"/go帮我..." -> "go"），
+    /// 也支持在文字末尾、空格、换行或标点后输入（"思路。/" -> ""、"hello /pl world" -> "pl"）。
+    /// 为避免误触 URL（https://...）、文件路径（/Users/foo）或英文斜杠词组（Go/Rust），"/" 前紧邻 ASCII 字母数字或路径符号，
+    /// 或光标紧右侧形如 Unix 路径段（如 "Users/..."）时不触发。
+    public static func match(in input: String, cursorUTF16Offset: Int? = nil) -> SlashQueryMatch? {
+        let ns = input as NSString
+        let totalLen = ns.length
+        let alignedIndex = resolvedCursorIndex(in: input, utf16Offset: cursorUTF16Offset)
+        let cursor = input.utf16.distance(from: input.startIndex, to: alignedIndex)
+        guard cursor > 0 else { return nil }
+
+        let before = ns.substring(to: cursor)
+        guard let slashRange = (before as NSString).range(of: "/", options: .backwards).location != NSNotFound
+            ? (before as NSString).range(of: "/", options: .backwards)
+            : nil else {
+            return nil
+        }
+        let slashIdx = slashRange.location
+        let queryStart = slashIdx + 1
+        let query = ns.substring(with: NSRange(location: queryStart, length: cursor - queryStart))
+        if query.contains(where: { $0.isWhitespace }) || query.contains("/") {
+            return nil
+        }
+        if slashIdx > 0 {
+            let prevRange = ns.rangeOfComposedCharacterSequence(at: slashIdx - 1)
+            let prevSub = ns.substring(with: prevRange)
+            if let prevChar = prevSub.first, isDisallowedBeforeSlash(prevChar) {
+                return nil
+            }
+        }
+        if cursor < totalLen {
+            let after = ns.substring(from: cursor)
+            if looksLikeUnixPathContinuation(after) {
+                return nil
+            }
+        }
+        return SlashQueryMatch(slashUTF16Offset: slashIdx, endUTF16Offset: cursor, query: query)
+    }
+
+    /// 兼容旧签名：检测输入框末尾（或指定光标位置）是否正在键入 "/xxx"。
+    public static func query(of input: String, cursorUTF16Offset: Int? = nil) -> String? {
+        match(in: input, cursorUTF16Offset: cursorUTF16Offset)?.query
+    }
+
+    /// 选中命令后，精准剥离光标处触发菜单的 "/xxx" 片段（以及多余的相邻单个水平空格），完整保留前后的正文并返回新光标位置。
+    public static func stripQuery(from input: String, cursorUTF16Offset: Int? = nil) -> (text: String, newCursorUTF16Offset: Int) {
+        let ns = input as NSString
+        let totalLen = ns.length
+        let clampedCursor = max(0, min(cursorUTF16Offset ?? totalLen, totalLen))
+        guard let m = match(in: input, cursorUTF16Offset: clampedCursor) else {
+            return (input, clampedCursor)
+        }
+        let leftRaw = ns.substring(to: m.slashUTF16Offset)
+        let rightRaw = ns.substring(from: m.endUTF16Offset)
+
+        var leftTrimmed = leftRaw
+        var rightTrimmed = rightRaw
+
+        if rightTrimmed.isEmpty {
+            // 位于末尾：同步剥离紧邻 "/" 前的水平空格（与旧行为保持一致）
+            while let last = leftTrimmed.last, last == " " || last == "\t" {
+                leftTrimmed.removeLast()
+            }
+        } else if leftTrimmed.isEmpty {
+            // 位于最开头（如 "/go 帮我查" 或 "/ 帮我查"）：剥离命令后多余的开头水平空格
+            while let first = rightTrimmed.first, first == " " || first == "\t" {
+                rightTrimmed.removeFirst()
+            }
+        } else {
+            // 位于文中间（如 "hello /pl world" 或 "帮我 /pl分析"）：避免留下双空格或孤立前置空格
+            while let last = leftTrimmed.last, last == " " || last == "\t" {
+                leftTrimmed.removeLast()
+            }
+        }
+
+        let newCursor = (leftTrimmed as NSString).length
+        return (leftTrimmed + rightTrimmed, newCursor)
+    }
+
+    /// 兼容旧签名：选中命令后，仅剥离输入框末尾触发菜单的 "/xxx" 片段。
+    public static func stripTrailingQuery(from input: String) -> String {
+        stripQuery(from: input, cursorUTF16Offset: nil).text
+    }
+
+    /// 将 UTF-16 光标偏移安全对齐到 Swift String.Index（越界或落在代理对 / 多码点 Emoji 中间时自动回退至合法字符边界）。
+    public static func resolvedCursorIndex(in input: String, utf16Offset: Int?) -> String.Index {
+        guard let utf16Offset else { return input.endIndex }
+        let clamped = min(max(0, utf16Offset), input.utf16.count)
+        var utf16Idx = input.utf16.index(input.utf16.startIndex, offsetBy: clamped)
+        while true {
+            if let exact = utf16Idx.samePosition(in: input) {
+                return exact
+            }
+            guard utf16Idx > input.utf16.startIndex else {
+                return input.startIndex
+            }
+            utf16Idx = input.utf16.index(before: utf16Idx)
+        }
+    }
+
+    /// 检测光标紧邻前方是否正在键入 "@xxx" 上下文引用（自动避开 user@domain.com 邮箱误触）。
+    public static func atMentionQuery(of input: String, cursorUTF16Offset: Int? = nil) -> String? {
+        let endIdx = resolvedCursorIndex(in: input, utf16Offset: cursorUTF16Offset)
+        let prefix = String(input[..<endIdx])
+        guard let atIdx = trailingAtIndex(in: prefix) else { return nil }
+        let afterIdx = prefix.index(after: atIdx)
+        return String(prefix[afterIdx...])
+    }
+
+    /// 选中 @ 引用条目后，仅剥离光标前的 "@xxx" 片段，保留光标前后全部正文并返回新的 UTF-16 光标位置。
+    public static func stripActiveAtMention(from input: String, cursorUTF16Offset: Int? = nil) -> (text: String, newCursorUTF16Offset: Int) {
+        let endIdx = resolvedCursorIndex(in: input, utf16Offset: cursorUTF16Offset)
+        let prefix = String(input[..<endIdx])
+        let suffix = String(input[endIdx...])
+        guard let atIdx = trailingAtIndex(in: prefix) else {
+            return (input, endIdx.utf16Offset(in: input))
+        }
+        var head = Substring(prefix[..<atIdx])
+        if suffix.isEmpty || suffix.first?.isWhitespace == true {
+            while let last = head.last, last == " " || last == "\t" {
+                head = head.dropLast()
+            }
+        }
+        let headStr = String(head)
+        let combined = headStr + suffix
+        return (combined, headStr.utf16.count)
+    }
+
+    private static func trailingAtIndex(in input: String) -> String.Index? {
+        guard let atIdx = input.lastIndex(of: "@") else { return nil }
+        let afterIdx = input.index(after: atIdx)
         let rest = input[afterIdx...]
         if rest.contains(where: { $0.isWhitespace }) { return nil }
-        if slashIdx > input.startIndex {
-            let prevChar = input[input.index(before: slashIdx)]
-            if isDisallowedBeforeSlash(prevChar) { return nil }
+        if atIdx > input.startIndex {
+            let prevChar = input[input.index(before: atIdx)]
+            if prevChar.isASCII && (prevChar.isLetter || prevChar.isNumber) { return nil }
+            if prevChar == "@" || prevChar == "." || prevChar == "_" || prevChar == "-" { return nil }
         }
-        return slashIdx
+        return atIdx
+    }
+
+    private static func looksLikeUnixPathContinuation(_ after: String) -> Bool {
+        // 若光标右侧紧跟形如 "Users/..." 或 "foo_bar/..." 的路径段，说明光标落在已有路径中间，不弹出斜杠菜单
+        var sawSegmentChar = false
+        for ch in after {
+            if ch == "/" {
+                return sawSegmentChar
+            }
+            if ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-") {
+                sawSegmentChar = true
+            } else {
+                return false
+            }
+        }
+        return false
     }
 
     private static func isDisallowedBeforeSlash(_ ch: Character) -> Bool {
@@ -407,19 +733,60 @@ public enum SlashCommandFilter {
     }
 
     /// 把 "/plan 帮我规划" 拆成（命令，"帮我规划"）；开头不是已知命令（或命令列表还没加载）时原样返回。
-    /// 用于队列里的「编辑 / 立即发送」：队列显示的是服务端生成的显示文本，需要还原成「命令 + 文本」。
     public static func splitPrefix(_ text: String, commands: [SlashCommandOption]) -> (command: SlashCommandOption?, rest: String) {
-        guard text.hasPrefix("/"), !commands.isEmpty else { return (nil, text) }
-        let afterSlash = text.dropFirst()
-        let token = String(afterSlash.prefix(while: { !$0.isWhitespace }))
-        guard let command = commands.first(where: { $0.name == token }) else { return (nil, text) }
-        let rest = afterSlash.dropFirst(token.count).drop(while: { $0.isWhitespace })
-        return (command, String(rest))
+        let multi = splitLeadingCommands(text, commands: commands)
+        return (multi.commands.first, multi.rest)
+    }
+
+    /// 把 "/teamwork /goal 帮我规划" 循环拆成（有序去重命令列表，"帮我规划"）。
+    /// 用于队列里的「编辑 / 立即发送」：队列显示的是服务端生成的显示文本，需要还原成「多命令 + 文本」。
+    public static func splitLeadingCommands(_ text: String, commands: [SlashCommandOption]) -> (commands: [SlashCommandOption], rest: String) {
+        guard !commands.isEmpty else { return ([], text) }
+        var remaining = Substring(text)
+        var matched: [SlashCommandOption] = []
+        var seen = Set<String>()
+        while remaining.hasPrefix("/") {
+            let afterSlash = remaining.dropFirst()
+            let token = String(afterSlash.prefix(while: { !$0.isWhitespace }))
+            guard !token.isEmpty, let command = commands.first(where: { $0.name == token }) else {
+                break
+            }
+            if seen.insert(command.name).inserted {
+                matched.append(command)
+            }
+            remaining = afterSlash.dropFirst(token.count).drop(while: { $0.isWhitespace })
+        }
+        return (matched, matched.isEmpty ? text : String(remaining))
+    }
+
+    /// 解析手动键入的 `/btw` 指令（不区分大小写，支持 `/btw` 单独成句或后接空格/换行/制表符）；
+    /// 不匹配时返回 nil，匹配时返回去除首尾空白后的旁路问题正文（纯 `/btw` 返回 `""`）。
+    public static func parseTypedBtw(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 4 else { return nil }
+        let idx4 = trimmed.index(trimmed.startIndex, offsetBy: 4)
+        guard trimmed[..<idx4].lowercased() == "/btw" else { return nil }
+        if idx4 == trimmed.endIndex {
+            return ""
+        }
+        guard trimmed[idx4].isWhitespace else { return nil }
+        return trimmed[idx4...].trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 拼装本地乐观气泡与排队条目的展示文案（与 language_server 生成的 "/cmd1 /cmd2 正文" 对齐）。
+    public static func displayText(commands: [String], bodyText: String) -> String {
+        let prefix = commands
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .map { "/\($0)" }
+            .joined(separator: " ")
+        guard !prefix.isEmpty else { return bodyText }
+        return bodyText.isEmpty ? prefix : "\(prefix) \(bodyText)"
     }
 }
 
 /// 用户消息中引用的斜杠命令 / 技能（由网关从 trajectory.userInput.items 提取）。
-public struct SlashCommandMention: Codable, Sendable, Hashable {
+public nonisolated struct SlashCommandMention: Codable, Sendable, Hashable {
     public let name: String
     public let icon: String?
     public let kind: String
@@ -442,8 +809,31 @@ public struct SlashCommandMention: Codable, Sendable, Hashable {
     enum CodingKeys: String, CodingKey { case name, icon, kind, definitionPath }
 }
 
+/// Native Antigravity Desktop / mobile `ContextScopeItem.textBlock` quote attached to a user message.
+public nonisolated struct QuotedTextItem: Codable, Sendable, Hashable, Identifiable {
+    public let content: String
+    public let label: String?
+    public let displayLabel: String?
+
+    public var id: String {
+        "\(label ?? "Quote")|\(displayLabel ?? "")|\(content)"
+    }
+
+    public var compactPreview: String {
+        content
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public init(content: String, label: String? = "Quote", displayLabel: String? = nil) {
+        self.content = content
+        self.label = label
+        self.displayLabel = displayLabel
+    }
+}
+
 /// 桌面端（Antigravity Desktop）斜杠命令与技能图标矢量目录（统一归一化到 0..960 坐标系，仅含 M/L/Q/Z 指令）。
-public enum SlashCommandIconCatalog {
+public nonisolated enum SlashCommandIconCatalog {
     public static let defaultSystemIcons: [String: String] = [
         "grill-me": "forum",
         "plan": "ballot",
@@ -608,7 +998,7 @@ public enum SlashCommandTextTokenizer {
             lookup[m.name] = SlashCommandMention(name: m.name, icon: icon, kind: m.kind, definitionPath: defPath)
         }
 
-        guard let regex = try? NSRegularExpression(pattern: #"(^|\s)\/([A-Za-z0-9_-]+)(?=$|\s)"#) else {
+        guard let regex = Self.slashTokenRegex else {
             return [.text(text)]
         }
 
@@ -677,6 +1067,10 @@ public enum SlashCommandTextTokenizer {
         }
         return segments
     }
+
+    private nonisolated static let slashTokenRegex = try? NSRegularExpression(
+        pattern: #"(^|\s)\/([A-Za-z0-9_-]+)(?=$|\s)"#
+    )
 }
 
 // MARK: - 全局后台任务中心 (ListBackgroundTasks)
@@ -684,6 +1078,10 @@ public enum SlashCommandTextTokenizer {
 public extension Notification.Name {
     static let openConversationFromTaskCenter = Notification.Name("openConversationFromTaskCenter")
     static let startNewSessionForWorkspace = Notification.Name("startNewSessionForWorkspace")
+    static let startAutomationPromptSession = Notification.Name("startAutomationPromptSession")
+    static let startGatewayUpgradeAgentSession = Notification.Name("startGatewayUpgradeAgentSession")
+    static let gatewaySelfUpdateReconnected = Notification.Name("gatewaySelfUpdateReconnected")
+    static let openAccountQuotaSheet = Notification.Name("openAccountQuotaSheet")
 }
 
 public struct GlobalBackgroundTaskItem: Codable, Sendable, Identifiable, Equatable {
@@ -758,13 +1156,26 @@ public struct GlobalBackgroundTaskItem: Codable, Sendable, Identifiable, Equatab
         return isDaemon ? String(localized: "常驻守护进程") : String(localized: "后台终端命令")
     }
 
+    private nonisolated struct ElapsedISOFormatters: @unchecked Sendable {
+        let frac: ISO8601DateFormatter
+        let std: ISO8601DateFormatter
+        init() {
+            let f1 = ISO8601DateFormatter()
+            f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.frac = f1
+            let f2 = ISO8601DateFormatter()
+            f2.formatOptions = [.withInternetDateTime]
+            self.std = f2
+        }
+    }
+
+    private nonisolated static let elapsedISOFormattersLock = OSAllocatedUnfairLock(initialState: ElapsedISOFormatters())
+
     public var elapsedText: String? {
         guard let raw = startTime, !raw.isEmpty else { return nil }
-        let fmtFrac = ISO8601DateFormatter()
-        fmtFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let fmtStd = ISO8601DateFormatter()
-        fmtStd.formatOptions = [.withInternetDateTime]
-        guard let date = fmtFrac.date(from: raw) ?? fmtStd.date(from: raw) else { return nil }
+        guard let date = Self.elapsedISOFormattersLock.withLock({ fmts in
+            fmts.frac.date(from: raw) ?? fmts.std.date(from: raw)
+        }) else { return nil }
         let sec = max(0, Int(Date().timeIntervalSince(date)))
         if sec < 60 { return "\(sec)s" }
         let min = sec / 60
@@ -858,6 +1269,21 @@ public struct WorkflowTemplateRecord: Codable, Sendable, Identifiable, Equatable
         let more = list.filter { !$0.inQuickMenu }
         return quick + more
     }
+
+    /// 展示用标题：未修改的系统内置模板规范中文键按当前语言动态本地化，用户自定义标题原样保留。
+    public var localizedTitle: String {
+        WorkflowTemplateDefaults.localizedTitle(for: self)
+    }
+
+    /// 展示用副标题：未修改的系统内置模板规范中文键按当前语言动态本地化，用户自定义副标题原样保留。
+    public var localizedSubtitle: String {
+        WorkflowTemplateDefaults.localizedSubtitle(for: self)
+    }
+
+    /// 填入输入框用的提示词：未修改的系统内置模板规范中文键按当前语言动态本地化，用户自定义提示词原样保留。
+    public var localizedTemplatePrompt: String {
+        WorkflowTemplateDefaults.localizedPrompt(for: self)
+    }
 }
 
 public struct WorkflowTemplatesResponse: Codable, Sendable {
@@ -883,41 +1309,508 @@ struct WorkflowTemplatesUpdateRequest: Encodable {
 }
 
 public enum WorkflowTemplateDefaults {
-    public static var all: [WorkflowTemplateRecord] {
-        [
+    private struct BuiltinCanonicalSpec {
+        let id: String
+        let titleKey: String
+        let subtitleKey: String
+        let promptKey: String
+        let icon: String
+        let color: String
+        let localizedTitle: () -> String
+        let localizedSubtitle: () -> String
+        let localizedPrompt: () -> String
+    }
+
+    private static let builtinSpecs: [BuiltinCanonicalSpec] = [
+        BuiltinCanonicalSpec(
+            id: "code_review",
+            titleKey: "并发代码审查",
+            subtitleKey: "并行启动安全、性能、类型规范多角度 Sub-Agents 进行深度审计",
+            promptKey: "/workflow 请使用 run_workflow 动态编排工作流，以 parallel 并发对 [模块/文件路径] 进行多维度审计（安全/性能/类型规范），并在最终阶段输出结构化修复建议。",
+            icon: "security",
+            color: "indigo",
+            localizedTitle: { String(localized: "并发代码审查") },
+            localizedSubtitle: { String(localized: "并行启动安全、性能、类型规范多角度 Sub-Agents 进行深度审计") },
+            localizedPrompt: { String(localized: "/workflow 请使用 run_workflow 动态编排工作流，以 parallel 并发对 [模块/文件路径] 进行多维度审计（安全/性能/类型规范），并在最终阶段输出结构化修复建议。") }
+        ),
+        BuiltinCanonicalSpec(
+            id: "test_and_fix",
+            titleKey: "并发单测与故障修复",
+            subtitleKey: "并行运行各模块单元测试，定位失败用例并尝试由子代理生成补丁",
+            promptKey: "/workflow 请使用 run_workflow 编排自动化单测，以 parallel 同时运行 [测试目标或路径] 的单元测试，聚合失败信息并生成修复方案。",
+            icon: "bug",
+            color: "green",
+            localizedTitle: { String(localized: "并发单测与故障修复") },
+            localizedSubtitle: { String(localized: "并行运行各模块单元测试，定位失败用例并尝试由子代理生成补丁") },
+            localizedPrompt: { String(localized: "/workflow 请使用 run_workflow 编排自动化单测，以 parallel 同时运行 [测试目标或路径] 的单元测试，聚合失败信息并生成修复方案。") }
+        ),
+        BuiltinCanonicalSpec(
+            id: "research",
+            titleKey: "多维度综合调研",
+            subtitleKey: "分派多个子代理从技术实现、竞品方案、生产实践分头研究并归纳",
+            promptKey: "/workflow 请使用 run_workflow 编排调研工作流，分派子代理分别调查 [调研主题] 的核心技术方案、竞品对比与最佳实践，并汇总为结构化报告。",
+            icon: "search",
+            color: "blue",
+            localizedTitle: { String(localized: "多维度综合调研") },
+            localizedSubtitle: { String(localized: "分派多个子代理从技术实现、竞品方案、生产实践分头研究并归纳") },
+            localizedPrompt: { String(localized: "/workflow 请使用 run_workflow 编排调研工作流，分派子代理分别调查 [调研主题] 的核心技术方案、竞品对比与最佳实践，并汇总为结构化报告。") }
+        ),
+        BuiltinCanonicalSpec(
+            id: "custom",
+            titleKey: "自定义动态工作流",
+            subtitleKey: "自由描述任务，让 Agent 依据依赖自主规划 parallel / pipeline 阶段",
+            promptKey: "/workflow 请使用 run_workflow 编写 Python 动态工作流脚本，分阶段执行以下任务：[描述具体任务]，要求使用 parallel 并发加速并给出 finish 契约结果。",
+            icon: "workflow",
+            color: "indigo",
+            localizedTitle: { String(localized: "自定义动态工作流") },
+            localizedSubtitle: { String(localized: "自由描述任务，让 Agent 依据依赖自主规划 parallel / pipeline 阶段") },
+            localizedPrompt: { String(localized: "/workflow 请使用 run_workflow 编写 Python 动态工作流脚本，分阶段执行以下任务：[描述具体任务]，要求使用 parallel 并发加速并给出 finish 契约结果。") }
+        )
+    ]
+
+    /// 跨端持久化与本地缓存使用的规范简体中文键值列表（配合展示层动态本地化，切语种无须重置模板）。
+    public static var canonicalAll: [WorkflowTemplateRecord] {
+        builtinSpecs.map { spec in
             WorkflowTemplateRecord(
-                id: "code_review",
-                title: String(localized: "并发代码审查"),
-                subtitle: String(localized: "并行启动安全、性能、类型规范多角度 Sub-Agents 进行深度审计"),
-                icon: "security",
-                color: "indigo",
-                templatePrompt: String(localized: "/workflow 请使用 run_workflow 动态编排工作流，以 parallel 并发对 [模块/文件路径] 进行多维度审计（安全/性能/类型规范），并在最终阶段输出结构化修复建议。")
-            ),
-            WorkflowTemplateRecord(
-                id: "test_and_fix",
-                title: String(localized: "并发单测与故障修复"),
-                subtitle: String(localized: "并行运行各模块单元测试，定位失败用例并尝试由子代理生成补丁"),
-                icon: "bug",
-                color: "green",
-                templatePrompt: String(localized: "/workflow 请使用 run_workflow 编排自动化单测，以 parallel 同时运行 [测试目标或路径] 的单元测试，聚合失败信息并生成修复方案。")
-            ),
-            WorkflowTemplateRecord(
-                id: "research",
-                title: String(localized: "多维度综合调研"),
-                subtitle: String(localized: "分派多个子代理从技术实现、竞品方案、生产实践分头研究并归纳"),
-                icon: "search",
-                color: "blue",
-                templatePrompt: String(localized: "/workflow 请使用 run_workflow 编排调研工作流，分派子代理分别调查 [调研主题] 的核心技术方案、竞品对比与最佳实践，并汇总为结构化报告。")
-            ),
-            WorkflowTemplateRecord(
-                id: "custom",
-                title: String(localized: "自定义动态工作流"),
-                subtitle: String(localized: "自由描述任务，让 Agent 依据依赖自主规划 parallel / pipeline 阶段"),
-                icon: "workflow",
-                color: "purple",
-                templatePrompt: String(localized: "/workflow 请使用 run_workflow 编写 Python 动态工作流脚本，分阶段执行以下任务：[描述具体任务]，要求使用 parallel 并发加速并给出 finish 契约结果。")
+                id: spec.id,
+                title: spec.titleKey,
+                subtitle: spec.subtitleKey,
+                icon: spec.icon,
+                color: spec.color,
+                templatePrompt: spec.promptKey
             )
-        ]
+        }
+    }
+
+    public static var all: [WorkflowTemplateRecord] {
+        builtinSpecs.map { spec in
+            WorkflowTemplateRecord(
+                id: spec.id,
+                title: spec.localizedTitle(),
+                subtitle: spec.localizedSubtitle(),
+                icon: spec.icon,
+                color: spec.color,
+                templatePrompt: spec.localizedPrompt()
+            )
+        }
+    }
+
+    public static func localizedTitle(for record: WorkflowTemplateRecord) -> String {
+        if let spec = builtinSpecs.first(where: { $0.id == record.id && $0.titleKey == record.title }) {
+            return spec.localizedTitle()
+        }
+        if let spec = builtinSpecs.first(where: { $0.titleKey == record.title }) {
+            return spec.localizedTitle()
+        }
+        return record.title
+    }
+
+    public static func localizedSubtitle(for record: WorkflowTemplateRecord) -> String {
+        if let spec = builtinSpecs.first(where: { $0.id == record.id && $0.subtitleKey == record.subtitle }) {
+            return spec.localizedSubtitle()
+        }
+        if let spec = builtinSpecs.first(where: { $0.subtitleKey == record.subtitle }) {
+            return spec.localizedSubtitle()
+        }
+        return record.subtitle
+    }
+
+    public static func localizedPrompt(for record: WorkflowTemplateRecord) -> String {
+        if let spec = builtinSpecs.first(where: { $0.id == record.id && $0.promptKey == record.templatePrompt }) {
+            return spec.localizedPrompt()
+        }
+        if let spec = builtinSpecs.first(where: { $0.promptKey == record.templatePrompt }) {
+            return spec.localizedPrompt()
+        }
+        return record.templatePrompt
+    }
+
+    /// 编辑器保存时：若内置模板某字段仍等于当前语言的默认译文（用户仅改了图标/颜色/快捷菜单开关等），
+    /// 写回规范中文键，确保多端或后续切换语言时仍可自动跟随本地化。
+    public static func canonicalizeForPersistence(_ record: WorkflowTemplateRecord) -> WorkflowTemplateRecord {
+        guard let spec = builtinSpecs.first(where: { $0.id == record.id }) else {
+            return record
+        }
+        var copy = record
+        if copy.title == spec.localizedTitle() {
+            copy.title = spec.titleKey
+        }
+        if copy.subtitle == spec.localizedSubtitle() {
+            copy.subtitle = spec.subtitleKey
+        }
+        if copy.templatePrompt == spec.localizedPrompt() {
+            copy.templatePrompt = spec.promptKey
+        }
+        return copy
+    }
+
+    /// 将 Workflow 模板追加到已有输入文本末尾：
+    /// - 已有内容为空或仅空白/换行时，直接填入模板；
+    /// - 已有非空正文时，去除末尾水平空格/制表符，如末尾尚无换行符则先补 `\n`，再追加模板；
+    /// - 返回拼接后的文本以及本次追加模板的起始 UTF-16 偏移（用于仅在新追加片段中定位首个 `[占位符]`）。
+    public static func appendToInput(existing: String, templatePrompt: String) -> (text: String, insertedUTF16Offset: Int) {
+        guard !templatePrompt.isEmpty else {
+            return (existing, (existing as NSString).length)
+        }
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return (templatePrompt, 0)
+        }
+        var trimmedScalars = existing.unicodeScalars
+        while let last = trimmedScalars.last, last == " " || last == "\t" {
+            trimmedScalars.removeLast()
+        }
+        let trimmed = String(trimmedScalars)
+        let prefix = trimmed.unicodeScalars.last == "\n" ? trimmed : trimmed + "\n"
+        return (prefix + templatePrompt, (prefix as NSString).length)
+    }
+
+    /// 内置 `/btw` 兜底命令定义（冷启动尚未拉回 `/gateway/slash-commands` 时仍可稳定识别并挂载）。
+    public static var fallbackBtwCommand: SlashCommandOption {
+        SlashCommandOption(
+            name: "btw",
+            title: String(localized: "旁路提问"),
+            description: String(localized: "不打断主线任务地独立旁问"),
+            icon: "chat_add_on",
+            kind: "system"
+        )
+    }
+
+    private static let quickSlashSystemPriority: [String] = [
+        "btw", "plan", "goal", "compact", "grill-me", "boost", "swarm", "schedule", "browser", "learn", "teamwork"
+    ]
+
+    /// 判断命令是否为纯本地弹窗占位用的 `/workflow`（不带 `definitionPath`）。
+    public static func isSyntheticWorkflowCommand(_ cmd: SlashCommandOption) -> Bool {
+        cmd.name.lowercased() == "workflow" && (cmd.definitionPath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    /// 供 Workflow 模板执行时解析前导斜杠命令：
+    /// - 命中已知系统命令或技能（跳过无 `definitionPath` 的内置 `/workflow`），返回待挂载命令列表及剩余正文；
+    /// - `/btw` 独占且即使命令列表尚未加载也通过兜底定义识别；
+    /// - 未命中时返回 nil（沿用纯文本追加逻辑）。
+    public static func extractLeadingSlashCommands(
+        from templatePrompt: String,
+        availableCommands: [SlashCommandOption]
+    ) -> (commands: [SlashCommandOption], remainingPrompt: String)? {
+        let trimmedStart = templatePrompt.drop(while: { $0.isWhitespace })
+        guard trimmedStart.hasPrefix("/") else { return nil }
+
+        var byLower: [String: SlashCommandOption] = [:]
+        for cmd in availableCommands {
+            let key = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, byLower[key] == nil else { continue }
+            byLower[key] = cmd
+        }
+        if byLower["btw"] == nil {
+            byLower["btw"] = fallbackBtwCommand
+        }
+
+        var remaining = trimmedStart
+        var matched: [SlashCommandOption] = []
+        var seen = Set<String>()
+
+        while remaining.hasPrefix("/") {
+            let afterSlash = remaining.dropFirst()
+            let token = String(afterSlash.prefix(while: { !$0.isWhitespace }))
+            let lower = token.lowercased()
+            guard !lower.isEmpty, !lower.contains("/"), let cmd = byLower[lower] else {
+                break
+            }
+            if isSyntheticWorkflowCommand(cmd) {
+                break
+            }
+            if lower == "btw" {
+                if !matched.isEmpty { break }
+                matched.append(cmd)
+                remaining = afterSlash.dropFirst(token.count).drop(while: { $0.isWhitespace })
+                break
+            }
+            if seen.insert(lower).inserted {
+                matched.append(cmd)
+            }
+            remaining = afterSlash.dropFirst(token.count).drop(while: { $0.isWhitespace })
+        }
+
+        guard !matched.isEmpty else { return nil }
+        return (matched, String(remaining))
+    }
+
+    /// 归一化编辑页可用的全量斜杠命令清单（确保 `/btw` 始终在列并按去重稳定排序）。
+    public static func allSlashPickerCommands(
+        from commands: [SlashCommandOption],
+        localUsageCounts: [String: Int] = [:]
+    ) -> [SlashCommandOption] {
+        var dedup: [SlashCommandOption] = []
+        var seen = Set<String>()
+        for cmd in commands {
+            let key = cmd.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            dedup.append(cmd)
+        }
+        if seen.insert("btw").inserted {
+            dedup.insert(fallbackBtwCommand, at: 0)
+        }
+        return dedup.sorted { a, b in
+            let ka = a.name.lowercased()
+            let kb = b.name.lowercased()
+            if (ka == "btw") != (kb == "btw") { return ka == "btw" }
+            let aIsSys = a.kind.lowercased() != "skill"
+            let bIsSys = b.kind.lowercased() != "skill"
+            if aIsSys != bIsSys { return aIsSys }
+            let sa = a.usageCount + (localUsageCounts[ka] ?? 0) * 3
+            let sb = b.usageCount + (localUsageCounts[kb] ?? 0) * 3
+            if sa != sb { return sa > sb }
+            let pa = quickSlashSystemPriority.firstIndex(of: ka) ?? Int.max
+            let pb = quickSlashSystemPriority.firstIndex(of: kb) ?? Int.max
+            if pa != pb { return pa < pb }
+            return ka < kb
+        }
+    }
+
+    /// 编辑页正文框上方展示的「常用斜杠」Top N 胶囊候选（`/btw` 固定首位，其余按使用频次与核心系统命令排序）。
+    public static func quickSlashCandidates(
+        from commands: [SlashCommandOption],
+        localUsageCounts: [String: Int] = [:],
+        limit: Int = 6
+    ) -> [SlashCommandOption] {
+        guard limit > 0 else { return [] }
+        let all = allSlashPickerCommands(from: commands, localUsageCounts: localUsageCounts)
+            .filter { !isSyntheticWorkflowCommand($0) }
+        let sorted = all.sorted { a, b in
+            let ka = a.name.lowercased()
+            let kb = b.name.lowercased()
+            if (ka == "btw") != (kb == "btw") { return ka == "btw" }
+            let sa = a.usageCount + (localUsageCounts[ka] ?? 0) * 3
+            let sb = b.usageCount + (localUsageCounts[kb] ?? 0) * 3
+            if sa != sb { return sa > sb }
+            let pa = quickSlashSystemPriority.firstIndex(of: ka) ?? Int.max
+            let pb = quickSlashSystemPriority.firstIndex(of: kb) ?? Int.max
+            if pa != pb { return pa < pb }
+            let aIsSys = a.kind.lowercased() != "skill"
+            let bIsSys = b.kind.lowercased() != "skill"
+            if aIsSys != bIsSys { return aIsSys }
+            return ka < kb
+        }
+        return Array(sorted.prefix(limit))
+    }
+
+    public static let slashIconPrefix = "slash:"
+
+    /// 从 Workflow 模板的 `icon` 字段提取对应的斜杠图标键（例如 `"slash:swarm_bee"` -> `"swarm_bee"`），无效或普通图标返回 nil。
+    public static func slashIconKey(from iconKey: String) -> String? {
+        let trimmed = iconKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix(slashIconPrefix) else { return nil }
+        let raw = String(trimmed.dropFirst(slashIconPrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        if raw.caseInsensitiveCompare("swarm_bee") == .orderedSame ||
+           raw.caseInsensitiveCompare("hub") == .orderedSame {
+            return "swarm_bee"
+        }
+        if SlashCommandIconCatalog.svgPaths[raw] != nil {
+            return raw
+        }
+        let lower = raw.lowercased()
+        if SlashCommandIconCatalog.svgPaths[lower] != nil {
+            return lower
+        }
+        return nil
+    }
+
+    /// 将斜杠命令转换为 Workflow 模板可持久化的图标键（直接采用该命令在斜杠菜单中的真实图标，如 `/swarm` -> `"slash:swarm_bee"`）。
+    public static func slashWorkflowIconKey(for command: SlashCommandOption) -> String {
+        let lower = command.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "workflow" && command.kind.lowercased() != "skill" {
+            return "workflow"
+        }
+        let resolved = SlashCommandIconCatalog.resolveIcon(
+            name: command.name,
+            icon: command.icon,
+            kind: command.kind
+        )
+        return "\(slashIconPrefix)\(resolved)"
+    }
+
+    /// 根据模板正文开头的 `/<cmd>` 推导对应的斜杠图标键（离线/未拉全量命令时仍可命中内置系统斜杠图标）。
+    public static func leadingSlashIconKey(
+        from templatePrompt: String,
+        availableCommands: [SlashCommandOption] = []
+    ) -> String? {
+        if let extracted = extractLeadingSlashCommands(from: templatePrompt, availableCommands: availableCommands),
+           let first = extracted.commands.first {
+            let key = slashWorkflowIconKey(for: first)
+            return slashIconKey(from: key) != nil ? key : nil
+        }
+        let trimmedStart = templatePrompt.drop(while: { $0.isWhitespace })
+        guard trimmedStart.hasPrefix("/") else { return nil }
+        let token = String(trimmedStart.dropFirst().prefix(while: { !$0.isWhitespace }))
+        let lower = token.lowercased()
+        guard !lower.isEmpty, !lower.contains("/"), lower != "workflow" else { return nil }
+        if let sysIcon = SlashCommandIconCatalog.defaultSystemIcons[lower] {
+            return "\(slashIconPrefix)\(sysIcon)"
+        }
+        return nil
+    }
+
+    /// 为斜杠命令匹配对应的真实斜杠图标与非洋红主题色（遵守禁用洋红色系规范）。
+    public static func recommendedStyle(for command: SlashCommandOption) -> (icon: String, color: String) {
+        let lower = command.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let icon = slashWorkflowIconKey(for: command)
+        let color: String = {
+            switch lower {
+            case "btw": return "indigo"
+            case "plan", "grill-me": return "blue"
+            case "goal", "boost", "swarm": return "orange"
+            case "compact", "schedule", "automation": return "teal"
+            case "browser": return "blue"
+            case "learn": return "green"
+            case "teamwork", "workflow": return "indigo"
+            default:
+                return command.kind.lowercased() == "skill" ? "teal" : "indigo"
+            }
+        }()
+        return (icon, color)
+    }
+
+    /// 编辑页点击常用斜杠胶囊或「全部斜杠」条目后更新表单状态：
+    /// - 新增且标题/正文均为空时：自动填标题、简介、正文 `/<name>`、对应斜杠图标/主题色并开启「加入长按快捷菜单」；
+    /// - 新增且仅填了标题/简介（正文为空且图标仍为默认 `workflow`）时：在填入 `/<name>` 的同时顺手切换为对应斜杠图标；
+    /// - 已有正文或编辑已有模板时：保留元信息，仅在正文前置插入 `/<name>`（若已在开头则去重不重复插）。
+    public static func applyQuickSlashToDraft(
+        command: SlashCommandOption,
+        isNew: Bool,
+        id: String,
+        title: String,
+        subtitle: String,
+        icon: String,
+        color: String,
+        templatePrompt: String,
+        inQuickMenu: Bool
+    ) -> WorkflowTemplateRecord {
+        let cleanName = command.name.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanName.isEmpty else {
+            return WorkflowTemplateRecord(
+                id: id, title: title, subtitle: subtitle, icon: icon, color: color, templatePrompt: templatePrompt, inQuickMenu: inQuickMenu
+            )
+        }
+        let slashToken = "/\(cleanName)"
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = templatePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPristineNew = isNew && trimmedTitle.isEmpty && (trimmedPrompt.isEmpty || trimmedPrompt == "/workflow 请使用 run_workflow")
+        let style = recommendedStyle(for: command)
+
+        if isPristineNew {
+            let autoTitle: String = {
+                if cleanName.lowercased() == "btw" { return String(localized: "旁路提问") }
+                let ct = command.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                return ct.isEmpty ? slashToken : ct
+            }()
+            let autoSubtitle: String = {
+                let d = command.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                return d.isEmpty ? slashToken : d
+            }()
+            return WorkflowTemplateRecord(
+                id: id,
+                title: autoTitle,
+                subtitle: autoSubtitle,
+                icon: style.icon,
+                color: style.color,
+                templatePrompt: slashToken,
+                inQuickMenu: true
+            )
+        }
+
+        let nextPrompt: String = {
+            if trimmedPrompt.isEmpty {
+                return slashToken
+            }
+            let lowerPrompt = trimmedPrompt.lowercased()
+            let lowerToken = slashToken.lowercased()
+            if lowerPrompt == lowerToken {
+                return templatePrompt
+            }
+            if lowerPrompt.hasPrefix(lowerToken) {
+                let afterIdx = trimmedPrompt.index(trimmedPrompt.startIndex, offsetBy: slashToken.count)
+                if afterIdx < trimmedPrompt.endIndex && trimmedPrompt[afterIdx].isWhitespace {
+                    return templatePrompt
+                }
+            }
+            return "\(slashToken) \(trimmedPrompt)"
+        }()
+
+        let shouldAdoptStyle = isNew && trimmedPrompt.isEmpty && icon == "workflow"
+        let nextIcon = shouldAdoptStyle ? style.icon : icon
+        let nextColor = (shouldAdoptStyle && color == "indigo") ? style.color : color
+
+        return WorkflowTemplateRecord(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: nextIcon,
+            color: nextColor,
+            templatePrompt: nextPrompt,
+            inQuickMenu: inQuickMenu
+        )
     }
 }
+
+// MARK: - 新建对话 2×2 快捷指令跨端同步模型 (/gateway/launchpad-shortcuts)
+
+public struct LaunchpadShortcutItem: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let kind: String // "workflow" | "slash" | "skill" | "prompt"
+    public let ref: String
+    public let title: String?
+    public let subtitle: String?
+    public let svgKey: String?
+    public let tint: String?
+
+    public var id: String { "\(kind):\(ref.lowercased())" }
+
+    public init(
+        kind: String,
+        ref: String,
+        title: String? = nil,
+        subtitle: String? = nil,
+        svgKey: String? = nil,
+        tint: String? = nil
+    ) {
+        self.kind = kind.lowercased()
+        let cleanedRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        if self.kind == "slash" || self.kind == "skill" {
+            self.ref = cleanedRef.replacingOccurrences(of: "^/+", with: "", options: .regularExpression).lowercased()
+        } else {
+            self.ref = cleanedRef
+        }
+        self.title = title
+        self.subtitle = subtitle
+        self.svgKey = svgKey
+        self.tint = tint
+    }
+}
+
+public struct LaunchpadShortcutsResponse: Codable, Sendable {
+    public let customized: Bool
+    public let items: [LaunchpadShortcutItem]
+    public let updatedAt: String?
+
+    public init(customized: Bool, items: [LaunchpadShortcutItem], updatedAt: String? = nil) {
+        self.customized = customized
+        self.items = items
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        customized = try c.decodeIfPresent(Bool.self, forKey: .customized) ?? false
+        items = try c.decodeIfPresent([LaunchpadShortcutItem].self, forKey: .items) ?? []
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+
+    enum CodingKeys: String, CodingKey { case customized, items, updatedAt }
+}
+
+struct LaunchpadShortcutsUpdateRequest: Encodable {
+    let customized: Bool
+    let items: [LaunchpadShortcutItem]
+}
+
 

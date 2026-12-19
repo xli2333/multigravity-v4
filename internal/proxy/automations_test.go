@@ -17,6 +17,7 @@ func TestAutomationsLocalReading(t *testing.T) {
 	// Create temporary HOME
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	// Create ~/.gemini/config/sidecars/test-task/sidecar.json
 	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "test-task")
@@ -129,6 +130,7 @@ func TestAutomationsLocalReading(t *testing.T) {
 func TestHandleManageAutomationActionMapping(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	var mu sync.Mutex
 	var lastActionReceived string
@@ -243,6 +245,7 @@ func TestParseAndBuildScheduleArgs(t *testing.T) {
 func TestHandleGetAutomationsDisabledClearsNextRun(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "x-outreach")
 	if err := os.MkdirAll(sidecarsDir, 0755); err != nil {
@@ -305,6 +308,7 @@ func TestHandleGetAutomationsDisabledClearsNextRun(t *testing.T) {
 func TestHandleUpdateAutomationUpstreamPreservesPermissions(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	var mu sync.Mutex
 	var capturedManage map[string]interface{}
@@ -376,6 +380,7 @@ func TestHandleUpdateAutomationUpstreamPreservesPermissions(t *testing.T) {
 func TestHandleGetAutomationLogs(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	logsDir := filepath.Join(tmpHome, ".gemini", "antigravity", "sidecar_data", "my-task", "logs")
 	if err := os.MkdirAll(logsDir, 0755); err != nil {
@@ -554,6 +559,7 @@ func TestComputeNextRunFromCron(t *testing.T) {
 func TestResolveNextRunAtIgnoresStaleJitterLogAndReflectsCronUpdate(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	shanghai, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
@@ -605,6 +611,7 @@ func TestResolveNextRunAtIgnoresStaleJitterLogAndReflectsCronUpdate(t *testing.T
 func TestHandleGetAutomationsUsesCronOverStaleLog(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "x-outreach")
 	if err := os.MkdirAll(sidecarsDir, 0755); err != nil {
@@ -655,5 +662,304 @@ func TestHandleGetAutomationsUsesCronOverStaleLog(t *testing.T) {
 	}
 	if parsed.Minute() != 0 || parsed.Second() != 0 {
 		t.Errorf("expected top-of-hour NextRunAt, got %q", gotNext)
+	}
+}
+
+func TestHandleGetAutomationsEventConversationExistsDiskOnly(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "daily-job")
+	if err := os.MkdirAll(sidecarsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	scJSON := `{"builtin":"schedule","args":["0 9 * * *","agentapi","new-conversation","Run check"],"display_name":"Daily Job"}`
+	if err := os.WriteFile(filepath.Join(sidecarsDir, "sidecar.json"), []byte(scJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	convDir := filepath.Join(tmpHome, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "conv-alive.db"), []byte("sqlite"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	eventsDir := filepath.Join(tmpHome, ".gemini", "antigravity", "sidecar_data", "daily-job", "events")
+	if err := os.MkdirAll(eventsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeEvent := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(eventsDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeEvent("20261125_030000_alive.json", `{"timestampMs":"1795489200000","payload":{"newConversation":{"conversationId":"conv-alive","prompt":"ok"}}}`)
+	writeEvent("20261125_020000_deleted.json", `{"timestampMs":"1795485600000","payload":{"newConversation":{"conversationId":"conv-deleted","prompt":"gone"}}}`)
+	writeEvent("20261125_010000_error.json", `{"timestampMs":"1795482000000","error":"failed before session"}`)
+
+	p := &Proxy{}
+	req := httptest.NewRequest(http.MethodGet, "/gateway/automations", nil)
+	w := httptest.NewRecorder()
+	p.HandleGetAutomations(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp AutomationsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	byID := make(map[string]AutomationEvent, len(resp.Events))
+	for _, ev := range resp.Events {
+		byID[ev.ID] = ev
+	}
+
+	alive := byID["20261125_030000_alive.json"]
+	if alive.ConversationExists == nil || !*alive.ConversationExists {
+		t.Errorf("expected conv-alive conversationExists=true, got %v", alive.ConversationExists)
+	}
+	deleted := byID["20261125_020000_deleted.json"]
+	if deleted.ConversationExists == nil || *deleted.ConversationExists {
+		t.Errorf("expected conv-deleted conversationExists=false, got %v", deleted.ConversationExists)
+	}
+	errEv := byID["20261125_010000_error.json"]
+	if errEv.ConversationExists != nil {
+		t.Errorf("expected error event without conversationId to have nil conversationExists, got %v", *errEv.ConversationExists)
+	}
+}
+
+func TestHandleGetAutomationsEventConversationExistsWithUpstreamAndZombie(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "outreach")
+	if err := os.MkdirAll(sidecarsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	scJSON := `{"builtin":"schedule","args":["0 * * * *","agentapi","new-conversation","Check slots"],"display_name":"Outreach"}`
+	if err := os.WriteFile(filepath.Join(sidecarsDir, "sidecar.json"), []byte(scJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	convDir := filepath.Join(tmpHome, ".gemini", "antigravity", "conversations")
+	if err := os.MkdirAll(convDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "conv-alive.db"), []byte("sqlite"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "conv-tombstone.db"), []byte("sqlite"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	RecordDeletedCascade("conv-tombstone")
+	defer RemoveDeletedCascadeTombstone("conv-tombstone")
+
+	eventsDir := filepath.Join(tmpHome, ".gemini", "antigravity", "sidecar_data", "outreach", "events")
+	if err := os.MkdirAll(eventsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeEvent := func(name, tsMs, cid string) {
+		t.Helper()
+		raw := `{"timestampMs":"` + tsMs + `","payload":{"newConversation":{"conversationId":"` + cid + `","prompt":"run"}}}`
+		if err := os.WriteFile(filepath.Join(eventsDir, name), []byte(raw), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldMs := "1700000000000" // well outside deletedZombieGracePeriod
+	writeEvent("20261125_050000_running.json", oldMs, "conv-running")
+	writeEvent("20261125_040000_alive.json", oldMs, "conv-alive")
+	writeEvent("20261125_030000_zombie.json", oldMs, "conv-zombie")
+	writeEvent("20261125_020000_deleted.json", oldMs, "conv-deleted")
+	writeEvent("20261125_010000_tombstone.json", oldMs, "conv-tombstone")
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetSidecars":
+			_, _ = w.Write([]byte(`{"sidecars":[]}`))
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{
+				"conv-alive":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":5},
+				"conv-zombie":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":4},
+				"conv-running":{"status":"CASCADE_RUN_STATUS_RUNNING","stepCount":2},
+				"conv-tombstone":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":3}
+			}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	tcpAddr := mockUpstream.Listener.Addr().(*net.TCPAddr)
+	p := &Proxy{
+		mediumClient: mockUpstream.Client(),
+		activePort:   tcpAddr.Port,
+		activeToken:  "tok",
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/gateway/automations", nil)
+	w := httptest.NewRecorder()
+	p.HandleGetAutomations(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("unexpected status %d: %s", w.Code, w.Body.String())
+	}
+
+	var resp AutomationsResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	byCID := make(map[string]*bool, len(resp.Events))
+	for _, ev := range resp.Events {
+		byCID[ev.ConversationID] = ev.ConversationExists
+	}
+
+	expect := map[string]bool{
+		"conv-alive":     true,
+		"conv-running":   true,
+		"conv-zombie":    false,
+		"conv-deleted":   false,
+		"conv-tombstone": false,
+	}
+	for cid, want := range expect {
+		got, ok := byCID[cid]
+		if !ok || got == nil {
+			t.Errorf("%s: expected non-nil conversationExists=%v, got %v", cid, want, got)
+			continue
+		}
+		if *got != want {
+			t.Errorf("%s: expected conversationExists=%v, got %v", cid, want, *got)
+		}
+	}
+}
+
+func TestParseAndBuildScheduleArgsOnceAndTitleFlags(t *testing.T) {
+	args := []string{
+		"--once",
+		"CRON_TZ=Australia/Adelaide 30 8 * * 1-5",
+		"agentapi",
+		"new-conversation",
+		"--title", "Morning Digest",
+		"--profile", "reviewer",
+		"--model=gemini-4-neon-high",
+		"Summarize overnight changes",
+	}
+	cron, tz, model, prompt, flags := parseScheduleArgs(args)
+	if cron != "CRON_TZ=Australia/Adelaide 30 8 * * 1-5" {
+		t.Fatalf("cron = %q", cron)
+	}
+	if tz != "Australia/Adelaide" {
+		t.Fatalf("tz = %q", tz)
+	}
+	if model != "gemini-4-neon-high" {
+		t.Fatalf("model = %q", model)
+	}
+	if prompt != "Summarize overnight changes" {
+		t.Fatalf("prompt = %q", prompt)
+	}
+	if len(flags) != 5 {
+		t.Fatalf("flags = %v", flags)
+	}
+
+	rebuilt := buildScheduleArgs(args, "0 9 * * *", nil, "Updated prompt")
+	if rebuilt[0] != "--once" || rebuilt[1] != "0 9 * * *" {
+		t.Fatalf("expected --once preserved, got %v", rebuilt)
+	}
+	_, _, model2, prompt2, _ := parseScheduleArgs(rebuilt)
+	if model2 != "gemini-4-neon-high" || prompt2 != "Updated prompt" {
+		t.Fatalf("rebuilt parse mismatch: model=%q prompt=%q", model2, prompt2)
+	}
+}
+
+func TestHandleUpdateAutomationSetsProjectAndLiveEventStatus(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	sidecarsDir := filepath.Join(tmpHome, ".gemini", "config", "sidecars", "digest")
+	if err := os.MkdirAll(sidecarsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sidecarsDir, "sidecar.json"), []byte(`{"builtin":"schedule","args":["0 9 * * *","agentapi","new-conversation","--","Old"],"display_name":"Digest"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventsDir := filepath.Join(tmpHome, ".gemini", "antigravity", "sidecar_data", "digest", "events")
+	if err := os.MkdirAll(eventsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(eventsDir, "20261127_070000_wait.json"), []byte(`{"timestampMs":"1795647600000","payload":{"newConversation":{"conversationId":"conv-wait","prompt":"Old"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var actions []string
+	var capturedProjectID string
+
+	mockUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/exa.language_server_pb.LanguageServerService/GetSidecars":
+			_, _ = w.Write([]byte(`{"sidecars":[{"sidecarId":"digest","status":"SIDECAR_STATUS_RUNNING","config":{"builtin":"schedule","displayName":"Digest","args":["0 9 * * *","agentapi","new-conversation","--","Old"]}}]}`))
+		case "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories":
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{"conv-wait":{"status":"CASCADE_RUN_STATUS_IDLE","stepCount":3,"summary":"PR Digest Run","waitingSteps":[{"stepIndex":2}]}}}`))
+		case "/exa.language_server_pb.LanguageServerService/ManageSidecar":
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if act, ok := body["action"].(string); ok {
+				actions = append(actions, act)
+			}
+			if pid, ok := body["projectId"].(string); ok {
+				capturedProjectID = pid
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockUpstream.Close()
+
+	tcpAddr := mockUpstream.Listener.Addr().(*net.TCPAddr)
+	p := &Proxy{
+		mediumClient: mockUpstream.Client(),
+		activePort:   tcpAddr.Port,
+		activeToken:  "tok",
+	}
+
+	// 1. Update prompt + projectId
+	req := httptest.NewRequest(http.MethodPost, "/gateway/automations/update", bytes.NewBufferString(`{"sidecarId":"digest","prompt":"New prompt","projectId":"proj-xyz"}`))
+	w := httptest.NewRecorder()
+	p.HandleUpdateAutomation(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update failed: %d %s", w.Code, w.Body.String())
+	}
+	mu.Lock()
+	if len(actions) != 2 || actions[0] != "SIDECAR_ACTION_UPDATE" || actions[1] != "SIDECAR_ACTION_SET_PROJECT" || capturedProjectID != "proj-xyz" {
+		mu.Unlock()
+		t.Fatalf("unexpected manage calls: actions=%v projectId=%q", actions, capturedProjectID)
+	}
+	mu.Unlock()
+
+	// 2. GET /gateway/automations enriches event runStatus + conversationTitle
+	reqGet := httptest.NewRequest(http.MethodGet, "/gateway/automations", nil)
+	wGet := httptest.NewRecorder()
+	p.HandleGetAutomations(wGet, reqGet)
+	if wGet.Code != http.StatusOK {
+		t.Fatalf("get failed: %d %s", wGet.Code, wGet.Body.String())
+	}
+	var resp AutomationsResponse
+	if err := json.Unmarshal(wGet.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Events) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(resp.Events))
+	}
+	if resp.Events[0].RunStatus != "needs_input" || resp.Events[0].ConversationTitle != "PR Digest Run" {
+		t.Fatalf("expected needs_input + PR Digest Run, got %+v", resp.Events[0])
 	}
 }

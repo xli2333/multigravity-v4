@@ -1,7 +1,8 @@
+import Foundation
 import SwiftUI
+import UIKit
 import PhotosUI
 import AVFoundation
-import UniformTypeIdentifiers
 
 public struct ChatView: View {
     @Environment(\.dismiss) var dismiss
@@ -11,14 +12,19 @@ public struct ChatView: View {
     @Environment(\.isSplitDetail) var isSplitDetail
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
     @State var isInputFocused: Bool = false
+    @State var expandedComposerState = ChatExpandedComposerState()
+    @State var isEditingInteractionWriteIn: Bool = false
     @State var hasInitiallyAligned = false
     /// 进入子代理等子页面再返回时，保持原滚动位置，不重新对齐到底部。
     @State var preserveScrollOnReturn = false
-    @State var scrollHUD = ChatScrollHUDState()
+    @State var scrollHUD: ChatScrollHUDState
+    @State var stickyCollapseTracker = ChatStickyCollapseTracker()
     @State var currentViewportHeight: CGFloat = 0
-    @State var cardToggleTrigger = 0
-    /// 锁定当前会话列表容器类型（VStack vs LazyVStack），避免流式跨过阈值瞬间整棵子树与 WKWebView 被销毁重建。
-    @State var useLazyMessagesStack = false
+    /// Message at the center of the rendered history. nil follows the latest slice.
+    @State var focusMessageId: String? = nil
+    @State var gestureWindow: ChatMessageWindow?
+    /// 区分首进 `.task` 与子页面返回触发的 `.onAppear`，避免首进时与 `resumeActiveSession()` 重复拉取和重连流。
+    @State var hasStartedInitialTask = false
     @State var showCameraPicker = false
     @State var showDocumentScanner = false
     @State var showCameraUnavailableAlert = false
@@ -27,31 +33,57 @@ public struct ChatView: View {
     @State var showOtherSessionRecordingAlert = false
     @State var showSendQueuedNowConfirmAlert = false
     @State var queuedItemToSendNow: QueuedMessageItem? = nil
-    @ObservedObject var audioRecorder = AudioRecorderManager.shared
-    @ObservedObject var voiceCall = VoiceCallManager.shared
+    @State var pendingSendAllMergedConfirm = false
+    let audioRecorder = AudioRecorderManager.shared
+    let voiceCall = VoiceCallManager.shared
     @State var dictationManager = AudioDictationManager()
     @State var narrationPlayer = NarrationAudioPlayer()
     @State var showVoiceTroubleshootBubble = false
-    @State var lastVoiceTroubleshootBubbleAt: Date = .distantPast
     @State var previewDraftGallery: ImageGalleryData? = nil
+    @State var previewBubbleGallery: ImageGalleryData? = nil
+    @State var previewVideoItem: DraftVideoPreviewItem? = nil
+    @State var bubbleShareCardPresentation: BubbleShareCardPresentation? = nil
+    @State var bubbleTextSelectionPresentation: BubbleTextSelectionPresentation? = nil
+    @State var settledMessageIds: Set<String>? = nil
     @State var showAttachmentSheet = false
     @State var pendingOpenFilePicker = false
     @State var showRunningTasksPopover = false
     @State var showNavigatorSheet = false
+    @State var isOverviewHubExpanded = false
     @State var showMcpSkillsSheet = false
     @State var mcpSkillsInitialTabOverride: McpSkillsSheet.Tab? = nil
     @State var showSwarmSheet = false
     @State var showContextAuditSheet = false
+    @State var showErrorTroubleshootSheet = false
     @State var showWorkflowTemplateSheet = false
+    @State var showDraftWorkspaceSwitcher = false
+    @State var showSettingsSheet = false
+    @State var pendingAddGatewayAfterSettings = false
     @State var showAutoPermissionConfirm = false
+    @State var showStopTaskConfirmAlert = false
     @State var workflowSheetStartInEditMode = false
     @State var modelPickerState = ModelSlidePickerState()
+    @State var permissionPickerState = PermissionSlidePickerState()
     @State var workflowPickerState = WorkflowSlidePickerState()
     @State var commitPickerState = CommitSlidePickerState()
     @State var selectedSubagentDetail: SubagentItem? = nil
-    @State var showBtwSheet: Bool = false
-    @State var btwInitialQuote: String? = nil
+    @State var btwSheetPresentation: BtwSheetPresentation? = nil
+    @State var pendingForkStepIndex: Int? = nil
+    @State var showSharedBranchContext: Bool = false
+    @State var showPromoteSideQuestionDialog: Bool = false
+
+    var canPromoteSideQuestionWithWorktree: Bool {
+        if let uri = viewModel.workspaceUri?.trimmingCharacters(in: .whitespacesAndNewlines), !uri.isEmpty {
+            return true
+        }
+        if let branch = viewModel.gitBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+            return true
+        }
+        let name = viewModel.workspaceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !name.isEmpty && name != "Chat"
+    }
     @State var selectedGitHubPRItem: IdentifiableURL? = nil
+    @State var pendingExternalLink: PendingExternalLink? = nil
     @State var isSlashPickerDismissed: Bool = false
     @State var highlightedTurnMessageId: String? = nil
     @State var targetScrollTurnId: String? = nil
@@ -59,96 +91,255 @@ public struct ChatView: View {
     @State var jumpTransitionDimmed: Bool = false
     @State var activeTurnJumpTask: Task<Void, Never>? = nil
     @State var chatAreaHeight: CGFloat = 0
+    @State var swarmBannerHeight: CGFloat = 0
+    @State var inputBarRowWidth: CGFloat = 0
+    @State var toolbarContainerWidth: CGFloat = 0
+    @State var outerBottomSafeArea: CGFloat = ChatBottomBarLayout.initialWindowBottomSafeArea()
+    @State var isDockedKeyboardVisible: Bool = false
     let shouldAutoFocus: Bool
     let initialConversation: ConversationItem?
-    let initialIsUnread: Bool
     let initialStatus: ConversationItem.ConversationStatus?
+    /// 进入会话瞬间锁存的内存级阅读位置书签（用 @State 锁定本次挂载周期，防止父视图重绘覆盖）。
+    @State var entryBookmark: ChatScrollBookmark?
+    /// 进入会话瞬间锁存的未读标记（仅首次点进非运行中的未读对话时为 true，避免 markConversationAsRead 后丢失）。
+    @State var entryIsUnread: Bool
+    /// 区分真正的新挂载与父视图重绘/子页面返回（防止在 ChatView.init 中误重置正在活跃的 scrollHUD）。
+    @State var hasMountedScrollSession: Bool
+    let sessionStore: ChatSessionStore
+    let sessionKey: String
+    let restoredFromSessionStore: Bool
+    let linkMonitor: ConversationEventsClient?
+    let initialLaunchAction: HomeScreenQuickAction.ChatLaunchAction?
+    let onConsumeLaunchAction: (() -> Void)?
+    let onRequestBack: (() -> Void)?
+    @State var initialLoadCompletedTick: Int = 0
     @State var hasAutoFocused = false
+    @State var initialKeyboardLatch: Bool
+    @State var hasConsumedLaunchAction = false
+    @State var shouldFocusInputAfterCaptureDismiss = false
+    @State var shouldFocusInputAfterTextSelectionDismiss = false
     @State var isViewAppeared = false
+    @State var isPoppingBack = false
     @State var autoFocusTask: Task<Void, Never>? = nil
+    @State var pendingLaunchActionTask: Task<Void, Never>? = nil
+    @State var shownModelTipThisVisit = false
+    @State var showModelLongPressTip = false
+    @State var modelLongPressTipTask: Task<Void, Never>? = nil
+    @State var showFavoriteModelsTip = false
+    @State var favoriteModelsTipTask: Task<Void, Never>? = nil
+    @State var showToolsPermissionTip = false
+    @State var toolsPermissionTipTask: Task<Void, Never>? = nil
+    @State var copyToastMessage: String? = nil
+    @State var copyToastTask: Task<Void, Never>? = nil
     
-    public init(conversation: ConversationItem, isNewConversation: Bool = false) {
+    var hasPendingInitialLaunchAction: Bool {
+        initialLaunchAction != nil && !hasConsumedLaunchAction
+    }
+    
+    public init(
+        conversation: ConversationItem,
+        isNewConversation: Bool = false,
+        sessionStore: ChatSessionStore? = nil,
+        linkMonitor: ConversationEventsClient? = nil,
+        initialLaunchAction: HomeScreenQuickAction.ChatLaunchAction? = nil,
+        onConsumeLaunchAction: (() -> Void)? = nil,
+        onRequestBack: (() -> Void)? = nil
+    ) {
+        let resolvedStore = sessionStore ?? ChatSessionStore.shared
         self.initialConversation = conversation
-        self.initialIsUnread = conversation.isUnread
         self.initialStatus = conversation.status
+        self.sessionStore = resolvedStore
+        self.sessionKey = conversation.id
+        self.linkMonitor = linkMonitor
+        self.initialLaunchAction = initialLaunchAction
+        self.onConsumeLaunchAction = onConsumeLaunchAction
+        self.onRequestBack = onRequestBack
+
+        if let retained = resolvedStore.peek(sessionKey: conversation.id) {
+            // 纯只读 peek：严禁在 ChatView.init 中修改 retained.scrollHUD，
+            // 同时为新挂载的 ChatView 分配隔离的 ChatScrollHUDState，避免容器切换（如 iPhone Duo 折叠/展开/旋转）
+            // 时旧视图的 onDisappear / row.onDisappear / dismantleUIView 破坏新视图的滚动状态。
+            self.restoredFromSessionStore = true
+            self.shouldAutoFocus = false
+            _entryIsUnread = State(initialValue: false)
+            let restoredBookmark: ChatScrollBookmark? = {
+                guard retained.scrollHUD.mode == .userBrowsing else { return nil }
+                if let live = retained.scrollHUD.peekLiveBookmark(
+                    for: retained.viewModel.messages
+                ) {
+                    return live
+                }
+                if !conversation.isDraft && !conversation.id.isEmpty,
+                   let stored = ChatScrollBookmarkStore.shared.bookmark(for: conversation.id) {
+                    return stored
+                }
+                if let pending = retained.scrollHUD.pendingAnchor {
+                    return pending.bookmark
+                }
+                if !retained.scrollHUD.isNearBottom,
+                   let anchorId = retained.scrollHUD.lastAppliedEntryAnchorId {
+                    return ChatScrollBookmark(anchorMessageId: anchorId, offsetFromTop: 8)
+                }
+                return nil
+            }()
+            _entryBookmark = State(initialValue: restoredBookmark)
+            _focusMessageId = State(initialValue: restoredBookmark?.anchorMessageId)
+            _initialKeyboardLatch = State(initialValue: false)
+            let freshHUD = ChatScrollHUDState()
+            freshHUD.prepareForFreshVisit(
+                bookmark: restoredBookmark,
+                preferUnreadReplyStart: false,
+                hasInitialMessages: !retained.viewModel.messages.isEmpty
+            )
+            _hasMountedScrollSession = State(initialValue: true)
+            _viewModel = State(initialValue: retained.viewModel)
+            _scrollHUD = State(initialValue: freshHUD)
+            _hasInitiallyAligned = State(initialValue: false)
+            return
+        }
+
+        let resolvedBookmark: ChatScrollBookmark? = (!conversation.isDraft && !conversation.id.isEmpty)
+            ? ChatScrollBookmarkStore.shared.bookmark(for: conversation.id)
+            : nil
+        let resolvedIsUnread: Bool = !conversation.isDraft
+            && !isNewConversation
+            && conversation.status != .running
+            && conversation.isUnread
+        _entryBookmark = State(initialValue: resolvedBookmark)
+        _focusMessageId = State(initialValue: resolvedBookmark?.anchorMessageId)
+        _entryIsUnread = State(initialValue: resolvedIsUnread)
+        self.restoredFromSessionStore = false
+        let initialHUD = ChatScrollHUDState()
+        initialHUD.prepareForFreshVisit(bookmark: resolvedBookmark, preferUnreadReplyStart: resolvedIsUnread)
+        _hasMountedScrollSession = State(initialValue: true)
+        _scrollHUD = State(initialValue: initialHUD)
         if conversation.isDraft {
             self.shouldAutoFocus = true
-            if var draftSession = CacheManager.shared.getLocalDraftSession(id: conversation.id) {
-                if draftSession.draftImages.isEmpty {
-                    draftSession.draftImages = CacheManager.shared.getDraftImages(for: conversation.id)
-                }
+            _initialKeyboardLatch = State(initialValue: initialLaunchAction == nil)
+            if let draftSession = CacheManager.shared.getLocalDraftSession(id: conversation.id) {
+                // 内存图片已由 getLocalDraftSession 同步附带；磁盘草稿图片延后由 restoreDraftsIfNeeded 异步加载，避免推入动画首帧主线程磁盘 I/O
                 _viewModel = State(initialValue: ChatViewModel(draftSession: draftSession))
             } else if let project = conversation.draftProject {
-                var session = LocalDraftSession(
+                let session = LocalDraftSession(
                     id: conversation.id,
                     project: project,
                     draftText: CacheManager.shared.getDraft(for: conversation.id)
                 )
-                session.draftImages = CacheManager.shared.getDraftImages(for: conversation.id)
                 _viewModel = State(initialValue: ChatViewModel(draftSession: session))
             } else {
-                let isNewOrEmpty = isNewConversation || conversation.stepCount == 0
+                let isNewOrEmpty = isNewConversation || (conversation.stepCount == 0 && !conversation.isCloud)
                 let vm = ChatViewModel(
                     cascadeId: conversation.id,
                     initialTitle: conversation.title,
                     workspaceName: conversation.workspaceName,
+                    isScheduledTask: conversation.isScheduledTask,
                     isNewConversation: isNewOrEmpty,
                     isUnread: conversation.isUnread,
                     conversationStatus: conversation.status
                 )
                 _viewModel = State(initialValue: vm)
-                _useLazyMessagesStack = State(initialValue: Self.shouldUseLazyStack(for: vm.messages))
+                if resolvedBookmark == nil && !resolvedIsUnread && !vm.messages.isEmpty {
+                    initialHUD.entryPhase = .settlingBottom
+                }
             }
         } else {
-            let isNewOrEmpty = isNewConversation || conversation.stepCount == 0
+            let isNewOrEmpty = isNewConversation || (conversation.stepCount == 0 && !conversation.isCloud)
             self.shouldAutoFocus = isNewOrEmpty
+            _initialKeyboardLatch = State(initialValue: isNewOrEmpty && initialLaunchAction == nil)
+            let seededBranchOrigin: SideQuestionOrigin? = {
+                guard let parentId = conversation.branchParentId, !parentId.isEmpty else { return nil }
+                return SideQuestionOrigin(
+                    parentCascadeId: parentId,
+                    parentTitle: conversation.branchParentTitle,
+                    forkStepIndex: conversation.forkStepIndex ?? (conversation.isSideQuestion ? 0 : -1),
+                    forkTurnNumber: nil,
+                    isSideQuestion: conversation.isSideQuestion
+                )
+            }()
             let vm = ChatViewModel(
                 cascadeId: conversation.id,
                 initialTitle: conversation.title,
                 workspaceName: conversation.workspaceName,
+                isScheduledTask: conversation.isScheduledTask,
                 isNewConversation: isNewOrEmpty,
                 isUnread: conversation.isUnread,
-                conversationStatus: conversation.status
+                conversationStatus: conversation.status,
+                initialBranchOrigin: seededBranchOrigin
             )
             _viewModel = State(initialValue: vm)
-            _useLazyMessagesStack = State(initialValue: Self.shouldUseLazyStack(for: vm.messages))
+            if resolvedBookmark == nil && !resolvedIsUnread && !vm.messages.isEmpty {
+                initialHUD.entryPhase = .settlingBottom
+            }
         }
     }
 
-    /// 根据消息数量、文本总字符数与工具调用总数判定是否启用 LazyVStack：
-    /// 中短会话保持确定性零估算误差的 VStack（配合 EquatableMessageRow 与 Markdown 缓存开销极低），
-    /// 仅在超长历史或重度工具会话中启用带 scrollTargetLayout 锚点保护的 LazyVStack。
-    static func shouldUseLazyStack(for messages: [ChatMessage]) -> Bool {
-        if messages.count > 80 {
-            return true
+    public init(draftSession: LocalDraftSession, sessionStore: ChatSessionStore? = nil, linkMonitor: ConversationEventsClient? = nil) {
+        let resolvedStore = sessionStore ?? ChatSessionStore.shared
+        self.initialConversation = nil
+        self.initialStatus = nil
+        _entryIsUnread = State(initialValue: false)
+        self.sessionStore = resolvedStore
+        self.sessionKey = draftSession.id
+        self.linkMonitor = linkMonitor
+        self.initialLaunchAction = nil
+        self.onConsumeLaunchAction = nil
+        self.onRequestBack = nil
+        if let retained = resolvedStore.peek(sessionKey: draftSession.id) {
+            self.restoredFromSessionStore = true
+            self.shouldAutoFocus = false
+            let restoredBookmark: ChatScrollBookmark? = {
+                guard retained.scrollHUD.mode == .userBrowsing else { return nil }
+                return retained.scrollHUD.peekLiveBookmark(
+                    for: retained.viewModel.messages
+                )
+            }()
+            _entryBookmark = State(initialValue: restoredBookmark)
+            _focusMessageId = State(initialValue: restoredBookmark?.anchorMessageId)
+            _initialKeyboardLatch = State(initialValue: false)
+            let freshHUD = ChatScrollHUDState()
+            freshHUD.prepareForFreshVisit(
+                bookmark: restoredBookmark,
+                preferUnreadReplyStart: false,
+                hasInitialMessages: !retained.viewModel.messages.isEmpty
+            )
+            _hasMountedScrollSession = State(initialValue: true)
+            _viewModel = State(initialValue: retained.viewModel)
+            _scrollHUD = State(initialValue: freshHUD)
+            _hasInitiallyAligned = State(initialValue: false)
+        } else {
+            self.restoredFromSessionStore = false
+            self.shouldAutoFocus = true
+            _entryBookmark = State(initialValue: nil)
+            _initialKeyboardLatch = State(initialValue: true)
+            let initialHUD = ChatScrollHUDState()
+            initialHUD.prepareForFreshVisit(bookmark: nil, preferUnreadReplyStart: false)
+            _hasMountedScrollSession = State(initialValue: true)
+            _scrollHUD = State(initialValue: initialHUD)
+            _viewModel = State(initialValue: ChatViewModel(
+                draftSession: draftSession
+            ))
         }
-        var totalChars = 0
-        var totalTools = 0
-        for msg in messages {
-            totalChars += msg.content.count
-            totalTools += msg.toolCount
-            if totalChars > 60_000 || totalTools > 120 {
-                return true
-            }
-        }
-        return false
     }
     
-    public init(draftSession: LocalDraftSession) {
+    public init(draftProject: ProjectItem, sessionStore: ChatSessionStore? = nil, linkMonitor: ConversationEventsClient? = nil) {
+        let resolvedStore = sessionStore ?? ChatSessionStore.shared
         self.initialConversation = nil
-        self.initialIsUnread = false
         self.initialStatus = nil
+        _entryBookmark = State(initialValue: nil)
+        _entryIsUnread = State(initialValue: false)
+        self.sessionStore = resolvedStore
+        self.sessionKey = ""
+        self.restoredFromSessionStore = false
+        self.linkMonitor = linkMonitor
+        self.initialLaunchAction = nil
+        self.onConsumeLaunchAction = nil
+        self.onRequestBack = nil
         self.shouldAutoFocus = true
-        _viewModel = State(initialValue: ChatViewModel(
-            draftSession: draftSession
-        ))
-    }
-    
-    public init(draftProject: ProjectItem) {
-        self.initialConversation = nil
-        self.initialIsUnread = false
-        self.initialStatus = nil
-        self.shouldAutoFocus = true
+        _initialKeyboardLatch = State(initialValue: true)
+        let initialHUD = ChatScrollHUDState()
+        initialHUD.prepareForFreshVisit(bookmark: nil, preferUnreadReplyStart: false)
+        _hasMountedScrollSession = State(initialValue: true)
+        _scrollHUD = State(initialValue: initialHUD)
         _viewModel = State(initialValue: ChatViewModel(
             draftProject: draftProject
         ))
@@ -160,167 +351,415 @@ public struct ChatView: View {
         )
     }
 
+    var chatBottomPadding: CGFloat {
+        ChatBottomBarLayout.bottomPadding(
+            outerBottomSafeArea: outerBottomSafeArea,
+            isDockedKeyboardVisible: isDockedKeyboardVisible
+        )
+    }
+
+    var showsCollapsedFloatingActivityPill: Bool {
+        AppSettings.shared.taskAssistMode == .floatingPill
+            && !(showVoiceTroubleshootBubble && !voiceCall.isInCall)
+            && (!viewModel.runningTasks.isEmpty || viewModel.subagents.contains(where: \.isRunning))
+    }
+
+    var shouldHideInputBarForInteraction: Bool {
+        viewModel.pendingInteraction != nil && isEditingInteractionWriteIn
+    }
+
+    var interactionEditingBottomPadding: CGFloat {
+        guard shouldHideInputBarForInteraction else { return 0 }
+        return isDockedKeyboardVisible ? 4 : max(outerBottomSafeArea, 6)
+    }
+
+    var floatingActivityHubTopInset: CGFloat {
+        guard let brief = viewModel.swarmBrief, brief.active else { return 0 }
+        if swarmBannerHeight > 1 {
+            return swarmBannerHeight
+        }
+        return brief.phase.isEmpty ? 61 : 80
+    }
+
     @ViewBuilder
-    private var rootChatLayout: some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottom) {
-                VStack(spacing: 0) {
-                    if let brief = viewModel.swarmBrief, brief.active {
-                        SwarmBannerView(brief: brief) {
-                            showSwarmSheet = true
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    contentArea
-                    errorBanner
-                    floatingCards
-                        .readableChatWidth(horizontalSizeClass == .regular)
-                }
-                
-                floatingSlashCommandPopup
-                    .readableChatWidth(horizontalSizeClass == .regular)
-                
-                floatingMentionPopup
-                    .readableChatWidth(horizontalSizeClass == .regular)
-            }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.height
-            } action: { newHeight in
-                if newHeight > 0, abs(chatAreaHeight - newHeight) > 1 {
-                    chatAreaHeight = newHeight
-                }
-            }
-            if viewModel.isSubagentSession || initialConversation?.isSubagent == true {
-                SubagentReadOnlyBar(
-                    role: viewModel.subagentRole,
-                    isRunning: viewModel.isRunning,
-                    canStop: GatewayCompatStore.shared.isAvailable(GatewayFeature.subagents),
-                    onStop: {
-                        let me = SubagentItem(conversationId: viewModel.cascadeId, status: "running")
-                        Task { await viewModel.stopSubagent(me) }
-                    }
-                )
-            } else {
-                inputBar
-            }
-        }
-        .coordinateSpace(name: "chatRoot")
-        .onGeometryChange(for: CGSize.self) { proxy in
-            proxy.size
-        } action: { newSize in
-            modelPickerState.containerSize = newSize
-            workflowPickerState.containerSize = newSize
-            commitPickerState.containerSize = newSize
-        }
-        .overlay {
-            ModelSlidePickerOverlay(state: modelPickerState) { modelId in
-                withAnimation(.easeInOut(duration: 0.15)) {
-                    viewModel.selectModel(modelId)
-                }
-            }
-            WorkflowSlidePickerOverlay(
-                state: workflowPickerState,
-                onSelectTemplate: { templatePrompt in
-                    viewModel.inputText = templatePrompt
-                    viewModel.pendingSelectFirstPlaceholder = true
-                    isInputFocused = true
-                },
-                onOpenSetup: {
-                    isInputFocused = false
-                    workflowSheetStartInEditMode = true
-                    showWorkflowTemplateSheet = true
-                }
-            )
-            CommitSlidePickerOverlay(
-                state: commitPickerState,
-                onSelect: { action in
-                    viewModel.inputText = action
-                    isInputFocused = true
-                }
-            )
-            if showRunningTasksPopover && !viewModel.runningTasks.isEmpty {
-                ZStack(alignment: .topTrailing) {
-                    Color.black.opacity(colorScheme == .dark ? 0.28 : 0.10)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
-                                showRunningTasksPopover = false
+    var rootChatLayout: some View {
+        ZStack(alignment: .top) {
+            Color.clear
+                .allowsHitTesting(false)
+                .ignoresSafeArea(.keyboard)
+                .onGeometryChange(for: ChatOuterSafeAreaGeometry.self) { proxy in
+                    ChatOuterSafeAreaGeometry(
+                        width: proxy.size.width.rounded(),
+                        height: proxy.size.height.rounded(),
+                        proxyBottomSafeArea: proxy.safeAreaInsets.bottom.rounded()
+                    )
+                } action: { geo in
+                    guard !isPoppingBack else { return }
+                    let resolved = ChatBottomBarLayout.resolvedOuterBottomSafeArea(
+                        proxyBottomSafeArea: geo.proxyBottomSafeArea,
+                        windowBottomSafeArea: ChatBottomBarLayout.initialWindowBottomSafeArea()
+                    )
+                    if abs(outerBottomSafeArea - resolved) > 0.5 {
+                        DispatchQueue.main.async {
+                            guard !isPoppingBack else { return }
+                            let liveResolved = ChatBottomBarLayout.resolvedOuterBottomSafeArea(
+                                proxyBottomSafeArea: geo.proxyBottomSafeArea,
+                                windowBottomSafeArea: ChatBottomBarLayout.initialWindowBottomSafeArea()
+                            )
+                            if abs(outerBottomSafeArea - liveResolved) > 0.5 {
+                                outerBottomSafeArea = liveResolved
                             }
                         }
+                    }
+                }
 
-                    ScrollView(.vertical, showsIndicators: true) {
-                        RunningTasksCardView(
-                            cascadeId: viewModel.cascadeId,
-                            items: viewModel.runningTasks,
-                            alwaysExpanded: true,
-                            onStop: { task in
-                                Task { await viewModel.stopTask(task) }
-                            },
-                            onSendToBackground: { task in
-                                Task { await viewModel.sendTaskToBackground(stepIndices: [task.stepIndex]) }
-                            },
-                            onOpenTaskBoard: {
-                                showRunningTasksPopover = false
-                                mcpSkillsInitialTabOverride = .tasks
-                                showMcpSkillsSheet = true
-                            },
-                            onClose: {
-                                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
-                                    showRunningTasksPopover = false
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay(alignment: .bottom) {
+                        ZStack(alignment: .bottom) {
+                            VStack(spacing: 0) {
+                                if let share = viewModel.activeGuestShare {
+                                    GuestShareControlBar(
+                                        share: share,
+                                        livePermissionMode: viewModel.effectiveConversationPermissionMode,
+                                        isBusy: viewModel.isGuestShareBusy,
+                                        onSelectCollaborate: {
+                                            Task { await viewModel.switchGuestShareMode("collaborate") }
+                                        },
+                                        onSelectReadOnly: {
+                                            Task { await viewModel.switchGuestShareMode("readonly") }
+                                        },
+                                        onCopyLink: {
+                                            viewModel.copyActiveGuestShareURL()
+                                        },
+                                        onRenew: {
+                                            Task { await viewModel.renewGuestShare() }
+                                        },
+                                        onRevoke: {
+                                            Task { await viewModel.revokeGuestShare() }
+                                        }
+                                    )
+                                    .padding(.horizontal, 12)
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 4)
+                                    .zIndex(3)
+                                }
+                                if let brief = viewModel.swarmBrief, brief.active {
+                                    SwarmBannerView(brief: brief) {
+                                        showSwarmSheet = true
+                                    }
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 6)
+                                    .onGeometryChange(for: CGFloat.self) { proxy in
+                                        proxy.size.height.rounded()
+                                    } action: { newHeight in
+                                        guard !isPoppingBack else { return }
+                                        if newHeight > 0, abs(swarmBannerHeight - newHeight) > 0.5 {
+                                            DispatchQueue.main.async {
+                                                guard !isPoppingBack else { return }
+                                                if abs(swarmBannerHeight - newHeight) > 0.5 {
+                                                    swarmBannerHeight = newHeight
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .zIndex(2)
+                                }
+                                contentArea
+                                    .environment(\.stepPlanCascadeId, viewModel.cascadeId)
+                                    .clipped()
+                                errorBanner
+                                floatingCards
+                                    .readableChatWidth(horizontalSizeClass == .regular)
+                                    .padding(.bottom, interactionEditingBottomPadding)
+                                    .layoutPriority((showVoiceTroubleshootBubble && !voiceCall.isInCall) || shouldHideInputBarForInteraction ? 1 : 0)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+
+                            floatingSlashCommandPopup
+                                .readableChatWidth(horizontalSizeClass == .regular)
+
+                            floatingMentionPopup
+                                .readableChatWidth(horizontalSizeClass == .regular)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if AppSettings.shared.useFloatingOverviewHub {
+                            ChatHideWhenComposerExpanded(expandedComposerState: expandedComposerState) {
+                                floatingActivityHub
+                                    .padding(.top, floatingActivityHubTopInset)
+                            }
+                            .zIndex(isOverviewHubExpanded ? 60 : 45)
+                        }
+                    }
+                    .clipped()
+                    .onChange(of: viewModel.swarmBrief?.active == true) { _, isActive in
+                        if !isActive && swarmBannerHeight != 0 {
+                            swarmBannerHeight = 0
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height.rounded()
+                    } action: { newHeight in
+                        guard !isPoppingBack else { return }
+                        if newHeight > 0, abs(chatAreaHeight - newHeight) > 1 {
+                            DispatchQueue.main.async {
+                                guard !isPoppingBack else { return }
+                                if abs(chatAreaHeight - newHeight) > 1 {
+                                    chatAreaHeight = newHeight
                                 }
                             }
-                        )
+                        }
                     }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .frame(maxWidth: 440)
-                    .frame(maxHeight: min(440, max(240, (chatAreaHeight > 0 ? chatAreaHeight : 480) * 0.78)))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.top, 6)
+                if viewModel.isSubagentSession || initialConversation?.isSubagent == true {
+                    SubagentReadOnlyBar(
+                        role: viewModel.subagentRole,
+                        modelName: viewModel.effectiveSubagentModel,
+                        isRunning: viewModel.isRunning,
+                        canStop: GatewayCompatStore.shared.isAvailable(GatewayFeature.subagents),
+                        bottomPadding: chatBottomPadding,
+                        onStop: {
+                            let me = SubagentItem(conversationId: viewModel.cascadeId, status: "running")
+                            Task { await viewModel.stopSubagent(me) }
+                        }
+                    )
+                } else if !shouldHideInputBarForInteraction {
+                    inputBar
+                        .layoutPriority(1)
+                        .zIndex(20)
                 }
+            }
+            .clipped()
+            .ignoresSafeArea(.container, edges: .bottom)
+            .coordinateSpace(name: "chatRoot")
+            .onGeometryChange(for: CGSize.self) { proxy in
+                CGSize(width: proxy.size.width.rounded(), height: proxy.size.height.rounded())
+            } action: { newSize in
+                guard !isPoppingBack else { return }
+                DispatchQueue.main.async {
+                    guard !isPoppingBack else { return }
+                    if modelPickerState.containerSize != newSize {
+                        modelPickerState.containerSize = newSize
+                    }
+                    if permissionPickerState.containerSize != newSize {
+                        permissionPickerState.containerSize = newSize
+                    }
+                    if workflowPickerState.containerSize != newSize {
+                        workflowPickerState.containerSize = newSize
+                    }
+                    if commitPickerState.containerSize != newSize {
+                        commitPickerState.containerSize = newSize
+                    }
+                    if newSize.width > 0, abs(toolbarContainerWidth - newSize.width) >= 1 {
+                        toolbarContainerWidth = newSize.width
+                    }
+                }
+            }
+            .overlay {
+                ModelSlidePickerOverlay(state: modelPickerState, isRunning: viewModel.isRunning) { modelId in
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        viewModel.selectModel(modelId)
+                    }
+                }
+                PermissionSlidePickerOverlay(state: permissionPickerState, isRunning: viewModel.isRunning) { chosen in
+                    markChatToolsPermissionTipSeen()
+                    Task {
+                        await viewModel.updateConversationPermissionMode(chosen, triggerHaptic: false)
+                    }
+                }
+                WorkflowSlidePickerOverlay(
+                    state: workflowPickerState,
+                    onSelectTemplate: { templatePrompt in
+                        viewModel.applyWorkflowTemplate(templatePrompt)
+                        isInputFocused = true
+                    },
+                    onOpenSetup: {
+                        isInputFocused = false
+                        workflowSheetStartInEditMode = true
+                        showWorkflowTemplateSheet = true
+                    }
+                )
+                CommitSlidePickerOverlay(
+                    state: commitPickerState,
+                    onSelect: { action in
+                        viewModel.inputText = action
+                        isInputFocused = true
+                    }
+                )
+                modelChipDiscoveryTooltipOverlay
+                if let createPrompt = viewModel.guestShareCreatePrompt {
+                    GuestShareCreateModal(
+                        prompt: createPrompt,
+                        isSubmitting: viewModel.isGuestShareBusy,
+                        onCancel: {
+                            viewModel.guestShareCreatePrompt = nil
+                        },
+                        onConfirm: { ttl in
+                            Task { await viewModel.createGuestShare(ttlSeconds: ttl) }
+                        }
+                    )
+                    .zIndex(500)
+                }
+                if let riskPrompt = viewModel.guestShareRiskPrompt {
+                    GuestShareRiskConfirmModal(
+                        prompt: riskPrompt,
+                        onCancelOrStrict: {
+                            Task { await viewModel.cancelOrFallbackGuestShareElevatedRisk() }
+                        },
+                        onConfirmElevated: {
+                            Task { await viewModel.confirmGuestShareElevatedRisk() }
+                        }
+                    )
+                    .zIndex(510)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if showToolsPermissionTip {
+                    let tipMaxW = modelPickerState.containerSize.width > 0
+                        ? min(280, max(180, modelPickerState.containerSize.width - 28))
+                        : 280
+                    DiscoveryTooltipBubbleView(
+                        icon: "hand.tap.fill",
+                        text: String(localized: "长按可快切 Agent 权限"),
+                        arrowEdge: .top,
+                        arrowHorizontalAlignment: .trailing,
+                        arrowHorizontalInset: 14,
+                        maxWidth: tipMaxW,
+                        onDismiss: dismissToolsPermissionTip
+                    )
+                    .padding(.top, 4)
+                    .padding(.trailing, 14)
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 0.88, anchor: .topTrailing).combined(with: .opacity),
+                        removal: .opacity
+                    ))
+                    .zIndex(450)
+                }
+            }
+
+            expandedComposerOverlayHost
+                .zIndex(420)
+
+            if showAttachmentSheet && AppSettings.shared.useGlassAttachmentPopover {
+                let attachmentPopoverBottomOffset: CGFloat = {
+                    if expandedComposerState.isExpanded {
+                        return max(chatBottomPadding + 56, 72)
+                    }
+                    if AppSettings.shared.useFloatingComposer {
+                        return max(chatBottomPadding + 58, 66)
+                    }
+                    let safeInset = isDockedKeyboardVisible ? 0 : outerBottomSafeArea
+                    return max((chatBottomPadding + 96) - safeInset + 4, 84)
+                }()
+                ChatAttachmentGlassPopover(
+                    isPresented: $showAttachmentSheet,
+                    bottomOffset: attachmentPopoverBottomOffset,
+                    remainingImageSlots: max(0, ChatViewModel.maxDraftImages - viewModel.selectedImageData.count),
+                    remainingFileSlots: max(0, AttachmentRules.maxFilesPerMessage - viewModel.selectedFiles.count),
+                    onPhotosPicked: { images in handlePickedImages(images) },
+                    onVideosPicked: { urls in handlePickedVideoURLs(urls) },
+                    onOpenAudioRecorder: {
+                        isInputFocused = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { handleAudioRecordAction() }
+                    },
+                    onOpenCamera: {
+                        isInputFocused = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { handleCameraAction() }
+                    },
+                    onOpenDocumentScanner: {
+                        isInputFocused = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { handleDocumentScannerAction() }
+                    },
+                    onOpenContextMention: {
+                        viewModel.openMentionPicker(manual: true)
+                    },
+                    onFilesPicked: { urls in viewModel.addFiles(from: urls) }
+                )
                 .transition(
                     .asymmetric(
-                        insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .topTrailing)),
-                        removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .topTrailing))
+                        insertion: .scale(scale: 0.86, anchor: .bottomLeading).combined(with: .opacity),
+                        removal: .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
                     )
                 )
                 .zIndex(480)
             }
+
+            if let toastText = copyToastMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.green)
+                    Text(toastText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .stroke(Color.primary.opacity(0.12), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.12), radius: 10, x: 0, y: 4)
+                .padding(.top, 10)
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .zIndex(600)
+            }
         }
-        .onChange(of: viewModel.runningTasks.isEmpty) { _, isEmpty in
-            if isEmpty && showRunningTasksPopover {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    showRunningTasksPopover = false
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: copyToastMessage)
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { notif in
+            guard !isPoppingBack, isViewAppeared else { return }
+            let docked = ChatBottomBarLayout.isKeyboardDocked(from: notif)
+            if isDockedKeyboardVisible != docked {
+                DispatchQueue.main.async {
+                    guard !isPoppingBack, isViewAppeared else { return }
+                    if isDockedKeyboardVisible != docked {
+                        isDockedKeyboardVisible = docked
+                    }
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            guard !isPoppingBack, isViewAppeared else { return }
+            if isDockedKeyboardVisible {
+                DispatchQueue.main.async {
+                    guard !isPoppingBack, isViewAppeared else { return }
+                    if isDockedKeyboardVisible {
+                        isDockedKeyboardVisible = false
+                    }
                 }
             }
         }
         .onChange(of: modelPickerState.isPresented) { _, presented in
             if presented {
+                if permissionPickerState.isPresented { permissionPickerState.dismiss() }
                 if workflowPickerState.isPresented { workflowPickerState.dismiss() }
                 if commitPickerState.isPresented { commitPickerState.dismiss() }
-                if showRunningTasksPopover { showRunningTasksPopover = false }
+            }
+        }
+        .onChange(of: permissionPickerState.isPresented) { _, presented in
+            if presented {
+                if modelPickerState.isPresented { modelPickerState.dismiss() }
+                if workflowPickerState.isPresented { workflowPickerState.dismiss() }
+                if commitPickerState.isPresented { commitPickerState.dismiss() }
             }
         }
         .onChange(of: workflowPickerState.isPresented) { _, presented in
             if presented {
                 if modelPickerState.isPresented { modelPickerState.dismiss() }
+                if permissionPickerState.isPresented { permissionPickerState.dismiss() }
                 if commitPickerState.isPresented { commitPickerState.dismiss() }
-                if showRunningTasksPopover { showRunningTasksPopover = false }
             }
         }
         .onChange(of: commitPickerState.isPresented) { _, presented in
             if presented {
                 if modelPickerState.isPresented { modelPickerState.dismiss() }
+                if permissionPickerState.isPresented { permissionPickerState.dismiss() }
                 if workflowPickerState.isPresented { workflowPickerState.dismiss() }
-                if showRunningTasksPopover { showRunningTasksPopover = false }
-            }
-        }
-        .onChange(of: showRunningTasksPopover) { _, presented in
-            if presented {
-                if modelPickerState.isPresented { modelPickerState.dismiss() }
-                if workflowPickerState.isPresented { workflowPickerState.dismiss() }
-                if commitPickerState.isPresented { commitPickerState.dismiss() }
             }
         }
         .navigationTitle(viewModel.currentTitle)
@@ -332,13 +771,11 @@ public struct ChatView: View {
     }
 
     @ToolbarContentBuilder
-    private var chatToolbarContent: some ToolbarContent {
+    var chatToolbarContent: some ToolbarContent {
         // In the iPad split view the detail column has no back navigation.
         if !isSplitDetail {
             ToolbarItem(placement: .topBarLeading) {
-                Button(action: {
-                    dismiss()
-                }) {
+                Button(action: { handleBackButtonTap(trigger: "button") }) {
                     AGLinearIcon(.chevronLeft, size: 18, color: AGPalette.textPrimary(colorScheme), lineWidth: 2.1)
                 }
             }
@@ -348,6 +785,8 @@ public struct ChatView: View {
             ChatToolbarPrincipalView(
                 viewModel: viewModel,
                 scrollHUD: scrollHUD,
+                containerWidth: toolbarContainerWidth,
+                isOverviewHubExpanded: isOverviewHubExpanded,
                 onOpenNavigator: {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showNavigatorSheet = true
@@ -408,140 +847,223 @@ public struct ChatView: View {
         }
 
         ToolbarItem(placement: .topBarTrailing) {
-            let isAutoPermission = viewModel.permissionState.preset == "auto"
-            let inSessionTaskCount = viewModel.runningTasks.count
-            if inSessionTaskCount > 0 {
+            let curSessionMode = viewModel.effectiveConversationPermissionMode
+            let normalizedSessionMode = curSessionMode == "default" ? "strict" : curSessionMode
+            let hasSessionOverride = viewModel.isConversationPermissionOverridden
+            let isTurboPermission = normalizedSessionMode == "turbo"
+            let runningPermSuffix = viewModel.isRunning ? String(localized: " · 下轮生效") : ""
+            let globalCompact = PermissionStateResponse.compactChipLabel(forMode: viewModel.permissionState.effectiveGlobalMode)
+            Menu {
+                Section(String(localized: "当前对话审核模式 (\(viewModel.conversationPermissionCompactLabel))\(runningPermSuffix)")) {
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        Task { await viewModel.updateConversationPermissionMode("inherit") }
+                    } label: {
+                        Label(
+                            String(localized: "跟随全局默认 (\(globalCompact))"),
+                            systemImage: !hasSessionOverride ? "checkmark" : "arrow.triangle.branch"
+                        )
+                    }
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        Task { await viewModel.updateConversationPermissionMode("strict") }
+                    } label: {
+                        Label("请求审批 (沙箱)", systemImage: (hasSessionOverride && normalizedSessionMode == "strict") ? "checkmark" : "lock.shield")
+                    }
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        Task { await viewModel.updateConversationPermissionMode("auto") }
+                    } label: {
+                        Label("智能自动 (沙箱)", systemImage: (hasSessionOverride && normalizedSessionMode == "auto") ? "checkmark" : "sparkles")
+                    }
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        if viewModel.activeGuestShare?.isActive == true {
+                            Task { await viewModel.updateConversationPermissionMode("turbo") }
+                        } else if hasSessionOverride && normalizedSessionMode == "turbo" {
+                            Task { await viewModel.updateConversationPermissionMode("turbo") }
+                        } else {
+                            showAutoPermissionConfirm = true
+                        }
+                    } label: {
+                        Label("全自动 (无沙箱)", systemImage: (hasSessionOverride && normalizedSessionMode == "turbo") ? "checkmark" : "bolt.shield")
+                    }
+                }
+                Divider()
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    isInputFocused = false
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
-                        showRunningTasksPopover.toggle()
-                    }
+                    markChatToolsPermissionTipSeen()
+                    btwSheetPresentation = BtwSheetPresentation()
                 } label: {
-                    HStack(spacing: 3.5) {
-                        AGLinearIcon(
-                            .bolt,
-                            size: 13.5,
-                            color: AGPalette.amberText(colorScheme),
-                            lineWidth: 2.1
-                        )
-                        Text("\(inSessionTaskCount)")
-                            .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                            .foregroundColor(AGPalette.amberText(colorScheme))
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule().fill(
-                            showRunningTasksPopover
-                                ? AGPalette.amberFill(colorScheme).opacity(colorScheme == .dark ? 0.24 : 0.16)
-                                : AGPalette.amberSoft(colorScheme)
-                        )
-                    )
-                    .overlay(
-                        Capsule().stroke(
-                            showRunningTasksPopover
-                                ? AGPalette.amberFill(colorScheme).opacity(0.65)
-                                : AGPalette(colorScheme).amberBorder,
-                            lineWidth: 1
-                        )
-                    )
+                    Label("旁路提问 (/btw)", systemImage: "questionmark.bubble")
                 }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    chatOptionsMenuItems(isAutoPermission: isAutoPermission)
-                }
-                .accessibilityLabel("展开正在执行的 \(inSessionTaskCount) 个任务（长按打开更多设置）")
-            } else {
-                Menu {
-                    chatOptionsMenuItems(isAutoPermission: isAutoPermission)
+                Button {
+                    markChatToolsPermissionTipSeen()
+                    workflowSheetStartInEditMode = false
+                    showWorkflowTemplateSheet = true
                 } label: {
-                    ZStack(alignment: .topTrailing) {
-                        AGLinearIcon(
-                            isAutoPermission ? .bolt : .more,
-                            size: 17,
-                            color: isAutoPermission ? AGPalette.amberText(colorScheme) : AGPalette.textPrimary(colorScheme),
-                            lineWidth: 2.0
-                        )
-                        .frame(width: 26, height: 26)
-
-                        if viewModel.hasAnyBackgroundTasks {
-                            Circle()
-                                .fill(AGPalette.emeraldFill(colorScheme))
-                                .frame(width: 6.5, height: 6.5)
-                                .offset(x: 1, y: 1)
+                    Label("多智能体工作流模板", systemImage: "square.stack.3d.up")
+                }
+                if GatewayCompatStore.shared.isAvailable(GatewayFeature.export) && !viewModel.isDraftConversation {
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        viewModel.exportMarkdown()
+                    } label: {
+                        Label("导出会话 Markdown", systemImage: "square.and.arrow.up")
+                    }
+                }
+                if !viewModel.isDraftConversation && !viewModel.cascadeId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        markChatToolsPermissionTipSeen()
+                        copyCurrentCascadeId()
+                    } label: {
+                        Label("复制会话 ID", systemImage: "doc.on.doc")
+                    }
+                }
+                Button {
+                    markChatToolsPermissionTipSeen()
+                    showMcpSkillsSheet = true
+                } label: {
+                    Label("打开插件与任务中心", systemImage: "puzzlepiece.extension")
+                }
+            } label: {
+                if AppSettings.shared.useFloatingOverviewHub {
+                    let activeTasksCount = viewModel.runningTasks.count
+                    let activeSubagentsCount = viewModel.subagents.filter(\.isRunning).count
+                    let totalActiveCount = activeTasksCount + activeSubagentsCount
+                    let hasLiveHubActivity = totalActiveCount > 0 || viewModel.isSwarmActive
+                    let showCompactTopBarBadge = AppSettings.shared.taskAssistMode == .topBar
+                        && !isOverviewHubExpanded
+                        && totalActiveCount > 0
+                    ChatTopBarOverviewLabelView(
+                        isExpanded: isOverviewHubExpanded,
+                        isTurboPermission: isTurboPermission,
+                        hasLiveHubActivity: hasLiveHubActivity,
+                        showCompactLiveBadge: showCompactTopBarBadge,
+                        activeTasksCount: activeTasksCount,
+                        totalActiveCount: totalActiveCount
+                    )
+                } else {
+                    let iconName: String = {
+                        if viewModel.hasAnyBackgroundTasks { return "terminal" }
+                        return isTurboPermission ? "bolt.shield.fill" : "wrench.and.screwdriver"
+                    }()
+                    Image(systemName: iconName)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(isTurboPermission ? .orange : .indigo)
+                }
+            } primaryAction: {
+                dismissToolsPermissionTip()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                if AppSettings.shared.useFloatingOverviewHub {
+                    if isInputFocused {
+                        isInputFocused = false
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        isOverviewHubExpanded.toggle()
+                    }
+                } else {
+                    showMcpSkillsSheet = true
+                }
+            }
+            .accessibilityLabel({
+                if AppSettings.shared.useFloatingOverviewHub {
+                    let taskCount = viewModel.runningTasks.count
+                    let subCount = viewModel.subagents.filter(\.isRunning).count
+                    if AppSettings.shared.taskAssistMode == .topBar && !isOverviewHubExpanded && (taskCount > 0 || subCount > 0) {
+                        if taskCount > 0 && subCount > 0 {
+                            return String(localized: "终端 \(taskCount) · 子智能体 \(subCount)，打开会话概览", locale: AppUILanguage.westernDigitLocale)
+                        } else if taskCount > 0 {
+                            return String(localized: "终端运行 \(taskCount)，打开会话概览", locale: AppUILanguage.westernDigitLocale)
+                        } else {
+                            return String(localized: "子智能体 \(subCount)，打开会话概览", locale: AppUILanguage.westernDigitLocale)
                         }
                     }
+                    return String(localized: "打开会话概览")
                 }
-                .accessibilityLabel(viewModel.hasAnyBackgroundTasks ? String(localized: "更多选项（有后台任务运行中）") : String(localized: "更多会话与工具选项"))
-                .accessibilityValue(viewModel.permissionState.localizedLabel)
+                return viewModel.hasAnyBackgroundTasks
+                    ? String(localized: "打开后台任务与工具看板")
+                    : String(localized: "打开已连接工具与技能看板")
+            }())
+            .accessibilityValue(viewModel.conversationPermissionLabel)
+            .accessibilityHint(AppSettings.shared.useFloatingOverviewHub
+                               ? String(localized: "轻点展开或收起会话概览浮窗，长按快捷切换审核模式")
+                               : String(localized: "短按打开工具与任务看板，长按切换当前对话审核模式"))
+        }
+    }
+
+    func copyCurrentCascadeId() {
+        let cid = viewModel.cascadeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !viewModel.isDraftConversation, !cid.isEmpty else { return }
+        UIPasteboard.general.string = cid
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        copyToastTask?.cancel()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            copyToastMessage = String(localized: "已复制会话 ID")
+        }
+        copyToastTask = Task {
+            try? await Task.sleep(nanoseconds: 1_600_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    copyToastMessage = nil
+                }
             }
         }
     }
 
-    @ViewBuilder
-    private func chatOptionsMenuItems(isAutoPermission: Bool) -> some View {
-        Section("全局权限放行模式 (\(viewModel.permissionState.localizedLabel))") {
-            Button {
-                Task { await viewModel.updatePermissionPreset("strict") }
-            } label: {
-                Label("严格审批", systemImage: viewModel.permissionState.preset == "strict" ? "checkmark" : "lock.shield")
-            }
-            Button {
-                Task { await viewModel.updatePermissionPreset("sandbox") }
-            } label: {
-                Label("离席沙箱放行", systemImage: viewModel.permissionState.preset == "sandbox" ? "checkmark" : "shield.lefthalf.filled")
-            }
-            Button {
-                if isAutoPermission {
-                    Task { await viewModel.updatePermissionPreset("auto") }
-                } else {
-                    showAutoPermissionConfirm = true
-                }
-            } label: {
-                Label("全自动放行", systemImage: isAutoPermission ? "checkmark" : "bolt.shield")
-            }
+    func ensureFreshVisitPrepared() {
+        if !hasMountedScrollSession {
+            hasMountedScrollSession = true
+            scrollHUD.prepareForFreshVisit(
+                bookmark: entryBookmark,
+                preferUnreadReplyStart: entryIsUnread,
+                hasInitialMessages: !viewModel.messages.isEmpty
+            )
         }
-        Divider()
-        Button {
-            if viewModel.hasAnyBackgroundTasks {
-                mcpSkillsInitialTabOverride = .tasks
-            }
-            showMcpSkillsSheet = true
-        } label: {
-            Label("工具、技能与后台任务看板", systemImage: "square.grid.2x2")
-        }
-        Button {
-            workflowSheetStartInEditMode = false
-            showWorkflowTemplateSheet = true
-        } label: {
-            Label("多智能体工作流模板", systemImage: "square.stack.3d.up")
-        }
-        Button {
-            btwInitialQuote = nil
-            showBtwSheet = true
-        } label: {
-            Label("旁路快问 (/btw)", systemImage: "bubble.left.and.exclamationmark.bubble.right")
-        }
-        if GatewayCompatStore.shared.isAvailable(GatewayFeature.export) && !viewModel.isDraftConversation {
-            Button {
-                viewModel.exportMarkdown()
-            } label: {
-                Label("导出会话 Markdown", systemImage: "square.and.arrow.up")
-            }
+        if entryBookmark == nil
+            && !entryIsUnread
+            && !viewModel.messages.isEmpty
+            && !scrollHUD.hasUserManuallyScrolledThisVisit
+            && scrollHUD.mode == .followingBottom
+            && (scrollHUD.entryPhase == .waitingData || (scrollHUD.entryPhase == .settlingBottom && scrollHUD.entrySettleTask == nil)) {
+            scrollHUD.beginBottomEntrySettle(maxDuration: 0.65)
         }
     }
 
-    private func runInitialChatTask() async {
+    func runInitialChatTask() async {
+        ensureFreshVisitPrepared()
+        hasStartedInitialTask = true
+        viewModel.lastResumeTime = Date()
         ChatViewModel.activeCascadeId = viewModel.cascadeId
+        if restoredFromSessionStore && (!viewModel.messages.isEmpty || viewModel.isDraftConversation) {
+            // Re-attached after a live container resize or quick re-entry:
+            // keep live stream intact and let unified one-shot alignment commit once for the new ScrollView.
+            if !viewModel.isDraftConversation && !viewModel.messages.isEmpty {
+                initialLoadCompletedTick &+= 1
+            } else {
+                scrollHUD.finishEntryPhase()
+            }
+            viewModel.connectStream()
+            Task { await viewModel.refreshPermissionSettings() }
+            return
+        }
+        // 新建本地草稿页：让路给 350ms 导航横向推入动画，落定后再并发拉取模型/模板/权限/信任状态，避免推入中途主线程布局抖动。
+        if viewModel.isDraftConversation {
+            try? await Task.sleep(nanoseconds: 420_000_000)
+            guard !Task.isCancelled else { return }
+        }
         if let url = AppSettings.shared.serverURL {
             Task { @MainActor in
                 await ModelCatalogStore.shared.refreshIfNeeded(settings: AppSettings.shared, baseURL: url)
+                viewModel.revalidateActiveModelAgainstCatalog()
                 if !viewModel.isDraftConversation && !viewModel.hasUserManuallySelectedModel && !viewModel.hasResolvedSessionModel,
                    let desktopModel = ModelCatalogStore.shared.catalog?.desktopActiveModel,
                    !desktopModel.isEmpty {
                     viewModel.syncModel(from: desktopModel)
-                    if let dName = ModelCatalogStore.shared.catalog?.desktopActiveModelName, !dName.isEmpty {
+                    if let dName = ModelCatalogStore.shared.catalog?.desktopActiveModelName,
+                       !dName.isEmpty,
+                       viewModel.activeModel.caseInsensitiveCompare(desktopModel) == .orderedSame {
                         viewModel.activeModelName = dName
                     }
                 }
@@ -554,916 +1076,18 @@ public struct ChatView: View {
             await viewModel.refreshPermissionSettings()
             await viewModel.refreshProjectTrust()
         }
+        // Connect WS stream BEFORE/IN PARALLEL with HTTP loadMessages so real-time `progress`
+        // frames drive the entry progress bar immediately and WS `init` paints as soon as ready.
+        if !viewModel.isDraftConversation {
+            viewModel.connectStream()
+        }
         await viewModel.loadMessages()
+        if !viewModel.isDraftConversation && !viewModel.messages.isEmpty {
+            initialLoadCompletedTick &+= 1
+        } else {
+            scrollHUD.finishEntryPhase()
+        }
         viewModel.connectStream()
     }
 
-    @ViewBuilder
-    private func applyLifecycleModifiers<Content: View>(_ content: Content) -> some View {
-        content
-            .background(SwipeBackEnabler())
-            .onChange(of: ShareInbox.shared.deliveryTick) { _, _ in
-                consumeSharedFiles()
-            }
-            .onAppear {
-                handleViewAppear()
-            }
-            .task {
-                await runInitialChatTask()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .permissionPresetDidChange)) { notif in
-                if let state = notif.object as? PermissionStateResponse {
-                    viewModel.permissionState = state
-                }
-            }
-            .onChange(of: viewModel.pendingInteraction != nil) { _, hasPending in
-                if hasPending {
-                    isInputFocused = false
-                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                }
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                handleScenePhaseChange(newPhase)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                handleAppDidBecomeActive()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
-                handleAppDidEnterBackground()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .audioRecordingDidFinishFromLiveActivity)) { notif in
-                handleLiveActivityRecordingFinished(notif)
-            }
-            .onDisappear {
-                handleViewDisappear()
-            }
-            .onChange(of: voiceCall.callState) { _, newState in
-                handleVoiceCallStateChange(newState)
-            }
-            .onChange(of: voiceCall.isInCall) { _, inCall in
-                if inCall { showVoiceTroubleshootBubble = false }
-            }
-            .onChange(of: viewModel.activeModel) { _, _ in
-                if voiceCall.isInCall {
-                    voiceCall.updatePlanModel(viewModel.activeModelEnum)
-                }
-            }
-            .environment(\.openURL, OpenURLAction { url in
-                handleURLTap(url)
-            })
-            .environment(\.currentCascadeId, viewModel.cascadeId)
-    }
-
-    @ViewBuilder
-    private func applyPresentationModifiers<Content: View>(_ content: Content) -> some View {
-        applySecondarySheetsAndAlerts(applyPrimarySheets(content))
-    }
-
-    @ViewBuilder
-    private func applyPrimarySheets<Content: View>(_ content: Content) -> some View {
-        content
-            .sheet(isPresented: $showAttachmentSheet, onDismiss: {
-                if pendingOpenFilePicker {
-                    pendingOpenFilePicker = false
-                    DocumentPickerBridge.shared.present { urls in
-                        viewModel.addFiles(from: urls)
-                    }
-                }
-            }) {
-                AttachmentPickerSheet(
-                    remainingImageSlots: max(0, 5 - viewModel.selectedImageData.count),
-                    onPhotosPicked: { assets in handlePickedAssets(assets) },
-                    onOpenAudioRecorder: {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { handleAudioRecordAction() }
-                    },
-                    onOpenCamera: {
-                        // Wait for the sheet to finish dismissing before presenting the camera.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { handleCameraAction() }
-                    },
-                    onOpenDocumentScanner: {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { handleDocumentScannerAction() }
-                    },
-                    onFilesPicked: { urls in viewModel.addFiles(from: urls) },
-                    onOpenFilePicker: {
-                        pendingOpenFilePicker = true
-                    },
-                    onOpenMentionPicker: {
-                        viewModel.openMentionPicker()
-                    },
-                    onOpenWorkflowTemplates: {
-                        workflowSheetStartInEditMode = false
-                        showWorkflowTemplateSheet = true
-                    }
-                )
-            }
-            .alert("无法添加文件", isPresented: isAttachmentNoticePresented) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text(viewModel.attachmentNotice ?? "")
-            }
-            .sheet(item: $viewModel.viewingMarkdownFile, onDismiss: {
-                viewModel.closeMarkdownViewer()
-            }) { (item: MarkdownFileViewerData) in
-                renderMarkdownViewer(data: item)
-                    .presentationDragIndicator(.visible)
-            }
-            .sheet(isPresented: isQuickLookPresented) {
-                if let qlURL = viewModel.quickLookURL {
-                    QuickLookPreviewSheet(url: qlURL, title: viewModel.quickLookTitle) {
-                        viewModel.closeQuickLook()
-                    }
-                    .presentationDragIndicator(.visible)
-                }
-            }
-            .sheet(isPresented: isHtmlPreviewPresented) {
-                if let htmlURL = viewModel.htmlPreviewURL {
-                    HTMLPreviewSheet(url: htmlURL, title: viewModel.htmlPreviewTitle) {
-                        viewModel.closeHTMLPreview()
-                    }
-                    .presentationDragIndicator(.visible)
-                }
-            }
-            .fullScreenCover(item: $previewDraftGallery) { gallery in
-                ImageViewerSheet(gallery: gallery)
-                    .presentationBackground(.clear)
-                    .ignoresSafeArea()
-            }
-            .fullScreenCover(item: $viewModel.weChatArchiveItem) { item in
-                WeChatChatArchiveSheet(
-                    item: item,
-                    apiClient: viewModel.apiClient,
-                    baseURL: viewModel.settings.serverURL,
-                    cascadeId: viewModel.cascadeId,
-                    onFallbackToQuickLook: {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            viewModel.downloadAndPreviewDocument(uri: item.uri, fileName: item.fileName, isHTML: false)
-                        }
-                    },
-                    onDismiss: {
-                        viewModel.closeWeChatArchive()
-                    }
-                )
-                .presentationBackground(.clear)
-            }
-            .sheet(isPresented: $showNavigatorSheet) {
-                ConversationNavigatorSheet(
-                    turns: viewModel.turns,
-                    chapters: viewModel.chapters,
-                    currentTurnIndex: scrollHUD.currentVisibleTurnIndex,
-                    isLoadingChapterTitles: viewModel.isLoadingChapterTitles,
-                    onSelectTurn: { turn in
-                        jumpToTurn(turn)
-                    },
-                    onJumpToTop: {
-                        if let firstTurn = viewModel.turns.first {
-                            jumpToTurn(firstTurn)
-                        } else if let firstId = viewModel.messages.first?.id {
-                            scrollHUD.lockedTurnIndex = 1
-                            scrollHUD.currentVisibleTurnIndex = 1
-                            targetScrollTurnId = firstId
-                        }
-                    },
-                    onJumpToBottom: {
-                        let lastTurn = viewModel.turns.last?.turnIndex ?? 1
-                        scrollHUD.lockedTurnIndex = nil
-                        scrollHUD.currentVisibleTurnIndex = lastTurn
-                        targetScrollTurnId = "BOTTOM_ANCHOR"
-                    }
-                )
-                .onAppear {
-                    viewModel.refreshChapterTitles()
-                }
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-            }
-    }
-
-    @ViewBuilder
-    private func applySecondarySheetsAndAlerts<Content: View>(_ content: Content) -> some View {
-        content
-            .sheet(item: inAppBrowserItem) { item in
-                SafariWebViewSheet(url: item.url) {
-                    viewModel.closeInAppBrowser()
-                }
-                .ignoresSafeArea()
-            }
-            .sheet(item: $selectedGitHubPRItem) { item in
-                GitHubPRDetailSheet(url: item.url) { browserURL in
-                    viewModel.openInAppBrowser(url: browserURL)
-                }
-            }
-            .sheet(isPresented: $showBtwSheet, onDismiss: {
-                btwInitialQuote = nil
-            }) {
-                BtwSideQuestionSheet(
-                    parentCascadeId: viewModel.cascadeId,
-                    activeModel: viewModel.activeModel,
-                    initialQuote: btwInitialQuote,
-                    onInsertIntoMain: { inserted in
-                        let existing = viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        viewModel.inputText = existing.isEmpty ? inserted : (existing + "\n\n" + inserted)
-                        viewModel.focusInputTrigger &+= 1
-                    },
-                    onOpenStandalone: { targetId in
-                        NotificationCenter.default.post(
-                            name: .openConversationFromTaskCenter,
-                            object: targetId
-                        )
-                    }
-                )
-            }
-            .sheet(isPresented: $showMcpSkillsSheet, onDismiss: {
-                mcpSkillsInitialTabOverride = nil
-            }) {
-                McpSkillsSheet(
-                    initialTab: mcpSkillsInitialTabOverride ?? (viewModel.hasAnyBackgroundTasks ? .tasks : .mcp),
-                    currentConversationId: viewModel.cascadeId,
-                    hasActiveSwarm: viewModel.isSwarmActive,
-                    onSelectConversation: { targetId in
-                        NotificationCenter.default.post(
-                            name: .openConversationFromTaskCenter,
-                            object: targetId
-                        )
-                    },
-                    onTasksChanged: { updated in
-                        viewModel.globalBackgroundTasks = updated
-                    },
-                    onOpenSwarm: {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            showSwarmSheet = true
-                        }
-                    }
-                )
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-            }
-            .sheet(isPresented: $showSwarmSheet) {
-                SwarmSheet(
-                    cascadeId: viewModel.cascadeId,
-                    onSelectConversation: { targetId in
-                        NotificationCenter.default.post(
-                            name: .openConversationFromTaskCenter,
-                            object: targetId
-                        )
-                    }
-                )
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
-            }
-            .sheet(isPresented: $showContextAuditSheet) {
-                if let meter = viewModel.contextMeter {
-                    ContextAuditSheetView(
-                        meter: meter,
-                        canCompact: !viewModel.cascadeId.hasPrefix("local_draft_") && !viewModel.isSubagentSession,
-                        onCompact: {
-                            Task { _ = await viewModel.sendMessage(text: "/compact") }
-                        },
-                        onStartNewSession: {
-                            NotificationCenter.default.post(
-                                name: .startNewSessionForWorkspace,
-                                object: viewModel.workspaceName
-                            )
-                        }
-                    )
-                    .presentationDetents([.fraction(0.42), .medium])
-                    .presentationDragIndicator(.visible)
-                }
-            }
-            .overlay {
-                if viewModel.isDownloadingDocument {
-                    ZStack {
-                        Color.black.opacity(0.12)
-                            .ignoresSafeArea()
-                            .onTapGesture {
-                                viewModel.cancelDocumentDownload()
-                            }
-
-                        VStack(spacing: 12) {
-                            Text("正在下载文件")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(.primary)
-
-                            ZStack {
-                                if viewModel.downloadBytesTotal > 0 {
-                                    ProgressView(value: viewModel.downloadProgress)
-                                        .progressViewStyle(.linear)
-                                        .tint(.accentColor)
-                                        .animation(.easeInOut(duration: 0.15), value: viewModel.downloadProgress)
-                                } else {
-                                    ProgressView()
-                                        .progressViewStyle(.linear)
-                                        .tint(.accentColor)
-                                }
-                            }
-                            .frame(width: 150, height: 4)
-                        }
-                        .padding(.horizontal, 24)
-                        .padding(.vertical, 16)
-                        .background(.ultraThinMaterial)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .shadow(color: .black.opacity(0.12), radius: 12, y: 4)
-                    }
-                    .transition(.opacity)
-                    .animation(.easeInOut(duration: 0.15), value: viewModel.isDownloadingDocument)
-                }
-            }
-            .fullScreenCover(isPresented: $showCameraPicker) {
-                CameraPickerView { capturedImage in
-                    handleCapturedImage(capturedImage)
-                }
-                .ignoresSafeArea()
-            }
-            .fullScreenCover(isPresented: $showDocumentScanner) {
-                DocumentScannerView(
-                    onScanned: { scannedImages in
-                        handleScannedImages(scannedImages)
-                    },
-                    onCancel: {
-                        showDocumentScanner = false
-                    }
-                )
-                .ignoresSafeArea()
-            }
-            .modifier(ChatPermissionAlertsModifier(
-                showCameraUnavailableAlert: $showCameraUnavailableAlert,
-                showCameraPermissionAlert: $showCameraPermissionAlert,
-                showMicrophonePermissionAlert: $showMicrophonePermissionAlert,
-                showOtherSessionRecordingAlert: $showOtherSessionRecordingAlert,
-                audioRecorder: audioRecorder
-            ))
-            .alert("后台任务正在执行", isPresented: $showSendQueuedNowConfirmAlert) {
-                Button("取消", role: .cancel) {
-                    queuedItemToSendNow = nil
-                }
-                Button("仍要立即发送", role: .destructive) {
-                    if let item = queuedItemToSendNow {
-                        Task {
-                            await viewModel.sendQueuedMessageNow(item: item)
-                        }
-                    }
-                    queuedItemToSendNow = nil
-                }
-            } message: {
-                Text("当前有正在运行的后台命令或子代理。立即发送将提前触发下一轮对话，可能会导致后台任务被中断或产生冲突。确定仍要立即发送吗？")
-            }
-            .alert("开启全自动放行？", isPresented: $showAutoPermissionConfirm) {
-                Button("取消", role: .cancel) {}
-                Button("确认开启", role: .destructive) {
-                    Task { await viewModel.updatePermissionPreset("auto") }
-                }
-            } message: {
-                Text("开启后 Agent 将自动执行终端命令并访问工作区外文件（同步作用于桌面端全部会话）。建议仅在可信或隔离环境中使用。")
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .dismissAllPresentedModals)) { _ in
-                dismissChatModals()
-            }
-    }
-
-    private func dismissChatModals() {
-        pendingOpenFilePicker = false
-        showRunningTasksPopover = false
-        showAttachmentSheet = false
-        showNavigatorSheet = false
-        showMcpSkillsSheet = false
-        mcpSkillsInitialTabOverride = nil
-        showSwarmSheet = false
-        showContextAuditSheet = false
-        showWorkflowTemplateSheet = false
-        workflowSheetStartInEditMode = false
-        showCameraPicker = false
-        showDocumentScanner = false
-        showBtwSheet = false
-        btwInitialQuote = nil
-        selectedSubagentDetail = nil
-        selectedGitHubPRItem = nil
-        previewDraftGallery = nil
-        showCameraUnavailableAlert = false
-        showCameraPermissionAlert = false
-        showMicrophonePermissionAlert = false
-        showOtherSessionRecordingAlert = false
-        showSendQueuedNowConfirmAlert = false
-        queuedItemToSendNow = nil
-        showAutoPermissionConfirm = false
-
-        viewModel.closeMarkdownViewer()
-        viewModel.closeQuickLook()
-        viewModel.closeHTMLPreview()
-        viewModel.closeWeChatArchive()
-        viewModel.closeInAppBrowser()
-        viewModel.closeUnifiedCodeSheet()
-        viewModel.closeChangesSheet()
-        viewModel.closeGitSheet()
-        viewModel.cancelUndoSheet()
-        viewModel.exportedMarkdownFile = nil
-    }
-    
-    private func checkPendingLiveRecording() {
-        if let pending = audioRecorder.pendingLiveRecording, pending.cascadeId == viewModel.draftKey {
-            audioRecorder.pendingLiveRecording = nil
-            viewModel.addFiles(from: [pending.url])
-            viewModel.saveCurrentDraft()
-            if pending.sendImmediately {
-                sendRecordedAudioWhenReady()
-            }
-        }
-    }
-
-    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
-        if newPhase == .active {
-            viewModel.restoreDraftsIfNeeded()
-            Task {
-                await viewModel.resumeActiveSession()
-            }
-        } else if newPhase == .background || newPhase == .inactive {
-            viewModel.saveCurrentDraft()
-            if newPhase == .background {
-                viewModel.handleAppBackground()
-            }
-        }
-    }
-
-    private func handleAppDidBecomeActive() {
-        if !viewModel.cascadeId.isEmpty {
-            PushNotificationManager.shared.clearDeliveredNotifications(for: viewModel.cascadeId, approvalOnly: true)
-        }
-        viewModel.restoreDraftsIfNeeded()
-        Task {
-            await viewModel.resumeActiveSession()
-        }
-    }
-
-    private func handleAppDidEnterBackground() {
-        viewModel.saveCurrentDraft()
-        viewModel.handleAppBackground()
-    }
-
-    private func handleLiveActivityRecordingFinished(_ notif: Notification) {
-        guard let userInfo = notif.userInfo,
-              let targetCascadeId = userInfo["cascadeId"] as? String,
-              targetCascadeId == viewModel.draftKey,
-              let fileURL = userInfo["url"] as? URL else { return }
-        
-        audioRecorder.pendingLiveRecording = nil
-        let sendImmediately = userInfo["sendImmediately"] as? Bool ?? false
-        viewModel.addFiles(from: [fileURL])
-        viewModel.saveCurrentDraft()
-        if sendImmediately {
-            sendRecordedAudioWhenReady()
-        }
-    }
-
-    private func sendRecordedAudioWhenReady() {
-        Task {
-            for _ in 0..<100 {
-                if viewModel.selectedFiles.allSatisfy({ $0.isUploaded }) { break }
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
-            handleSend()
-        }
-    }
-
-    private var isAttachmentNoticePresented: Binding<Bool> {
-        Binding(
-            get: { viewModel.attachmentNotice != nil },
-            set: { if !$0 { viewModel.attachmentNotice = nil } }
-        )
-    }
-
-    private var isQuickLookPresented: Binding<Bool> {
-        Binding(
-            get: { viewModel.quickLookURL != nil },
-            set: { if !$0 { viewModel.closeQuickLook() } }
-        )
-    }
-
-    private var isHtmlPreviewPresented: Binding<Bool> {
-        Binding(
-            get: { viewModel.htmlPreviewURL != nil },
-            set: { if !$0 { viewModel.closeHTMLPreview() } }
-        )
-    }
-
-    private var inAppBrowserItem: Binding<IdentifiableURL?> {
-        Binding<IdentifiableURL?>(
-            get: { viewModel.inAppBrowserURL.map { IdentifiableURL(url: $0) } },
-            set: { _ in viewModel.closeInAppBrowser() }
-        )
-    }
-
-    private func handleViewAppear() {
-        isViewAppeared = true
-        if !viewModel.cascadeId.isEmpty {
-            PushNotificationManager.shared.clearDeliveredNotifications(for: viewModel.cascadeId)
-        }
-        if preserveScrollOnReturn {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { preserveScrollOnReturn = false }
-        }
-        viewModel.restoreDraftsIfNeeded()
-        consumeSharedFiles()
-        checkPendingLiveRecording()
-        if shouldAutoFocus && viewModel.pendingInteraction == nil {
-            scheduleAutoFocus(delay: 0.45)
-        }
-        if !viewModel.messages.isEmpty {
-            Task {
-                await viewModel.resumeActiveSession()
-            }
-        }
-    }
-
-    private func handleViewDisappear() {
-        isViewAppeared = false
-        if hasInitiallyAligned && !isSplitDetail {
-            // 压入子页面（如子代理会话）：保留滚动状态，返回时留在原位置
-            preserveScrollOnReturn = true
-        } else {
-            hasInitiallyAligned = false
-            scrollHUD.hasUserInteracted = false
-            scrollHUD.isNearBottom = true
-            scrollHUD.messagesContentHeight = 0
-            scrollHUD.lastKnownVisibleMessageId = nil
-            currentViewportHeight = 0
-        }
-        scrollHUD.isUserDragging = false
-        scrollHUD.isScrollMoving = false
-        scrollHUD.cancelScrollHealAndJumpTasks()
-        activeTurnJumpTask?.cancel()
-        activeTurnJumpTask = nil
-        jumpTransitionDimmed = false
-        jumpingToTurnIndex = nil
-        scrollHUD.stepperDimTask?.cancel()
-        scrollHUD.stepperDimTask = nil
-        scrollHUD.stepperHideTask?.cancel()
-        scrollHUD.stepperHideTask = nil
-        autoFocusTask?.cancel()
-        autoFocusTask = nil
-        if voiceCall.isInCall {
-            voiceCall.endCall()
-        }
-        viewModel.saveCurrentDraft()
-        viewModel.disconnectStream()
-    }
-}
-
-private struct ChatPermissionAlertsModifier: ViewModifier {
-    @Binding var showCameraUnavailableAlert: Bool
-    @Binding var showCameraPermissionAlert: Bool
-    @Binding var showMicrophonePermissionAlert: Bool
-    @Binding var showOtherSessionRecordingAlert: Bool
-    let audioRecorder: AudioRecorderManager
-
-    func body(content: Content) -> some View {
-        content
-            .alert("无法使用相机", isPresented: $showCameraUnavailableAlert) {
-                Button("好", role: .cancel) {}
-            } message: {
-                Text("当前设备或模拟器未检测到可用相机。")
-            }
-            .alert("需要相机权限", isPresented: $showCameraPermissionAlert) {
-                Button("前往设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("请在系统设置中允许 Multigravity 访问相机以拍照。")
-            }
-            .alert("需要麦克风权限", isPresented: $showMicrophonePermissionAlert) {
-                Button("前往设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("请在系统设置中允许 Multigravity 访问麦克风以录制语音。")
-            }
-            .alert("已有会话正在录音", isPresented: $showOtherSessionRecordingAlert) {
-                Button("前往该会话") {
-                    let targetId = audioRecorder.currentCascadeId
-                    if !targetId.isEmpty, let url = URL(string: "antigravity://cascade/\(targetId)") {
-                        UIApplication.shared.open(url)
-                    }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("当前已有另一个会话正在使用麦克风录音，请先结束该录音后再开启新录音。")
-            }
-    }
-}
-
-
-// MARK: - iPad split view support
-
-private struct SplitDetailKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    /// True when the chat is shown in the detail column of the iPad split view.
-    var isSplitDetail: Bool {
-        get { self[SplitDetailKey.self] }
-        set { self[SplitDetailKey.self] = newValue }
-    }
-}
-
-/// Maximum width of chat content on wide screens (keeps lines readable, like Messages / Notes on iPad).
-let chatReadableMaxWidth: CGFloat = 820
-
-extension View {
-    /// Caps the content at the readable chat width and centers it (no-op on compact widths).
-    @ViewBuilder
-    func readableChatWidth(_ enabled: Bool) -> some View {
-        if enabled {
-            self
-                .frame(maxWidth: chatReadableMaxWidth)
-                .frame(maxWidth: .infinity)
-        } else {
-            self
-        }
-    }
-}
-
-struct ContextRingCapsuleView: View {
-    let meter: ContextMeterItem
-    let isRunning: Bool
-    let onTap: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isPulsing = false
-
-    private var clampedPct: Double {
-        min(max(meter.percentage, 0), 100)
-    }
-
-    private var shouldPulse: Bool {
-        !reduceMotion && isRunning && (meter.isOverflow == true || clampedPct >= 90)
-    }
-
-    private var ringColor: Color {
-        if meter.isOverflow == true || clampedPct >= 90 { return .red }
-        if clampedPct >= 70 { return .orange }
-        return .green
-    }
-
-    private func syncPulseAnimation() {
-        if shouldPulse {
-            withAnimation(.easeInOut(duration: 0.7).repeatForever(autoreverses: true)) {
-                isPulsing = true
-            }
-        } else {
-            withAnimation(.default) {
-                isPulsing = false
-            }
-        }
-    }
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 4) {
-                ZStack {
-                    Circle()
-                        .stroke(ringColor.opacity(0.22), lineWidth: 2)
-                    Circle()
-                        .trim(from: 0, to: clampedPct / 100.0)
-                        .stroke(ringColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                }
-                .frame(width: 12, height: 12)
-
-                Text("\(Int(clampedPct))%")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .foregroundColor(ringColor)
-
-                if let tps = meter.tokensPerSecond, tps > 0.1,
-                   (isRunning || (meter.streamingDurationSec ?? 0) > 0) {
-                    HStack(spacing: 1) {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 8.5))
-                            .foregroundColor(.orange)
-                        Text(String(format: "%.0f t/s", tps))
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 1.5)
-            .background(ringColor.opacity(0.12))
-            .overlay(
-                Capsule().stroke(ringColor.opacity(0.35), lineWidth: 0.6)
-            )
-            .clipShape(Capsule())
-            .opacity(shouldPulse && isPulsing ? 0.55 : 1.0)
-            .onAppear { syncPulseAnimation() }
-            .onChange(of: shouldPulse) { _, _ in syncPulseAnimation() }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(String(localized: "上下文占用 \(Int(clampedPct))%，点击查看详情与压缩"))
-    }
-}
-
-/// 客户端风格的上下收缩双箭头图标（一键压缩）
-public struct CompactChevronsIcon: View {
-    var size: CGFloat = 8
-    var weight: Font.Weight = .bold
-
-    public init(size: CGFloat = 8, weight: Font.Weight = .bold) {
-        self.size = size
-        self.weight = weight
-    }
-
-    public var body: some View {
-        VStack(spacing: 1.5) {
-            Image(systemName: "chevron.down")
-                .font(.system(size: size, weight: weight))
-            Image(systemName: "chevron.up")
-                .font(.system(size: size, weight: weight))
-        }
-    }
-}
-
-struct ContextAuditSheetView: View {
-    @Environment(\.dismiss) private var dismiss
-    let meter: ContextMeterItem
-    let canCompact: Bool
-    let onCompact: () -> Void
-    let onStartNewSession: () -> Void
-
-    private var clampedPct: Double {
-        min(max(meter.percentage, 0), 100)
-    }
-
-    private var accentColor: Color {
-        if meter.isOverflow == true || clampedPct >= 90 { return .red }
-        if clampedPct >= 70 { return .orange }
-        return .green
-    }
-
-    var body: some View {
-        VStack(spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("实时上下文")
-                        .font(.system(size: 17, weight: .bold))
-                    Text("\(AccountQuotaSheet.formatTokensCompact(meter.usedTokens)) / \(AccountQuotaSheet.formatTokensCompact(meter.maxTokens)) Tokens")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(.secondary)
-                }
-                Spacer()
-                Text(String(format: "%.1f%%", clampedPct))
-                    .font(.system(size: 14, weight: .bold, design: .monospaced))
-                    .foregroundColor(accentColor)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(accentColor.opacity(0.14))
-                    .clipShape(Capsule())
-            }
-
-            ProgressView(value: clampedPct, total: 100)
-                .tint(accentColor)
-
-            HStack(spacing: 8) {
-                auditTile(title: String(localized: "输出速度"), value: (meter.tokensPerSecond ?? 0) > 0 ? String(format: "%.1f t/s", meter.tokensPerSecond ?? 0) : "--")
-                auditTile(title: String(localized: "首字延迟 (TTFT)"), value: (meter.timeToFirstTokenSec ?? 0) > 0 ? String(format: "%.2fs", meter.timeToFirstTokenSec ?? 0) : "--")
-                auditTile(title: String(localized: "流式耗时"), value: (meter.streamingDurationSec ?? 0) > 0 ? String(format: "%.1fs", meter.streamingDurationSec ?? 0) : "--")
-            }
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text("最近一步 Token 构成")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(.secondary)
-                HStack {
-                    auditCell("Input", AccountQuotaSheet.formatTokensCompact(meter.inputTokens ?? 0))
-                    Spacer()
-                    auditCell("Cache Hit", AccountQuotaSheet.formatTokensCompact(meter.cacheReadTokens ?? 0))
-                    Spacer()
-                    auditCell("Output", AccountQuotaSheet.formatTokensCompact(meter.outputTokens ?? 0))
-                    Spacer()
-                    auditCell("Thinking", AccountQuotaSheet.formatTokensCompact(meter.thinkingTokens ?? 0))
-                }
-            }
-            .padding(14)
-            .background(Color(uiColor: .secondarySystemGroupedBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 12))
-
-            HStack(spacing: 10) {
-                if canCompact {
-                    Button(action: {
-                        dismiss()
-                        onCompact()
-                    }) {
-                        HStack(spacing: 6) {
-                            CompactChevronsIcon(size: 8, weight: .bold)
-                            Text("一键压缩")
-                        }
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                }
-                Button(action: {
-                    dismiss()
-                    onStartNewSession()
-                }) {
-                    Label("开启新会话", systemImage: "plus.circle")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 52)
-        .padding(.bottom, 28)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(uiColor: .systemGroupedBackground))
-    }
-
-    private func auditTile(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
-            Text(value).font(.system(size: 14, weight: .bold, design: .monospaced)).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(Color(uiColor: .secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private func auditCell(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label).font(.system(size: 10)).foregroundColor(.secondary)
-            Text(value).font(.system(size: 13, weight: .semibold, design: .monospaced))
-        }
-    }
-}
-
-/// 独立观察 `scrollHUD.currentVisibleTurnIndex` 的顶部导航栏标题组件，
-/// 避免滚动切换可见轮次时触发 `ChatView.body` 与整条消息列表重新求值。
-private struct ChatToolbarPrincipalView: View {
-    @Environment(\.colorScheme) private var colorScheme
-    let viewModel: ChatViewModel
-    let scrollHUD: ChatScrollHUDState
-    let onOpenNavigator: () -> Void
-    let onOpenContextAudit: () -> Void
-    @State private var settings = AppSettings.shared
-
-    var body: some View {
-        if viewModel.turns.count >= 2 {
-            VStack(spacing: 2) {
-                Button(action: onOpenNavigator) {
-                    Text(viewModel.currentTitle)
-                        .font(.system(size: 14.5, weight: .semibold))
-                        .foregroundColor(AGPalette.textPrimary(colorScheme))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.plain)
-
-                HStack(spacing: 8) {
-                    Button(action: onOpenNavigator) {
-                        HStack(spacing: 3) {
-                            Text("第 \(scrollHUD.currentVisibleTurnIndex)/\(viewModel.turns.count) 轮")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(AGPalette.accentText(colorScheme))
-                            AGLinearIcon(.chevronDown, size: 8.5, color: AGPalette.accentText(colorScheme).opacity(0.85), lineWidth: 2.1)
-                        }
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 1.5)
-                        .background(AGPalette.accentSoft(colorScheme))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("当前第 \(scrollHUD.currentVisibleTurnIndex) 轮，共 \(viewModel.turns.count) 轮，点击打开步骤大纲")
-
-                    if let meter = viewModel.contextMeter, settings.shouldShowContextMeter(meter) {
-                        ContextRingCapsuleView(
-                            meter: meter,
-                            isRunning: viewModel.isRunning || viewModel.isAwaitingResponse
-                        ) {
-                            onOpenContextAudit()
-                        }
-                    }
-                }
-            }
-        } else {
-            VStack(spacing: 2) {
-                Text(viewModel.currentTitle)
-                    .font(.system(size: 15.5, weight: .semibold))
-                    .lineLimit(1)
-                if let meter = viewModel.contextMeter, settings.shouldShowContextMeter(meter) {
-                    ContextRingCapsuleView(
-                        meter: meter,
-                        isRunning: viewModel.isRunning || viewModel.isAwaitingResponse
-                    ) {
-                        onOpenContextAudit()
-                    }
-                }
-            }
-        }
-    }
 }

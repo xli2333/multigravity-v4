@@ -2,7 +2,7 @@
 
 BIN_NAME := mgy
 # Version derives from the latest git tag (leading 'v' stripped); falls back to the default baked into main.go.
-VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')
+VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null | sed 's/^v//')
 LDFLAGS := -s -w $(if $(VERSION),-X 'main.Version=$(VERSION)')
 ifeq ($(OS),Windows_NT)
   BIN_NAME := mgy.exe

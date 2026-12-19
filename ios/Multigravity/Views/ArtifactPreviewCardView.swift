@@ -9,6 +9,8 @@ public struct ArtifactPreviewCardView: View {
     public let artifact: ArtifactItem
     public var canProceed: Bool = false
     public var onProceed: (() -> Void)? = nil
+    @State private var translatedTitle: String? = nil
+    @State private var translatedSummary: String? = nil
 
     public init(
         artifact: ArtifactItem,
@@ -18,6 +20,27 @@ public struct ArtifactPreviewCardView: View {
         self.artifact = artifact
         self.canProceed = canProceed
         self.onProceed = onProceed
+    }
+
+    private var resolvedTitle: String {
+        let raw = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return String(localized: "文档详情") }
+        guard AIAssistManager.shared.isStepDetailTranslateActive else { return raw }
+        if let tr = translatedTitle ?? AIAssistManager.shared.cachedStepDetailTranslation(kind: "artifact", text: raw) {
+            return tr
+        }
+        return raw
+    }
+
+    private var resolvedSummary: String? {
+        guard let raw = artifact.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        guard AIAssistManager.shared.isStepDetailTranslateActive else { return raw }
+        if let tr = translatedSummary ?? AIAssistManager.shared.cachedStepDetailTranslation(kind: "artifact", text: raw) {
+            return tr
+        }
+        return raw
     }
 
     private var isPlanArtifact: Bool {
@@ -49,7 +72,7 @@ public struct ArtifactPreviewCardView: View {
                             lineWidth: 2.0
                         )
 
-                        Text(artifact.title.isEmpty ? String(localized: "文档详情") : artifact.title)
+                        Text(resolvedTitle)
                             .font(.system(size: 13.5, weight: .bold, design: isPlanArtifact ? .monospaced : .default))
                             .foregroundColor(showInPlaceProceed ? p.accentText : p.ink1)
                             .lineLimit(1)
@@ -65,7 +88,7 @@ public struct ArtifactPreviewCardView: View {
                         }
                     }
 
-                    if let summary = artifact.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if let summary = resolvedSummary {
                         Text(summary)
                             .font(.system(size: 12))
                             .foregroundColor(p.ink2)
@@ -137,6 +160,31 @@ public struct ArtifactPreviewCardView: View {
                 .stroke(showInPlaceProceed ? p.accentBorder : p.borderCard, lineWidth: 1)
         )
         .accessibilityElement(children: .contain)
+        .task(id: "\(artifact.uri)|\(artifact.title)|\(artifact.summary ?? "")|\(AIAssistManager.shared.isStepDetailTranslateActive)") {
+            let assist = AIAssistManager.shared
+            guard assist.isStepDetailTranslateActive else { return }
+            var reqItems: [(id: String, kind: String, text: String)] = []
+            let rawTitle = artifact.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTitle.isEmpty, AIAssistManager.needsStepDetailTranslation(rawTitle) {
+                reqItems.append((id: "title", kind: "artifact", text: rawTitle))
+            }
+            if let rawSummary = artifact.summary?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawSummary.isEmpty,
+               AIAssistManager.needsStepDetailTranslation(rawSummary) {
+                reqItems.append((id: "summary", kind: "artifact", text: rawSummary))
+            }
+            guard !reqItems.isEmpty else { return }
+            let map = await assist.translateStepDetailsOnDemand(
+                items: reqItems,
+                sourceModule: "ios.artifact_card"
+            )
+            if let trTitle = map["title"] {
+                translatedTitle = trTitle
+            }
+            if let trSummary = map["summary"] {
+                translatedSummary = trSummary
+            }
+        }
     }
 }
 

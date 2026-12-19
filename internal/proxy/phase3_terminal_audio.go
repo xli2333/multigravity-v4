@@ -9,21 +9,36 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"antigravity-mobile/internal/config"
+
 	"github.com/gorilla/websocket"
 )
 
-var safeNarrationVoiceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _().-]{0,63}$`)
+var (
+	safeNarrationVoiceRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9 _().-]{0,63}$`)
+	safeBrowserWhitelistHostRe = regexp.MustCompile(`^(\*\.)?[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:\d{1,5})?$`)
+	narrationSaySem           = make(chan struct{}, 2)
+)
+
+const (
+	maxBrowserWhitelistEntryLen = 512
+	maxBrowserWhitelistEntries  = 256
+	maxLocalNarrationAudioBytes = 16 << 20
+)
 
 func buildConnectFrame(payload interface{}) ([]byte, error) {
 	raw, err := json.Marshal(payload)
@@ -39,6 +54,10 @@ func buildConnectFrame(payload interface{}) ([]byte, error) {
 
 // HandleTerminals handles listing, creating, sending input to, closing, and streaming interactive terminals.
 func (p *Proxy) HandleTerminals(w http.ResponseWriter, r *http.Request) {
+	if config.GetDisableTerminal() {
+		writeJSONError(w, "terminal access disabled by host policy", http.StatusForbidden)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 
@@ -134,6 +153,10 @@ func (p *Proxy) HandleTerminals(w http.ResponseWriter, r *http.Request) {
 
 // HandleTerminalStream bridges StreamTerminalOutput Connect frames onto a WebSocket connection.
 func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
+	if config.GetDisableTerminal() {
+		writeJSONError(w, "terminal access disabled by host policy", http.StatusForbidden)
+		return
+	}
 	terminalID := strings.TrimSpace(r.URL.Query().Get("terminalId"))
 	if terminalID == "" {
 		http.Error(w, "Missing terminalId", http.StatusBadRequest)
@@ -145,14 +168,18 @@ func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	deviceID := p.resolveDeviceID(r)
 	sanitizeWebSocketHeaders(r)
 	conn, err := streamUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	untrack := p.trackWSConn(conn)
+	untrack := p.trackWSConnForDevice(conn, deviceID)
 	defer untrack()
 	defer conn.Close()
+	if deviceID != "" && !p.isDeviceValid(deviceID) {
+		return
+	}
 
 	conn.SetReadLimit(1 << 20)
 	_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
@@ -168,15 +195,15 @@ func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
 	defer close(doneCh)
 
 	// Drain client control/close frames so disconnecting clients cancel the upstream HTTP/2 stream immediately.
-	go func() {
+	safeGo("terminalWS.readPump", func() {
+		defer cancel()
 		for {
 			if _, _, readErr := conn.ReadMessage(); readErr != nil {
-				cancel()
 				return
 			}
 			_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 		}
-	}()
+	})
 
 	var writeMu sync.Mutex
 	writeJSONMsg := func(v interface{}) error {
@@ -192,7 +219,7 @@ func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
 		return conn.WriteMessage(msgType, payload)
 	}
 
-	go func() {
+	safeGo("terminalWS.ping", func() {
 		pingTicker := time.NewTicker(20 * time.Second)
 		defer pingTicker.Stop()
 		for {
@@ -208,7 +235,7 @@ func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-	}()
+	})
 
 	frame, _ := buildConnectFrame(map[string]interface{}{
 		"terminalId": terminalID,
@@ -230,19 +257,37 @@ func (p *Proxy) HandleTerminalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = writeJSONMsg(map[string]interface{}{
+			"type":  "error",
+			"error": extractConnectErrorMessage(errBody, fmt.Sprintf("upstream HTTP %d", resp.StatusCode)),
+		})
+		return
+	}
 
+	lastTitle := ""
 	for {
 		flag, body, err := readConnectEnvelope(resp.Body)
 		if err != nil {
 			break
 		}
 		if flag == 2 {
-			_ = writeJSONMsg(map[string]interface{}{"type": "end", "raw": json.RawMessage(body)})
+			endMsg := map[string]interface{}{"type": "end"}
+			if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 && json.Valid(trimmed) {
+				endMsg["raw"] = json.RawMessage(trimmed)
+			}
+			_ = writeJSONMsg(endMsg)
 			break
 		}
 		if err := writeRawMsg(websocket.TextMessage, body); err != nil {
 			cancel()
 			break
+		}
+		// Antigravity 2.39.0: forward live dynamic terminal titles (explicit field or OSC 0/2 sequence).
+		if title := extractTerminalStreamTitle(body); title != "" && title != lastTitle {
+			lastTitle = title
+			_ = writeJSONMsg(map[string]interface{}{"type": "title", "title": title})
 		}
 	}
 }
@@ -261,6 +306,14 @@ func (p *Proxy) HandleSendStepsToBackground(w http.ResponseWriter, r *http.Reque
 		writeRPCError(w, http.StatusBadRequest, "无效的请求体")
 		return
 	}
+	if known, present := p.hasUpstreamLSRPC("SendStepsToBackground"); known && !present {
+		writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+			"ok":          false,
+			"unsupported": true,
+			"message":     "SendStepsToBackground is not supported by this Antigravity version (removed in 2.38.0)",
+		})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	body, status, err := p.callUpstreamRPC(ctx, "SendStepsToBackground", map[string]interface{}{
@@ -273,9 +326,10 @@ func (p *Proxy) HandleSendStepsToBackground(w http.ResponseWriter, r *http.Reque
 	}
 	if status != http.StatusOK {
 		msg := strings.TrimSpace(string(body))
+		lower := strings.ToLower(msg)
 		writeJSONStatus(w, http.StatusOK, map[string]interface{}{
 			"ok":          false,
-			"unsupported": strings.Contains(strings.ToLower(msg), "deprecated") || strings.Contains(strings.ToLower(msg), "unimplemented"),
+			"unsupported": status == http.StatusNotFound || status == http.StatusNotImplemented || strings.Contains(lower, "deprecated") || strings.Contains(lower, "unimplemented"),
 			"message":     msg,
 		})
 		return
@@ -408,72 +462,123 @@ func (p *Proxy) HandleBrowserSubagent(w http.ResponseWriter, r *http.Request) {
 			URL string `json:"url"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req)
-		targetURL := strings.TrimSpace(req.URL)
-		if targetURL == "" {
-			writeRPCError(w, http.StatusBadRequest, "缺少 url")
+		targetURL, valErr := validateBrowserWhitelistEntry(req.URL)
+		if valErr != nil {
+			writeRPCError(w, http.StatusBadRequest, valErr.Error())
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		_, status, _ := p.callUpstreamRPC(ctx, "AddToBrowserWhitelist", map[string]interface{}{"url": targetURL})
-		cancel()
-		// Persist in local ~/.gemini/config/config.json browser allowlist as durable local fallback.
-		_ = appendLocalBrowserWhitelist(targetURL)
+		// Antigravity 2.35.0 removed AddToBrowserWhitelist RPC; persist directly to ~/.gemini/config/config.json.
+		if err := appendLocalBrowserWhitelist(targetURL); err != nil {
+			writeRPCError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		writeJSONStatus(w, http.StatusOK, map[string]interface{}{
 			"ok":     true,
 			"url":    targetURL,
-			"remote": status == http.StatusOK,
+			"remote": false,
 		})
 	default:
 		http.NotFound(w, r)
 	}
 }
 
-func appendLocalBrowserWhitelist(targetURL string) error {
-	permissionConfigMu.Lock()
-	defer permissionConfigMu.Unlock()
-
-	cfgPath := resolveLocalGeminiConfigPath()
-	_ = os.MkdirAll(filepath.Dir(cfgPath), 0o755)
-	doc := make(map[string]interface{})
-	if raw, err := os.ReadFile(cfgPath); err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &doc)
+func validateBrowserWhitelistEntry(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("缺少 url")
 	}
-	us, _ := doc["userSettings"].(map[string]interface{})
-	if us == nil {
-		us = make(map[string]interface{})
+	if len(s) > maxBrowserWhitelistEntryLen {
+		return "", fmt.Errorf("url 过长")
 	}
-	existing, _ := us["browserUrlAllowlist"].([]interface{})
-	for _, it := range existing {
-		if s, ok := it.(string); ok && s == targetURL {
-			return nil
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return "", fmt.Errorf("url 包含非法控制字符或空白")
 		}
 	}
-	us["browserUrlAllowlist"] = append(existing, targetURL)
-	doc["userSettings"] = us
-	encoded, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return err
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return "", fmt.Errorf("无效的 url")
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return "", fmt.Errorf("仅支持 http/https URL")
+		}
+		if u.User != nil {
+			return "", fmt.Errorf("url 不允许包含凭据")
+		}
+		host := strings.TrimSpace(u.Hostname())
+		if host == "" || host == "*" || strings.Contains(host, "..") {
+			return "", fmt.Errorf("无效的主机名")
+		}
+		return s, nil
 	}
-	return os.WriteFile(cfgPath, append(encoded, '\n'), 0o600)
+	if strings.Contains(s, "..") || !safeBrowserWhitelistHostRe.MatchString(s) {
+		return "", fmt.Errorf("无效的域名或 URL 格式")
+	}
+	if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
+		portNum, err := strconv.Atoi(s[idx+1:])
+		if err != nil || portNum <= 0 || portNum > 65535 {
+			return "", fmt.Errorf("无效的端口号")
+		}
+	}
+	return s, nil
 }
 
-// HandleAudioDictate bridges browser/mobile PCM16 audio chunks via StreamAudioTranscription -> SendAudioChunk -> EndAudioSession.
+func appendLocalBrowserWhitelist(targetURL string) error {
+	return mutateLocalGeminiConfig(true, func(doc map[string]interface{}) (bool, error) {
+		us, _ := doc["userSettings"].(map[string]interface{})
+		if us == nil {
+			us = make(map[string]interface{})
+		}
+		existing, _ := us["browserUrlAllowlist"].([]interface{})
+		for _, it := range existing {
+			if s, ok := it.(string); ok && s == targetURL {
+				return false, nil
+			}
+		}
+		if len(existing) >= maxBrowserWhitelistEntries {
+			return false, fmt.Errorf("browserUrlAllowlist 已达上限 (%d)", maxBrowserWhitelistEntries)
+		}
+		us["browserUrlAllowlist"] = append(existing, targetURL)
+		doc["userSettings"] = us
+		return true, nil
+	})
+}
+
+// HandleAudioDictate bridges browser/mobile PCM16 audio chunks either to a user-configured
+// OpenAI-compatible /v1/audio/transcriptions backend (e.g. local SenseVoice / Whisper) or
+// to Antigravity native StreamAudioTranscription -> SendAudioChunk -> EndAudioSession.
 func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
-	port, token := p.ActiveUpstream()
-	if port <= 0 {
-		http.Error(w, "No upstream", http.StatusServiceUnavailable)
-		return
+	dictCfg := p.activeCustomDictationConfig()
+	var port int
+	var token string
+	if !dictCfg.Configured {
+		port, token, _ = p.ensureActiveUpstream(r.Context())
+		if port <= 0 {
+			http.Error(w, "No upstream", http.StatusServiceUnavailable)
+			return
+		}
 	}
 
+	deviceID := p.resolveDeviceID(r)
 	sanitizeWebSocketHeaders(r)
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	untrack := p.trackWSConn(conn)
+	untrack := p.trackWSConnForDevice(conn, deviceID)
 	defer untrack()
 	defer conn.Close()
+	if deviceID != "" && !p.isDeviceValid(deviceID) {
+		return
+	}
 	conn.SetReadLimit(1 << 20)
+	_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+	conn.SetPongHandler(func(string) error {
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
+		return nil
+	})
 
 	var writeMu sync.Mutex
 	writeJSONMsg := func(v interface{}) error {
@@ -488,13 +593,45 @@ func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
 		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 		return conn.WriteMessage(websocket.TextMessage, payload)
 	}
+	writeRawMsg := func(msgType int, payload []byte) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		return conn.WriteMessage(msgType, payload)
+	}
 
 	cascadeID := strings.TrimSpace(r.URL.Query().Get("cascadeId"))
 	mimeType := firstNonEmpty(r.URL.Query().Get("mimeType"), "audio/pcm;rate=16000")
+	uiLang := resolveRequestUILang(r)
+	if dictCfg.Configured {
+		p.handleCustomSTTDictate(r, conn, writeJSONMsg, writeRawMsg, cascadeID, mimeType, uiLang, dictCfg)
+		return
+	}
 	log.Printf("[Dictate] 🎙️ 原生流式听写开始 (cascadeId=%s, mime=%s)", cascadeID, mimeType)
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	pingStop := make(chan struct{})
+	defer close(pingStop)
+	safeGo("dictateWS.ping", func() {
+		pingTicker := time.NewTicker(20 * time.Second)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case <-pingStop:
+				return
+			case <-ctx.Done():
+				return
+			case <-pingTicker.C:
+				if err := writeRawMsg(websocket.PingMessage, nil); err != nil {
+					cancel()
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+	})
 
 	frame, _ := buildConnectFrame(map[string]interface{}{
 		"cascadeId":  cascadeID,
@@ -516,24 +653,87 @@ func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.streamingHTTPClient().Do(httpReq)
 	if err != nil {
 		log.Printf("[Dictate] ❌ 请求上游 StreamAudioTranscription 失败: %v", err)
-		_ = writeJSONMsg(map[string]interface{}{"type": "error", "error": err.Error()})
+		p.triggerBackgroundRescanOnUpstreamError(port)
+		friendlyMsg, errCode := classifyDictationError(uiLang, err.Error())
+		payload := map[string]interface{}{"type": "error", "error": friendlyMsg}
+		if errCode != "" {
+			payload["code"] = errCode
+		}
+		_ = writeJSONMsg(payload)
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := extractConnectErrorMessage(errBody, fmt.Sprintf("upstream HTTP %d", resp.StatusCode))
+		log.Printf("[Dictate] ❌ 上游 StreamAudioTranscription 返回 HTTP %d: %s", resp.StatusCode, msg)
+		friendlyMsg, errCode := classifyDictationError(uiLang, msg)
+		payload := map[string]interface{}{"type": "error", "error": friendlyMsg}
+		if errCode != "" {
+			payload["code"] = errCode
+		}
+		_ = writeJSONMsg(payload)
+		return
+	}
 
 	sessionCh := make(chan string, 1)
 	doneCh := make(chan struct{})
-	go func() {
+	safeGo("dictateWS.upstreamReader", func() {
 		defer close(doneCh)
-		defer cancel()
+		gotComplete := false
+		var streamErr error
+		defer func() {
+			if !gotComplete && ctx.Err() == nil {
+				errMsg := LocalizeAPITextForLang(uiLang, "上游听写流已断开")
+				errCode := ""
+				if streamErr != nil && streamErr != io.EOF {
+					errMsg, errCode = classifyDictationError(uiLang, streamErr.Error())
+				}
+				payload := map[string]interface{}{"type": "error", "error": errMsg}
+				if errCode != "" {
+					payload["code"] = errCode
+				}
+				_ = writeJSONMsg(payload)
+			}
+			cancel()
+			// Unblock main loop's conn.ReadMessage() immediately so client doesn't hang up to 70s.
+			_ = conn.SetReadDeadline(time.Now())
+		}()
 		sentSession := false
 		for {
 			flag, body, readErr := readConnectEnvelope(resp.Body)
 			if readErr != nil {
+				streamErr = readErr
 				break
 			}
 			if flag == 2 {
-				_ = writeJSONMsg(map[string]interface{}{"type": "complete"})
+				gotComplete = true
+				var endStream struct {
+					Error *struct {
+						Code    string `json:"code"`
+						Message string `json:"message"`
+					} `json:"error"`
+				}
+				if json.Unmarshal(body, &endStream) == nil && endStream.Error != nil && (endStream.Error.Code != "" || endStream.Error.Message != "") {
+					var rawErr string
+					switch {
+					case endStream.Error.Code != "" && endStream.Error.Message != "":
+						rawErr = strings.TrimSpace(endStream.Error.Code + ": " + endStream.Error.Message)
+					case endStream.Error.Message != "":
+						rawErr = strings.TrimSpace(endStream.Error.Message)
+					default:
+						rawErr = strings.TrimSpace(endStream.Error.Code)
+					}
+					log.Printf("[Dictate] ❌ 上游听写流返回错误 (sessionReady=%v): %s", sentSession, rawErr)
+					friendlyMsg, errCode := classifyDictationError(uiLang, rawErr)
+					payload := map[string]interface{}{"type": "error", "error": friendlyMsg}
+					if errCode != "" {
+						payload["code"] = errCode
+					}
+					_ = writeJSONMsg(payload)
+				} else {
+					_ = writeJSONMsg(map[string]interface{}{"type": "complete"})
+				}
 				break
 			}
 			var msg map[string]interface{}
@@ -561,7 +761,7 @@ func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
 							body = norm
 						}
 						isFinal, _ := tr["isFinal"].(bool)
-						log.Printf("[Dictate] 📝 听写识别: %q (isFinal=%v)", txt, isFinal)
+						slog.Debug("[Dictate] transcription chunk", "runes", len([]rune(txt)), "isFinal", isFinal)
 					}
 				}
 			}
@@ -569,33 +769,44 @@ func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-	}()
+	})
 
 	var sessionID string
 	var seq int64
 	for {
-		msgType, raw, readErr := conn.ReadMessage()
-		if readErr != nil {
+		if ctx.Err() != nil {
 			break
 		}
+		msgType, raw, readErr := conn.ReadMessage()
+		if readErr != nil || ctx.Err() != nil {
+			break
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(70 * time.Second))
 		if sessionID == "" {
 			select {
 			case sid := <-sessionCh:
 				sessionID = sid
+			case <-doneCh:
+				_ = writeJSONMsg(map[string]interface{}{"type": "error", "error": LocalizeAPITextForLang(uiLang, "上游听写流已提前关闭")})
+				return
+			case <-ctx.Done():
+				return
 			case <-time.After(3 * time.Second):
 				log.Printf("[Dictate] ⚠️ 上游听写会话建立超时")
-				_ = writeJSONMsg(map[string]interface{}{"type": "error", "error": "上游听写会话建立超时"})
+				_ = writeJSONMsg(map[string]interface{}{"type": "error", "error": LocalizeAPITextForLang(uiLang, "上游听写会话建立超时")})
 				return
 			}
 		}
 
 		if msgType == websocket.BinaryMessage {
 			seq++
-			_, _, _ = p.callUpstreamRPC(ctx, "SendAudioChunk", map[string]interface{}{
+			if _, st, err := p.callUpstreamRPC(ctx, "SendAudioChunk", map[string]interface{}{
 				"sessionId":      sessionID,
 				"data":           base64.StdEncoding.EncodeToString(raw),
 				"sequenceNumber": seq,
-			})
+			}); err != nil || (st >= 400 && st != 0) {
+				slog.Warn("[Dictate] SendAudioChunk failed", "seq", seq, "status", st, "err", err)
+			}
 			continue
 		}
 
@@ -607,23 +818,26 @@ func (p *Proxy) HandleAudioDictate(w http.ResponseWriter, r *http.Request) {
 			switch ctrl.Type {
 			case "chunk":
 				seq++
-				_, _, _ = p.callUpstreamRPC(ctx, "SendAudioChunk", map[string]interface{}{
+				if _, st, err := p.callUpstreamRPC(ctx, "SendAudioChunk", map[string]interface{}{
 					"sessionId":      sessionID,
 					"data":           ctrl.Data,
 					"sequenceNumber": seq,
-				})
+				}); err != nil || (st >= 400 && st != 0) {
+					slog.Warn("[Dictate] SendAudioChunk(json) failed", "seq", seq, "status", st, "err", err)
+				}
 			case "end":
-				log.Printf("[Dictate] 🛑 客户端结束听写 (sessionId=%s, chunks=%d)", sessionID, seq)
+				slog.Debug("[Dictate] client ended dictation", "sessionId", sessionID, "chunks", seq)
 				endCtx, endCancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_, _, _ = p.callUpstreamRPC(endCtx, "EndAudioSession", map[string]interface{}{
 					"sessionId":          sessionID,
 					"lastSequenceNumber": seq,
 				})
 				endCancel()
-				// 等待上游响应流接收完毕（获取最终识别结果与完成标志），最长等待 2 秒
+				// Antigravity 2.37.0 parity: wait up to 5s for upstream finalization words before closing
+				// (returns immediately as soon as doneCh signals complete).
 				select {
 				case <-doneCh:
-				case <-time.After(2 * time.Second):
+				case <-time.After(5 * time.Second):
 				}
 				return
 			}
@@ -663,7 +877,8 @@ func parseNarrationRate(rawReq interface{}) (multiplier float64, wpm int) {
 		}
 	}
 
-	if multiplier <= 0 {
+	if math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier <= 0 {
+		multiplier = 0
 		rawEnv := strings.TrimSpace(os.Getenv("MGY_NARRATION_RATE"))
 		if rawEnv == "" {
 			rawEnv = strings.TrimSpace(os.Getenv("MGY_NARRATION_SPEED"))
@@ -673,26 +888,29 @@ func parseNarrationRate(rawReq interface{}) (multiplier float64, wpm int) {
 		}
 		if rawEnv != "" {
 			clean := strings.TrimSuffix(strings.TrimSuffix(rawEnv, "x"), "X")
-			if parsed, err := strconv.ParseFloat(clean, 64); err == nil {
+			if parsed, err := strconv.ParseFloat(clean, 64); err == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
 				multiplier = parsed
 			}
 		}
 	}
 
-	if multiplier <= 0 {
+	if math.IsNaN(multiplier) || math.IsInf(multiplier, 0) || multiplier <= 0 {
 		return 1.0, 0
 	}
 
 	if multiplier > 20 {
-		// Treat as direct WPM (words per minute), e.g. 300
-		wpm = int(math.Round(multiplier))
-		multiplier = float64(wpm) / 150.0
-		if wpm < 50 {
-			wpm = 50
-		} else if wpm > 600 {
+		// Treat as direct WPM (words per minute), e.g. 300; clamp before int conversion & ratio.
+		if multiplier > 600 {
 			wpm = 600
+		} else {
+			wpm = int(math.Round(multiplier))
+			if wpm < 50 {
+				wpm = 50
+			} else if wpm > 600 {
+				wpm = 600
+			}
 		}
-		return multiplier, wpm
+		return float64(wpm) / 150.0, wpm
 	}
 
 	if math.Abs(multiplier-1.0) < 0.05 {
@@ -704,8 +922,10 @@ func parseNarrationRate(rawReq interface{}) (multiplier float64, wpm int) {
 	wpm = int(math.Round(150.0 * multiplier))
 	if wpm < 50 {
 		wpm = 50
+		multiplier = float64(wpm) / 150.0
 	} else if wpm > 600 {
 		wpm = 600
+		multiplier = float64(wpm) / 150.0
 	}
 	return multiplier, wpm
 }
@@ -759,45 +979,65 @@ func (p *Proxy) HandleNarration(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 2. Fallback to macOS `say` synthesizing AAC (.m4a) cleanly when upstream narration service is unavailable locally.
-	if _, err := exec.LookPath("say"); err == nil {
-		tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("mgy-narr-%d.m4a", time.Now().UnixNano()))
-		defer os.Remove(tmpFile)
-		sayCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-		sayArgs := []string{"-o", tmpFile, "--data-format=aac"}
-		if voice != "" {
-			sayArgs = append(sayArgs, "-v", voice)
-		}
-		if wpm > 0 {
-			sayArgs = append(sayArgs, "-r", strconv.Itoa(wpm))
-		}
-		sayArgs = append(sayArgs, "--", text)
-		cmd := exec.CommandContext(sayCtx, "say", sayArgs...)
-		runErr := cmd.Run()
-		cancel()
-		if runErr != nil && (voice != "" || wpm > 0) {
-			// Retry without voice or rate flag in case the specified voice/rate is unavailable
-			retryCtx, retryCancel := context.WithTimeout(r.Context(), 20*time.Second)
-			retryCmd := exec.CommandContext(retryCtx, "say", "-o", tmpFile, "--data-format=aac", "--", text)
-			runErr = retryCmd.Run()
-			retryCancel()
-			if runErr == nil {
-				voice = ""
-				multiplier = 1.0
-			}
-		}
-		if runErr == nil {
-			if data, readErr := os.ReadFile(tmpFile); readErr == nil && len(data) > 0 {
-				w.Header().Set("Content-Type", "audio/mp4")
-				w.Header().Set("X-Narration-Source", "macos-say")
-				if voice != "" {
-					w.Header().Set("X-Narration-Voice", voice)
-				}
-				if multiplier > 0 {
-					w.Header().Set("X-Narration-Rate", fmt.Sprintf("%.2f", multiplier))
-				}
-				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write(data)
+	// Guard strictly on runtime.GOOS == "darwin" and feed text via stdin (`-f -`) so narration text never appears in argv/ps.
+	if runtime.GOOS == "darwin" {
+		if _, err := exec.LookPath("say"); err == nil {
+			select {
+			case narrationSaySem <- struct{}{}:
+				defer func() { <-narrationSaySem }()
+			case <-r.Context().Done():
+				writeRPCError(w, http.StatusRequestTimeout, "语音播报请求已取消")
 				return
+			}
+			narrDir := filepath.Join(config.GetDataDir(), "cache", "narration")
+			if dirErr := ensurePrivateCacheDir(narrDir); dirErr == nil {
+				if f, tmpErr := os.CreateTemp(narrDir, "mgy-narr-*.m4a"); tmpErr == nil {
+					tmpFile := f.Name()
+					_ = f.Chmod(0o600)
+					_ = f.Close()
+					defer os.Remove(tmpFile)
+					sayCtx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+					sayArgs := []string{"-o", tmpFile, "--data-format=aac"}
+					if voice != "" {
+						sayArgs = append(sayArgs, "-v", voice)
+					}
+					if wpm > 0 {
+						sayArgs = append(sayArgs, "-r", strconv.Itoa(wpm))
+					}
+					sayArgs = append(sayArgs, "-f", "-")
+					cmd := exec.CommandContext(sayCtx, "say", sayArgs...)
+					cmd.Stdin = strings.NewReader(text)
+					runErr := cmd.Run()
+					cancel()
+					if runErr != nil && (voice != "" || wpm > 0) {
+						// Retry without voice or rate flag in case the specified voice/rate is unavailable
+						retryCtx, retryCancel := context.WithTimeout(r.Context(), 20*time.Second)
+						retryCmd := exec.CommandContext(retryCtx, "say", "-o", tmpFile, "--data-format=aac", "-f", "-")
+						retryCmd.Stdin = strings.NewReader(text)
+						runErr = retryCmd.Run()
+						retryCancel()
+						if runErr == nil {
+							voice = ""
+							multiplier = 1.0
+						}
+					}
+					_ = os.Chmod(tmpFile, 0o600)
+					if runErr == nil {
+						if data, readErr := readRegularFileLimitedNoFollowWithValidator(tmpFile, maxLocalNarrationAudioBytes, func(string) bool { return true }); readErr == nil && len(data) > 0 {
+							w.Header().Set("Content-Type", "audio/mp4")
+							w.Header().Set("X-Narration-Source", "macos-say")
+							if voice != "" {
+								w.Header().Set("X-Narration-Voice", voice)
+							}
+							if multiplier > 0 {
+								w.Header().Set("X-Narration-Rate", fmt.Sprintf("%.2f", multiplier))
+							}
+							w.WriteHeader(http.StatusOK)
+							_, _ = w.Write(data)
+							return
+						}
+					}
+				}
 			}
 		}
 	}
@@ -837,6 +1077,7 @@ func (p *Proxy) tryUpstreamNarration(parent context.Context, text string) ([]byt
 	}
 	defer resp.Body.Close()
 
+	const maxUpstreamNarrationBytes = 16 << 20 // 16 MiB cap against runaway narration audio streams
 	var audioBuf bytes.Buffer
 	var mimeType string
 	var sessionID string
@@ -869,7 +1110,13 @@ func (p *Proxy) tryUpstreamNarration(parent context.Context, text string) ([]byt
 				mimeType = mt
 			}
 			if b64, ok := audioChunk["data"].(string); ok && b64 != "" {
+				if base64.StdEncoding.DecodedLen(len(b64)) > maxUpstreamNarrationBytes-audioBuf.Len() {
+					return nil, ""
+				}
 				if raw, decErr := base64.StdEncoding.DecodeString(b64); decErr == nil {
+					if audioBuf.Len()+len(raw) > maxUpstreamNarrationBytes {
+						return nil, ""
+					}
 					audioBuf.Write(raw)
 				}
 			}

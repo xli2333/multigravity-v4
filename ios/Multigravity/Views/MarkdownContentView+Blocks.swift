@@ -4,7 +4,7 @@ extension MarkdownContentView {
     // MARK: - Subviews
     
     @ViewBuilder
-    func headingView(level: Int, text: String) -> some View {
+    func headingView(level: Int, text: String, bodyScale: CGFloat? = nil, isStreaming: Bool = false) -> some View {
         let baseSize: CGFloat = {
             switch level {
             case 1: return 20
@@ -14,17 +14,19 @@ extension MarkdownContentView {
             default: return 14
             }
         }()
-        let size = baseSize * (isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale)
+        let resolvedScale = bodyScale ?? ((isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale) * markdownFontScaleMultiplier)
+        let size = baseSize * resolvedScale
         
-        Self.renderRichText(text, size: size, weight: .bold)
+        MathAwareInlineTextView(text: text, size: size, weight: .bold, colorScheme: colorScheme, isStreaming: isStreaming)
             .font(.system(size: size, weight: .bold))
             .foregroundColor(.primary)
+            .fixedSize(horizontal: false, vertical: true)
             .padding(.top, level <= 2 ? 6 : 2)
             .padding(.bottom, 2)
     }
     
     @ViewBuilder
-    func codeBlockView(lang: String, code: String) -> some View {
+    func codeBlockView(lang: String, code: String, codeScale: CGFloat? = nil, isStreaming: Bool = false) -> some View {
         let info = FileIconResolver.resolve(for: lang)
         let sharePreset: ThemePreset? = {
             if let themeID = shareCardThemeID, !themeID.isEmpty {
@@ -42,7 +44,7 @@ extension MarkdownContentView {
         let cardBorder = sharePreset.map { $0.isDefaultStyle ? Color.secondary.opacity(0.2) : $0.border }
             ?? Color.secondary.opacity(0.2)
         
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             // Header bar
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
@@ -77,21 +79,23 @@ extension MarkdownContentView {
             
             Divider()
             
-            // Code text
-            let codeScale = isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.codeScale
-            let highlighted = CodeSyntaxHighlighter.highlight(
+            // Code text — slice tall code blocks (>36 lines) into 30-line AttributedString chunks
+            // so CoreAnimation never allocates monolithic >40MB @3x backing surfaces for huge code blocks.
+            // Highlight large uncached blocks off the main thread (aligned with Android ASYNC_HIGHLIGHT_CHAR_THRESHOLD).
+            let resolvedCodeScale = codeScale ?? ((isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.codeScale) * markdownFontScaleMultiplier)
+            let codeFg = sharePreset.flatMap { $0.isDefaultStyle ? nil : $0.fg } ?? .primary
+            AsyncHighlightedCodeBodyView(
                 code: code,
                 language: lang,
                 isDark: sharePreset?.isDark ?? (colorScheme == .dark),
                 useNord: sharePreset?.id == "nord",
-                themeID: sharePreset?.storageKey
+                themeID: sharePreset?.storageKey,
+                isStreaming: isStreaming,
+                isShareExport: isShareExport,
+                codeScale: resolvedCodeScale,
+                codeFg: codeFg
             )
-            ExportAwareHorizontalScroll {
-                Text(highlighted)
-                    .font(.system(size: 12.5 * codeScale, design: .monospaced))
-                    .foregroundColor(sharePreset.flatMap { $0.isDefaultStyle ? nil : $0.fg } ?? .primary)
-                    .padding(10)
-            }
+            .environment(\.layoutDirection, .leftToRight)
             .fixedSize(horizontal: false, vertical: true)
         }
         .background(cardBg)
@@ -103,17 +107,19 @@ extension MarkdownContentView {
     }
     
     @ViewBuilder
-    func tableView(headers: [String], rows: [[String]], alignments: [TableColumnAlignment] = []) -> some View {
+    func tableView(headers: [String], rows: [[String]], alignments: [TableColumnAlignment] = [], bodyScale: CGFloat? = nil, isStreaming: Bool = false) -> some View {
         let columnCount = max(headers.count, rows.map(\.count).max() ?? 0)
+        let bodyScale = bodyScale ?? ((isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale) * markdownFontScaleMultiplier)
+        let cellFontSize = 13 * bodyScale
         
         if columnCount > 0 {
-            MarkdownAutoTable(columnCount: columnCount, hasHeader: !headers.isEmpty) {
+            MarkdownAutoTable(columnCount: columnCount, hasHeader: !headers.isEmpty, isStreaming: isStreaming) {
                 // Header row
                 if !headers.isEmpty {
                     ForEach(0..<columnCount, id: \.self) { colIdx in
                         let colAlignment = colIdx < alignments.count ? alignments[colIdx] : .leading
-                        Self.renderRichText(colIdx < headers.count ? headers[colIdx] : "", size: 13, weight: .bold)
-                            .font(.system(size: 13, weight: .bold))
+                        MathAwareInlineTextView(text: colIdx < headers.count ? headers[colIdx] : "", size: cellFontSize, weight: .bold, colorScheme: colorScheme, isStreaming: isStreaming && rows.isEmpty)
+                            .font(.system(size: cellFontSize, weight: .bold))
                             .foregroundColor(.primary)
                             .multilineTextAlignment(colAlignment.textAlignment)
                             .padding(.horizontal, 12)
@@ -133,13 +139,14 @@ extension MarkdownContentView {
                 
                 // Data rows
                 ForEach(Array(rows.enumerated()), id: \.offset) { rowIdx, row in
+                    let isTailRow = isStreaming && rowIdx == rows.count - 1
                     ForEach(0..<columnCount, id: \.self) { colIdx in
                         let colAlignment = colIdx < alignments.count ? alignments[colIdx] : .leading
-                        Self.renderRichText(colIdx < row.count ? row[colIdx] : "", size: 13)
-                            .font(.system(size: 13))
+                        MathAwareInlineTextView(text: colIdx < row.count ? row[colIdx] : "", size: cellFontSize, colorScheme: colorScheme, isStreaming: isTailRow)
+                            .font(.system(size: cellFontSize))
                             .foregroundColor(.primary.opacity(0.9))
                             .multilineTextAlignment(colAlignment.textAlignment)
-                            .lineSpacing(2.5)
+                            .lineSpacing(2.5 * bodyScale)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: colAlignment.swiftUIAlignment)
@@ -172,27 +179,76 @@ extension MarkdownContentView {
         return (nil, false, raw)
     }
     
+    fileprivate static func splitCodeAttributedByLines(
+        _ attributed: AttributedString,
+        maxLinesPerChunk: Int,
+        minLinesToSplit: Int
+    ) -> [AttributedString] {
+        let chars = attributed.characters
+        var newlineIndices: [AttributedString.Index] = []
+        var idx = chars.startIndex
+        while idx < chars.endIndex {
+            if chars[idx] == "\n" {
+                newlineIndices.append(idx)
+            }
+            idx = chars.index(after: idx)
+        }
+        guard newlineIndices.count + 1 > minLinesToSplit, maxLinesPerChunk > 0 else {
+            return [attributed]
+        }
+        var chunks: [AttributedString] = []
+        chunks.reserveCapacity((newlineIndices.count / maxLinesPerChunk) + 1)
+        var chunkStart = chars.startIndex
+        var nlIdx = maxLinesPerChunk - 1
+        while nlIdx < newlineIndices.count {
+            let cutNewline = newlineIndices[nlIdx]
+            chunks.append(AttributedString(attributed[chunkStart..<cutNewline]))
+            chunkStart = chars.index(after: cutNewline)
+            nlIdx += maxLinesPerChunk
+        }
+        if chunkStart < chars.endIndex {
+            chunks.append(AttributedString(attributed[chunkStart..<chars.endIndex]))
+        }
+        return chunks.isEmpty ? [attributed] : chunks
+    }
+
     @ViewBuilder
-    func listView(items: [String]) -> some View {
-        let bodyScale = isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale
+    func listView(items: [String], indents: [Int] = [], bodyScale: CGFloat? = nil, isStreaming: Bool = false) -> some View {
+        let bodyScale = bodyScale ?? ((isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale) * markdownFontScaleMultiplier)
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+            ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
+                let level = idx < indents.count ? max(0, min(indents[idx], 4)) : 0
                 let parsed = Self.parseTaskListItem(item)
+                let bulletGlyph: String = {
+                    if let marker = parsed.marker { return marker }
+                    switch level {
+                    case 0: return "•"
+                    case 1: return "◦"
+                    default: return "▪"
+                    }
+                }()
                 HStack(alignment: .top, spacing: 6) {
-                    Text(parsed.marker ?? "•")
-                        .font(.system(size: (parsed.marker != nil ? 14.5 : 14) * bodyScale, weight: .bold))
+                    Text(bulletGlyph)
+                        .font(.system(size: (parsed.marker != nil ? 14.5 : (level >= 2 ? 11.5 : 14)) * bodyScale, weight: .bold))
                         .foregroundColor(parsed.isChecked ? .blue : .secondary)
-                        .padding(.top, 2)
-                    paragraphView(text: parsed.content, size: 15 * bodyScale)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, level >= 2 && parsed.marker == nil ? 3.5 : 2)
+                    EquatableMarkdownParagraphView(
+                        text: parsed.content,
+                        size: 15 * bodyScale,
+                        colorScheme: colorScheme,
+                        isStreaming: isStreaming && idx == items.count - 1
+                    )
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .padding(.leading, CGFloat(level) * 14 * bodyScale)
             }
         }
     }
     
     @ViewBuilder
-    func orderedListView(startIndex: Int, items: [String]) -> some View {
-        let bodyScale = isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale
+    func orderedListView(startIndex: Int, items: [String], bodyScale: CGFloat? = nil, isStreaming: Bool = false) -> some View {
+        let bodyScale = bodyScale ?? ((isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale) * markdownFontScaleMultiplier)
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                 let parsed = Self.parseTaskListItem(item)
@@ -202,15 +258,21 @@ extension MarkdownContentView {
                         .font(.system(size: 13.5 * bodyScale, weight: .semibold, design: .monospaced))
                         .foregroundColor(.secondary)
                         .padding(.top, 2)
-                    paragraphView(text: displayContent, size: 15 * bodyScale)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    EquatableMarkdownParagraphView(
+                        text: displayContent,
+                        size: 15 * bodyScale,
+                        colorScheme: colorScheme,
+                        isStreaming: isStreaming && idx == items.count - 1
+                    )
+                    .equatable()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
     }
     
     @ViewBuilder
-    func alertView(type: MarkdownAlertType, content: String) -> some View {
+    func alertView(type: MarkdownAlertType, content: String, isStreaming: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: type.systemImage)
@@ -221,8 +283,9 @@ extension MarkdownContentView {
             .foregroundColor(type.accentColor)
             
             if !content.isEmpty {
-                MarkdownContentView(content: content, onImageTap: onImageTap)
+                MarkdownContentView(content: content, isStreaming: isStreaming, onImageTap: onImageTap)
                     .environment(\.markdownAvailableWidth, markdownAvailableWidth.map { max($0 - 22, 160) })
+                    .environment(\.markdownAllowLazyBlockStack, false)
             }
         }
         .padding(.leading, 12)
@@ -239,11 +302,12 @@ extension MarkdownContentView {
     }
     
     @ViewBuilder
-    func blockquoteView(content: String) -> some View {
+    func blockquoteView(content: String, isStreaming: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             if !content.isEmpty {
-                MarkdownContentView(content: content, onImageTap: onImageTap)
+                MarkdownContentView(content: content, isStreaming: isStreaming, onImageTap: onImageTap)
                     .environment(\.markdownAvailableWidth, markdownAvailableWidth.map { max($0 - 22, 160) })
+                    .environment(\.markdownAllowLazyBlockStack, false)
             }
         }
         .padding(.leading, 12)
@@ -260,6 +324,31 @@ extension MarkdownContentView {
     }
 }
 
+/// 流式表格列宽单调锁：在表格逐行流式增长时记录各列已达到的最小稳定宽度，
+/// 防止新增一行超宽数据触发全表列宽回缩，导致上方已吐出的表头与旧行反复重新换行跳动。
+private final class StreamingTableWidthLock {
+    var lockedWidths: [CGFloat] = []
+
+    func apply(computed: [CGFloat], isStreaming: Bool) -> [CGFloat] {
+        guard isStreaming else {
+            lockedWidths.removeAll(keepingCapacity: true)
+            return computed
+        }
+        if lockedWidths.count != computed.count {
+            lockedWidths = computed
+            return computed
+        }
+        var merged = computed
+        for i in 0..<computed.count {
+            if lockedWidths[i] > merged[i] {
+                merged[i] = lockedWidths[i]
+            } else {
+                lockedWidths[i] = merged[i]
+            }
+        }
+        return merged
+    }
+}
 
 /// 表格：按内容自适应列宽并支持横向滚动，不强行压缩列宽。
 /// 短列保持单行完整显示；长文本列按舒适阅读宽度自动换行，总宽超出容器时交由外层横向滚动。
@@ -269,8 +358,10 @@ struct MarkdownAutoTable<Content: View>: View {
     @Environment(\.markdownAvailableWidth) private var envAvailableWidth
     let columnCount: Int
     let hasHeader: Bool
+    var isStreaming: Bool = false
     @ViewBuilder let content: () -> Content
     @State private var measuredWidth: CGFloat = 0
+    @State private var widthLock = StreamingTableWidthLock()
 
     private var effectiveWidth: CGFloat {
         measuredWidth > 0 ? measuredWidth : (envAvailableWidth ?? 0)
@@ -282,7 +373,9 @@ struct MarkdownAutoTable<Content: View>: View {
                 columnCount: columnCount,
                 hasHeader: hasHeader,
                 availableWidth: effectiveWidth,
-                isShareExport: isShareExport
+                isShareExport: isShareExport,
+                isStreaming: isStreaming,
+                widthLock: widthLock
             ) {
                 content()
             }
@@ -294,12 +387,19 @@ struct MarkdownAutoTable<Content: View>: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
+            proxy.size.width.rounded()
         } action: { newWidth in
             guard newWidth > 0 else { return }
             let current = measuredWidth > 0 ? measuredWidth : (envAvailableWidth ?? 0)
-            if abs(current - newWidth) > 1.5 {
-                measuredWidth = newWidth
+            let hasEnvWidth = (envAvailableWidth ?? 0) > 0
+            let threshold: CGFloat = isStreaming ? 8.0 : (hasEnvWidth ? 4.0 : 1.5)
+            if abs(current - newWidth) > threshold {
+                DispatchQueue.main.async {
+                    let liveCurrent = measuredWidth > 0 ? measuredWidth : (envAvailableWidth ?? 0)
+                    if abs(liveCurrent - newWidth) > threshold {
+                        measuredWidth = newWidth
+                    }
+                }
             }
         }
     }
@@ -310,6 +410,8 @@ private struct AutoTableLayout: Layout {
     let hasHeader: Bool
     let availableWidth: CGFloat
     let isShareExport: Bool
+    let isStreaming: Bool
+    let widthLock: StreamingTableWidthLock
 
     private func defaultCap(for column: Int, limit: CGFloat) -> CGFloat {
         switch columnCount {
@@ -326,18 +428,46 @@ private struct AutoTableLayout: Layout {
         var maxW = [CGFloat](repeating: 44, count: columnCount)
         var headerW = [CGFloat](repeating: 0, count: columnCount)
 
-        for (i, v) in subviews.enumerated() {
-            let c = i % columnCount
-            let singleW = ceil(v.sizeThatFits(.unspecified).width)
-            maxW[c] = max(maxW[c], singleW)
-            if hasHeader && i < columnCount {
-                headerW[c] = singleW
+        let totalRows = (subviews.count + columnCount - 1) / columnCount
+        let shouldSampleRows = !isShareExport && totalRows > 24
+        if shouldSampleRows {
+            // Sample header + first 16 data rows + last 8 rows to avoid O(totalCells) unbounded
+            // single-line intrinsic scans on massive 80+ row tables during first-frame layout.
+            let headRowLimit = min(totalRows, hasHeader ? 17 : 16)
+            let tailRowStart = max(headRowLimit, totalRows - 8)
+            for r in 0..<headRowLimit {
+                for c in 0..<columnCount {
+                    let i = r * columnCount + c
+                    guard i < subviews.count else { break }
+                    let singleW = ceil(subviews[i].sizeThatFits(.unspecified).width)
+                    maxW[c] = max(maxW[c], singleW)
+                    if hasHeader && i < columnCount {
+                        headerW[c] = singleW
+                    }
+                }
+            }
+            for r in tailRowStart..<totalRows {
+                for c in 0..<columnCount {
+                    let i = r * columnCount + c
+                    guard i < subviews.count else { break }
+                    let singleW = ceil(subviews[i].sizeThatFits(.unspecified).width)
+                    maxW[c] = max(maxW[c], singleW)
+                }
+            }
+        } else {
+            for (i, v) in subviews.enumerated() {
+                let c = i % columnCount
+                let singleW = ceil(v.sizeThatFits(.unspecified).width)
+                maxW[c] = max(maxW[c], singleW)
+                if hasHeader && i < columnCount {
+                    headerW[c] = singleW
+                }
             }
         }
 
         let sumMax = maxW.reduce(0, +)
         if limit > 0 && sumMax <= limit {
-            return maxW
+            return widthLock.apply(computed: maxW, isStreaming: isStreaming)
         }
 
         var widths = (0..<columnCount).map { c -> CGFloat in
@@ -368,7 +498,7 @@ private struct AutoTableLayout: Layout {
             }
         }
 
-        return widths
+        return widthLock.apply(computed: widths, isStreaming: isStreaming)
     }
 
     private func containerLimit(for proposal: ProposedViewSize) -> CGFloat {
@@ -381,7 +511,7 @@ private struct AutoTableLayout: Layout {
         if let w = proposal.width, w.isFinite, w > 0 {
             return w
         }
-        return max(UIScreen.main.bounds.width - 32, 280)
+        return 320
     }
 
     private func rowHeights(_ subviews: Subviews, widths: [CGFloat]) -> [CGFloat] {
@@ -395,16 +525,53 @@ private struct AutoTableLayout: Layout {
         }
     }
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard columnCount > 0, !subviews.isEmpty else { return .zero }
-        let widths = columnWidths(subviews, limit: containerLimit(for: proposal))
-        return CGSize(width: widths.reduce(0, +), height: rowHeights(subviews, widths: widths).reduce(0, +))
+    struct Cache {
+        var limit: CGFloat = -1
+        var widths: [CGFloat] = []
+        var heights: [CGFloat] = []
+        var totalSize: CGSize = .zero
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        guard columnCount > 0, !subviews.isEmpty else { return }
-        let widths = columnWidths(subviews, limit: containerLimit(for: proposal))
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.limit = -1
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard columnCount > 0, !subviews.isEmpty else { return .zero }
+        let limit = containerLimit(for: proposal)
+        if abs(cache.limit - limit) < 0.5 && cache.widths.count == columnCount && !cache.heights.isEmpty {
+            return cache.totalSize
+        }
+        let widths = columnWidths(subviews, limit: limit)
         let heights = rowHeights(subviews, widths: widths)
+        let totalSize = CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+        cache.limit = limit
+        cache.widths = widths
+        cache.heights = heights
+        cache.totalSize = totalSize
+        return totalSize
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard columnCount > 0, !subviews.isEmpty else { return }
+        let limit = containerLimit(for: proposal)
+        let widths: [CGFloat]
+        let heights: [CGFloat]
+        if abs(cache.limit - limit) < 0.5 && cache.widths.count == columnCount && !cache.heights.isEmpty {
+            widths = cache.widths
+            heights = cache.heights
+        } else {
+            widths = columnWidths(subviews, limit: limit)
+            heights = rowHeights(subviews, widths: widths)
+            cache.limit = limit
+            cache.widths = widths
+            cache.heights = heights
+            cache.totalSize = CGSize(width: widths.reduce(0, +), height: heights.reduce(0, +))
+        }
         var y = bounds.minY
         for (r, h) in heights.enumerated() {
             var x = bounds.minX
@@ -417,6 +584,99 @@ private struct AutoTableLayout: Layout {
                 x += widths[c]
             }
             y += h
+        }
+    }
+}
+
+private struct AsyncHighlightedCodeBodyView: View {
+    let code: String
+    let language: String
+    let isDark: Bool
+    let useNord: Bool
+    let themeID: String?
+    let isStreaming: Bool
+    let isShareExport: Bool
+    let codeScale: CGFloat
+    let codeFg: Color
+
+    @State private var asyncHighlighted: AttributedString? = nil
+    @State private var asyncHighlightKey: String = ""
+
+    private var highlightIdentity: String {
+        "\(language)|\(isDark ? 1 : 0)|\(useNord ? 1 : 0)|\(themeID ?? "")|\(code.utf16.count)|\(code.hashValue)"
+    }
+
+    private var synchronousOrCachedAttributed: AttributedString? {
+        if let cached = CodeSyntaxHighlighter.cachedHighlight(
+            code: code,
+            language: language,
+            isDark: isDark,
+            useNord: useNord,
+            themeID: themeID,
+            isStreaming: isStreaming
+        ) {
+            return cached
+        }
+        if isShareExport || isStreaming || code.utf16.count < CodeSyntaxHighlighter.asyncHighlightUTF16Threshold {
+            return CodeSyntaxHighlighter.highlight(
+                code: code,
+                language: language,
+                isDark: isDark,
+                useNord: useNord,
+                themeID: themeID,
+                isStreaming: isStreaming
+            )
+        }
+        return nil
+    }
+
+    var body: some View {
+        let syncAttr = synchronousOrCachedAttributed
+        let key = highlightIdentity
+        let displayed: AttributedString = syncAttr
+            ?? (asyncHighlightKey == key ? asyncHighlighted : nil)
+            ?? AttributedString(code)
+        let chunks: [AttributedString] = isShareExport
+            ? [displayed]
+            : MarkdownContentView.splitCodeAttributedByLines(displayed, maxLinesPerChunk: 30, minLinesToSplit: 36)
+
+        ExportAwareHorizontalScroll {
+            if chunks.count <= 1 {
+                Text(displayed)
+                    .font(.system(size: 12.5 * codeScale, design: .monospaced))
+                    .foregroundColor(codeFg)
+                    .padding(10)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { _, chunk in
+                        Text(chunk)
+                            .font(.system(size: 12.5 * codeScale, design: .monospaced))
+                            .foregroundColor(codeFg)
+                    }
+                }
+                .padding(10)
+            }
+        }
+        .task(id: syncAttr == nil ? key : "") {
+            guard syncAttr == nil else { return }
+            let src = code
+            let lang = language
+            let dark = isDark
+            let nord = useNord
+            let tid = themeID
+            let result = await Task.detached(priority: .userInitiated) {
+                CodeSyntaxHighlighter.highlight(
+                    code: src,
+                    language: lang,
+                    isDark: dark,
+                    useNord: nord,
+                    themeID: tid,
+                    isStreaming: false
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            asyncHighlightKey = key
+            asyncHighlighted = result
         }
     }
 }

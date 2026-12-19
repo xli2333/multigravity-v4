@@ -983,6 +983,7 @@ public enum FileIconResolver {
         "test.ts": "file_icon_ts_test",
         "test.tsx": "file_icon_react_test",
         "tex": "file_icon_tex",
+        "latex": "file_icon_tex",
         "tf": "file_icon_terraform",
         "tf.json": "file_icon_terraform",
         "tfstate": "file_icon_terraform",
@@ -1162,19 +1163,36 @@ public enum FileIconResolver {
         return regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "$1")
     }
 
-    private static let imageExtensionsSet: Set<String> = [
+    private nonisolated static let imageExtensionsSet: Set<String> = [
         "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "svg", "ico", "tiff", "tif"
     ]
 
     /// Checks whether a given path, URL or filename represents an image format.
-    public static func isImage(for pathOrName: String) -> Bool {
-        var str = pathOrName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !str.isEmpty else { return false }
-        str = str.trimmingCharacters(in: CharacterSet(charactersIn: "`'\""))
+    /// Also inspects the `uri` query parameter for gateway `/api/v1/files/raw?uri=...` URLs.
+    public nonisolated static func isImage(for pathOrName: String) -> Bool {
+        let trimmed = pathOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "`'\""))
+        guard !trimmed.isEmpty else { return false }
+
+        var str = trimmed
         if let hashIdx = str.firstIndex(of: "#") { str = String(str[..<hashIdx]) }
         if let queryIdx = str.firstIndex(of: "?") { str = String(str[..<queryIdx]) }
         let ext = (str as NSString).pathExtension.lowercased()
-        return imageExtensionsSet.contains(ext)
+        if imageExtensionsSet.contains(ext) {
+            return true
+        }
+
+        // Gateway-resolved URLs carry the target file path inside `?uri=...`
+        if let comps = URLComponents(string: trimmed),
+           let uriVal = comps.queryItems?.first(where: { $0.name == "uri" })?.value,
+           !uriVal.isEmpty {
+            var inner = uriVal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let hashIdx = inner.firstIndex(of: "#") { inner = String(inner[..<hashIdx]) }
+            if let queryIdx = inner.firstIndex(of: "?") { inner = String(inner[..<queryIdx]) }
+            let innerExt = (inner as NSString).pathExtension.lowercased()
+            return imageExtensionsSet.contains(innerExt)
+        }
+        return false
     }
 
     private static func hexColor(_ hex: UInt32) -> Color {
@@ -1595,6 +1613,9 @@ public enum FileIconResolver {
         "markdown": FileTypeInfo(displayName: "Markdown", color: hexColor(0x4A90E2)),
         "tex": FileTypeInfo(displayName: "LaTeX", color: hexColor(0x3D6117)),
         "latex": FileTypeInfo(displayName: "LaTeX", color: hexColor(0x3D6117)),
+        "tex-raw": FileTypeInfo(displayName: "LaTeX", color: hexColor(0x3D6117)),
+        "math": FileTypeInfo(displayName: "Math", color: hexColor(0x3D6117)),
+        "katex": FileTypeInfo(displayName: "KaTeX", color: hexColor(0x3D6117)),
         "bib": FileTypeInfo(displayName: "BibTeX", color: hexColor(0x795548)),
         "bibtex": FileTypeInfo(displayName: "BibTeX", color: hexColor(0x795548)),
         "typ": FileTypeInfo(displayName: "Typst", color: hexColor(0x239DAD)),

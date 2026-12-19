@@ -81,13 +81,14 @@ public struct TokenHistoryShareCardView: View {
     }
 
     private var secondaryRatioAccent: Color {
-        (resolvedSkin.isDefaultStyle ? Color.purple : Color(uiColor: resolvedSkin.syntax.keyword)).opacity(0.6)
+        (resolvedSkin.isDefaultStyle ? Color.teal : Color(uiColor: resolvedSkin.syntax.keyword)).opacity(0.6)
     }
 
     public var body: some View {
         VStack(spacing: 14) {
             header
             kpiGrid
+            bookEquivalentBanner
             sourceRatioBar
             chartCard
             if let record = selectedRecord {
@@ -146,14 +147,18 @@ public struct TokenHistoryShareCardView: View {
     // MARK: - KPI Grid
     private var kpiGrid: some View {
         let s = history.summary
+        let costDisplay = DisplayCurrencyFormatter.summaryDisplay(
+            history: history,
+            preference: AppSettings.shared.displayCurrency
+        )
         return LazyVGrid(
             columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)],
             spacing: 8
         ) {
-            kpiCell(title: String(localized: "今日消耗"), value: AccountQuotaSheet.formatTokensCompact(s.todayTokens), sub: String(localized: "\(s.activeDays) 活跃日"))
-            kpiCell(title: String(localized: "近 7 日"), value: AccountQuotaSheet.formatTokensCompact(s.last7dTokens), sub: String(localized: "\(s.totalSteps) 轮采样"))
+            kpiCell(title: String(localized: "今日消耗"), value: AccountQuotaSheet.formatTokensCompact(s.todayTokens), sub: String(localized: "\(s.activeDays) 活跃日", locale: AppUILanguage.westernDigitLocale))
+            kpiCell(title: String(localized: "近 7 日"), value: AccountQuotaSheet.formatTokensCompact(s.last7dTokens), sub: String(localized: "\(s.totalSteps) 轮采样", locale: AppUILanguage.westernDigitLocale))
             kpiCell(title: String(localized: "累计总 Token"), value: AccountQuotaSheet.formatTokensCompact(s.totalTokens), sub: "IDE \(AccountQuotaSheet.formatTokensCompact(s.desktopTokens)) · CLI \(AccountQuotaSheet.formatTokensCompact(s.cliTokens))")
-            kpiCell(title: String(localized: "API 折算"), value: String(format: "$%.2f", s.estimatedCostUsd), sub: String(format: "≈ ¥%.1f", s.estimatedCostCny))
+            kpiCell(title: String(localized: "API 折算"), value: costDisplay.primaryText, sub: costDisplay.secondaryText)
         }
     }
 
@@ -178,6 +183,39 @@ public struct TokenHistoryShareCardView: View {
         .background(cardBackground)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(cardBorderColor, lineWidth: 0.8))
+    }
+
+    // MARK: - Book Equivalent Banner
+    @ViewBuilder
+    private var bookEquivalentBanner: some View {
+        if let eq = TokenBookEquivalent.resolve(from: history) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(accentBlue.opacity(0.14))
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "books.vertical.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(accentBlue)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(eq.sentence)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(primaryTextColor)
+                        .lineLimit(2)
+                    Text(eq.authorOrigin)
+                        .font(.system(size: 10))
+                        .foregroundColor(secondaryTextColor)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(accentBlue.opacity(0.25), lineWidth: 0.8))
+        }
     }
 
     // MARK: - Source Ratio Bar
@@ -267,19 +305,27 @@ public struct TokenHistoryShareCardView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundColor(primaryTextColor)
                 Spacer()
-                Text("\(AccountQuotaSheet.formatTokensCompact(record.total)) · $\(String(format: "%.3f", record.costUsd))")
+                let activeCode = DisplayCurrencyFormatter.effectivePrimaryCode(preference: AppSettings.shared.displayCurrency)
+                let dayCost = DisplayCurrencyFormatter.format(
+                    usdAmount: record.costUsd,
+                    code: activeCode,
+                    fxRates: history.fxRates,
+                    summary: history.summary,
+                    fine: true
+                )
+                Text("\(AccountQuotaSheet.formatTokensCompact(record.total)) · \(dayCost.text)")
                     .font(.system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundColor(accentBlue)
             }
             Divider().overlay(cardBorderColor)
             HStack {
-                inspectorCell("Input", AccountQuotaSheet.formatTokensCompact(record.input))
+                inspectorCell(String(localized: "Input"), AccountQuotaSheet.formatTokensCompact(record.input))
                 Spacer()
-                inspectorCell("Cache Hit", AccountQuotaSheet.formatTokensCompact(record.cacheRead))
+                inspectorCell(String(localized: "Cache Hit"), AccountQuotaSheet.formatTokensCompact(record.cacheRead))
                 Spacer()
-                inspectorCell("Output", AccountQuotaSheet.formatTokensCompact(record.output))
+                inspectorCell(String(localized: "Output"), AccountQuotaSheet.formatTokensCompact(record.output))
                 Spacer()
-                inspectorCell("Thinking", AccountQuotaSheet.formatTokensCompact(record.thinking))
+                inspectorCell(String(localized: "Thinking"), AccountQuotaSheet.formatTokensCompact(record.thinking))
             }
             if !allDayModels.isEmpty {
                 Divider().overlay(cardBorderColor)
@@ -321,10 +367,18 @@ public struct TokenHistoryShareCardView: View {
             Text("由 Multigravity 自动统计生成 · 跨端协同 AI 控制台")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundColor(secondaryTextColor.opacity(0.85))
-            if history.updatedAt > 0 {
-                Text("本地数据扫描于 \(Self.scanTimeFormatter.string(from: history.updatedAtDate))")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(secondaryTextColor.opacity(0.6))
+            HStack(spacing: 6) {
+                Text("multigravity.app")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(secondaryTextColor.opacity(0.75))
+                if history.updatedAt > 0 {
+                    Text("·")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(secondaryTextColor.opacity(0.5))
+                    Text("本地数据扫描于 \(Self.scanTimeFormatter.string(from: history.updatedAtDate))")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(secondaryTextColor.opacity(0.6))
+                }
             }
         }
         .padding(.horizontal, 4)
@@ -334,7 +388,13 @@ public struct TokenHistoryShareCardView: View {
     /// 离屏渲染长图（含 8192px 像素高度上限保护，避免模型明细过多时内存峰值过高）
     @MainActor
     public func renderImage(displayScale: CGFloat) -> UIImage? {
-        let renderer = ImageRenderer(content: self)
+        let isRTL = AppSettings.shared.isRTLLanguage
+        let rtlLocale = AppSettings.shared.rtlWesternDigitsLocale
+        let renderer = ImageRenderer(
+            content: self
+                .environment(\.layoutDirection, isRTL ? .rightToLeft : .leftToRight)
+                .applyingRTLWesternDigitsLocale(rtlLocale)
+        )
         renderer.isOpaque = true
         var scale = max(displayScale, 2.0)
         renderer.scale = scale
@@ -421,7 +481,7 @@ public struct TokenHistoryShareCardSheet: View {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                GlassEffectContainer(spacing: 12) {
+                GlassEffectContainerCompat(spacing: 12) {
                     HStack {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -440,7 +500,7 @@ public struct TokenHistoryShareCardSheet: View {
                             .frame(height: 44)
                         }
                         .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .mgyGlassCapsule()
 
                         Spacer()
                     }
@@ -454,7 +514,11 @@ public struct TokenHistoryShareCardSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         guard let image = renderedImage else { return }
-                        Task { await ImageActions.saveWithFeedback(image) }
+                        Task {
+                            if case .saved = await ImageActions.saveWithFeedback(image) {
+                                AppReviewManager.shared.recordHighValueDelight(.shareCardExported, deferUntilDismiss: true)
+                            }
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.down")
                     }
@@ -464,7 +528,11 @@ public struct TokenHistoryShareCardSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         guard let image = renderedImage else { return }
-                        ImageActions.share(image)
+                        ImageActions.share(image) { completed in
+                            if completed {
+                                AppReviewManager.shared.recordHighValueDelight(.shareCardExported, deferUntilDismiss: true)
+                            }
+                        }
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                     }

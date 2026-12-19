@@ -200,8 +200,8 @@ public enum ThemePresetCatalog {
 
     public static let defaultDark = ThemePreset(
         id: "default-dark",
-        name: "黑曜深色",
-        description: "claude cut 哑光黑曜石与高对比石墨卡片",
+        name: String(localized: "黑曜深色"),
+        description: String(localized: "claude cut 哑光黑曜石与高对比石墨卡片"),
         isDark: true,
         isDefaultStyle: true,
         bgHex: "#16161A",
@@ -234,8 +234,8 @@ public enum ThemePresetCatalog {
 
     public static let defaultLight = ThemePreset(
         id: "default-light",
-        name: "Antigravity 纯白",
-        description: "Antigravity 纯净白底与极细微描边卡片",
+        name: String(localized: "Antigravity 纯白"),
+        description: String(localized: "Antigravity 纯净白底与极细微描边卡片"),
         isDark: false,
         isDefaultStyle: true,
         bgHex: "#FFFFFF",
@@ -262,7 +262,7 @@ public enum ThemePresetCatalog {
         makePreset(
             id: "solarized-light",
             name: "Solarized Light",
-            description: "经典低眩光暖沙纸张",
+            description: String(localized: "经典低眩光暖沙纸张"),
             isDark: false,
             bgHex: "#FAF4E5",
             bgEndHex: "#F2E9D4",
@@ -284,7 +284,7 @@ public enum ThemePresetCatalog {
         makePreset(
             id: "nord",
             name: "Nord",
-            description: "极地冰蓝冷调暗色",
+            description: String(localized: "极地冰蓝冷调暗色"),
             isDark: true,
             bgHex: "#2E3440",
             bgEndHex: "#242933",
@@ -310,7 +310,7 @@ public enum ThemePresetCatalog {
         makePreset(
             id: "tokyo-night",
             name: "Tokyo Night",
-            description: "东京夜色深靛蓝与霓虹蓝",
+            description: String(localized: "东京夜色深靛蓝与霓虹蓝"),
             isDark: true,
             bgHex: "#1A1B26",
             bgEndHex: "#13141D",
@@ -332,7 +332,7 @@ public enum ThemePresetCatalog {
         makePreset(
             id: "catppuccin-dark",
             name: "Catppuccin",
-            description: "Macchiato 柔和粉紫暮色",
+            description: String(localized: "Macchiato 柔和粉紫暮色"),
             isDark: true,
             bgHex: "#24273A",
             bgEndHex: "#1B1E2E",
@@ -354,7 +354,7 @@ public enum ThemePresetCatalog {
         makePreset(
             id: "everforest-dark",
             name: "Everforest",
-            description: "松林暗绿与柔光暖字",
+            description: String(localized: "松林暗绿与柔光暖字"),
             isDark: true,
             bgHex: "#2D353B",
             bgEndHex: "#232A2E",

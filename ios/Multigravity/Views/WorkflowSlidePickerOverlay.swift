@@ -115,9 +115,10 @@ public final class WorkflowSlidePickerState {
             Layout.horizontalMargin,
             containerSize.width - size.width - Layout.horizontalMargin
         )
+        let rawMinX = AppSettings.shared.isRTLLanguage ? (anchorRect.maxX - size.width) : anchorRect.minX
         let minX = containerSize.width > 0
-            ? min(max(Layout.horizontalMargin, anchorRect.minX), maxLeftX)
-            : max(Layout.horizontalMargin, anchorRect.minX)
+            ? min(max(Layout.horizontalMargin, rawMinX), maxLeftX)
+            : max(Layout.horizontalMargin, rawMinX)
         let minY = max(Layout.topSafeMargin, anchorRect.minY - Layout.gapBetweenButtonAndMenu - size.height)
         return CGRect(x: minX, y: minY, width: size.width, height: size.height)
     }
@@ -163,7 +164,7 @@ public final class WorkflowSlidePickerState {
             if quickTemplates.indices.contains(idx) {
                 let chosen = quickTemplates[idx]
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                onSelectTemplate(chosen.templatePrompt)
+                onSelectTemplate(chosen.localizedTemplatePrompt)
                 dismiss()
                 return
             }
@@ -184,6 +185,7 @@ public final class WorkflowSlidePickerState {
 }
 
 public struct WorkflowSlidePickerOverlay: View {
+    @Environment(\.layoutDirection) private var layoutDirection
     @Bindable var state: WorkflowSlidePickerState
     let onSelectTemplate: (String) -> Void
     let onOpenSetup: () -> Void
@@ -204,14 +206,16 @@ public struct WorkflowSlidePickerOverlay: View {
 
                 let rect = state.cardRect
                 menuCard(size: rect.size)
+                    .environment(\.layoutDirection, layoutDirection)
                     .position(x: rect.midX, y: rect.midY)
                     .transition(
                         .asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .bottomLeading)),
+                            insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: layoutDirection == .rightToLeft ? .bottomTrailing : .bottomLeading)),
                             removal: .opacity
                         )
                     )
             }
+            .environment(\.layoutDirection, .leftToRight)
             .zIndex(500)
         }
     }
@@ -256,7 +260,7 @@ public struct WorkflowSlidePickerOverlay: View {
                     let iconSize: CGFloat = state.rowHeight < 29 ? 11 : 13
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        onSelectTemplate(item.templatePrompt)
+                        onSelectTemplate(item.localizedTemplatePrompt)
                         state.dismiss()
                     } label: {
                         HStack(spacing: 8) {
@@ -266,7 +270,7 @@ public struct WorkflowSlidePickerOverlay: View {
                                     .frame(width: badgeSize, height: badgeSize)
                                 WorkflowVectorIconView(iconKey: item.icon, size: iconSize, color: iconColor)
                             }
-                            Text(item.title)
+                            Text(item.localizedTitle)
                                 .font(.system(size: state.rowHeight < 29 ? 12.5 : 13.5, weight: isHovered ? .semibold : .medium))
                                 .foregroundColor(.primary)
                                 .lineLimit(1)
@@ -314,12 +318,6 @@ public struct WorkflowSlidePickerOverlay: View {
     }
 }
 
-private enum WorkflowChipGesturePhase: Equatable {
-    case inactive
-    case pressing
-    case active(CGPoint?)
-}
-
 public struct WorkflowChipButton: View {
     @Bindable var pickerState: WorkflowSlidePickerState
     let onOpenSheet: () -> Void
@@ -327,7 +325,7 @@ public struct WorkflowChipButton: View {
     let onOpenSetup: () -> Void
     var onWillOpen: (() -> Void)? = nil
 
-    @GestureState private var gesturePhase: WorkflowChipGesturePhase = .inactive
+    @State private var isPressing: Bool = false
 
     public init(
         pickerState: WorkflowSlidePickerState,
@@ -343,21 +341,33 @@ public struct WorkflowChipButton: View {
         self.onWillOpen = onWillOpen
     }
 
-    public var body: some View {
-        let longPressThenDrag = LongPressGesture(minimumDuration: 0.20, maximumDistance: 12)
-            .sequenced(before: DragGesture(minimumDistance: 0, coordinateSpace: .named("chatRoot")))
-            .updating($gesturePhase) { value, state, _ in
-                switch value {
-                case .first(true):
-                    state = .pressing
-                case .second(true, let drag):
-                    state = .active(drag?.location)
-                default:
-                    state = .inactive
-                }
-            }
+    private var workflowChipTitle: String {
+        switch AppUILanguage.current {
+        case .zhHans: return "工作流"
+        case .zhHant: return "工作流程"
+        case .ja: return "ワークフロー"
+        case .tr: return "İş Akışı"
+        case .vi: return "Quy trình"
+        case .ko: return "워크플로"
+        case .ptBR: return "Fluxo"
+        case .ru: return "Сценарий"
+        case .es: return "Flujo"
+        case .de: return "Workflow"
+        case .fr: return "Workflow"
+        case .id: return "Workflow"
+        case .th: return "Workflow"
+        case .it: return "Workflow"
+        case .pl: return "Workflow"
+        case .ar: return "Workflow"
+        case .uk: return "Workflow"
+        case .he: return "Workflow"
+        case .ms: return "Workflow"
+        case .en: return "Workflow"
+        }
+    }
 
-        Text("Workflow")
+    public var body: some View {
+        Text(workflowChipTitle)
             .font(.system(size: 13, weight: .medium))
             .foregroundColor(.primary)
             .padding(.horizontal, 14)
@@ -368,43 +378,56 @@ public struct WorkflowChipButton: View {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
             )
-            .scaleEffect(gesturePhase == .pressing ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: gesturePhase == .pressing)
+            .scaleEffect(isPressing ? 0.96 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: isPressing)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .onGeometryChange(for: CGRect.self) { proxy in
-                proxy.frame(in: .named("chatRoot"))
+                let r = proxy.frame(in: .named("chatRoot"))
+                return CGRect(x: r.origin.x.rounded(), y: r.origin.y.rounded(), width: r.size.width.rounded(), height: r.size.height.rounded())
             } action: { newRect in
-                pickerState.anchorRect = newRect
-            }
-            .onTapGesture {
-                if pickerState.isPresented {
-                    pickerState.dismiss()
-                } else {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onOpenSheet()
+                guard pickerState.anchorRect != newRect else { return }
+                DispatchQueue.main.async {
+                    if pickerState.anchorRect != newRect {
+                        pickerState.anchorRect = newRect
+                    }
                 }
             }
-            .gesture(longPressThenDrag)
-            .onChange(of: gesturePhase) { oldPhase, newPhase in
-                switch newPhase {
-                case .active(let point):
-                    if !pickerState.isPresented {
-                        onWillOpen?()
-                        pickerState.open()
-                    }
-                    if let point {
+            .overlay {
+                ChipLongPressSlideGestureOverlay(
+                    isLongPressEnabled: true,
+                    minimumPressDuration: 0.22,
+                    anchorRectProvider: { pickerState.anchorRect },
+                    onPressingChanged: { pressing in
+                        isPressing = pressing
+                    },
+                    onTap: {
+                        if pickerState.isPresented {
+                            pickerState.dismiss()
+                        } else {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            onOpenSheet()
+                        }
+                    },
+                    onLongPressBegan: { point in
+                        if !pickerState.isPresented {
+                            onWillOpen?()
+                            pickerState.open()
+                        }
                         pickerState.updateDrag(at: point)
-                    }
-                case .inactive:
-                    if case .active = oldPhase {
+                    },
+                    onLongPressChanged: { point in
+                        pickerState.updateDrag(at: point)
+                    },
+                    onLongPressEnded: {
                         pickerState.endDrag(
                             onSelectTemplate: onSelectTemplate,
                             onOpenSetup: onOpenSetup
                         )
+                    },
+                    onLongPressCancelled: {
+                        pickerState.dismiss()
                     }
-                case .pressing:
-                    break
-                }
+                )
             }
             .accessibilityLabel("Workflow 模板，单击打开管理页，长按上滑快捷输入")
     }

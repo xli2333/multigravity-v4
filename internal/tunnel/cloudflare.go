@@ -26,7 +26,9 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/procutil"
 	"antigravity-mobile/internal/relay"
+	"antigravity-mobile/internal/securefile"
 )
 
 // PinnedCloudflaredVersion is the verified official cloudflared release version.
@@ -62,16 +64,22 @@ type CFTunnelResult struct {
 	RelayNodes    []relay.NodeConfig `json:"relay_nodes,omitempty"`
 }
 
+// probeEdgeFn is a test seam for ProbeEdge.
+var probeEdgeFn = ProbeEdge
+
 // CloudflareTunnel manages the local cloudflared daemon child process.
 type CloudflareTunnel struct {
-	result   *CFTunnelResult
-	cfg      *config.CloudflareConfig
-	cmd      *exec.Cmd
-	cmdDone  chan struct{}
-	mu       sync.Mutex
-	running  bool
-	stopping bool
-	cancel   context.CancelFunc
+	result     *CFTunnelResult
+	cfg        *config.CloudflareConfig
+	cmd        *exec.Cmd
+	cmdDone    chan struct{}
+	stderrPW   *io.PipeWriter
+	stderrDone chan struct{}
+	mu         sync.Mutex
+	starting   bool
+	running    bool
+	stopping   bool
+	cancel     context.CancelFunc
 
 	locMu         sync.Mutex
 	locations     map[string]string // connIndex -> edge colo, e.g. "0" -> "lax13"
@@ -96,6 +104,8 @@ func NewCloudflareTunnel(res *CFTunnelResult, cfCfg ...*config.CloudflareConfig)
 
 // PublicURL returns the HTTPS public URL.
 func (t *CloudflareTunnel) PublicURL() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.result == nil {
 		return ""
 	}
@@ -104,6 +114,8 @@ func (t *CloudflareTunnel) PublicURL() string {
 
 // Subdomain returns the allocated subdomain hostname.
 func (t *CloudflareTunnel) Subdomain() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.result == nil {
 		return ""
 	}
@@ -118,32 +130,54 @@ func (t *CloudflareTunnel) Mode() string {
 // Start launches `cloudflared tunnel run --token ...` in the background with auto-recovery supervision.
 func (t *CloudflareTunnel) Start(ctx context.Context, binPath string) error {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	if t.running {
+	if t.running || t.starting {
+		t.mu.Unlock()
 		return nil
 	}
 	if t.result == nil || t.result.Token == "" {
+		t.mu.Unlock()
 		return fmt.Errorf("missing cloudflare tunnel token")
 	}
 
 	tunnelCtx, cancel := context.WithCancel(ctx)
 	t.cancel = cancel
 	t.stopping = false
+	t.starting = true
+	var cfgCopy *config.CloudflareConfig
+	if t.cfg != nil {
+		cp := *t.cfg
+		cfgCopy = &cp
+	}
+	t.mu.Unlock()
 
-	if err := t.launchProcessLocked(tunnelCtx, binPath); err != nil {
+	// Run edge probe completely outside t.mu so PublicURL()/Stop()/health probes never block.
+	launchCfg := t.prepareLaunchConfig(tunnelCtx, cfgCopy)
+
+	t.mu.Lock()
+	t.starting = false
+	if t.stopping || tunnelCtx.Err() != nil {
+		t.mu.Unlock()
+		cancel()
+		return context.Canceled
+	}
+	if err := t.launchProcessLocked(tunnelCtx, binPath, launchCfg); err != nil {
+		t.mu.Unlock()
 		cancel()
 		return err
 	}
+	t.mu.Unlock()
 
 	go t.supervise(tunnelCtx, binPath)
 	return nil
 }
 
-func (t *CloudflareTunnel) launchProcessLocked(ctx context.Context, binPath string) error {
-	cfg := t.cfg
-	if cfg != nil && cfg.EdgeProbe && cfg.EdgeIPVersion == "auto" {
-		p := ProbeEdge(ctx, nil, nil)
+func (t *CloudflareTunnel) prepareLaunchConfig(ctx context.Context, baseCfg *config.CloudflareConfig) *config.CloudflareConfig {
+	if baseCfg == nil {
+		return nil
+	}
+	cfg := *baseCfg
+	if cfg.EdgeProbe && cfg.EdgeIPVersion == "auto" {
+		p := probeEdgeFn(ctx, nil, nil)
 		t.locMu.Lock()
 		t.probeResult = p
 		t.locMu.Unlock()
@@ -151,66 +185,79 @@ func (t *CloudflareTunnel) launchProcessLocked(ctx context.Context, binPath stri
 		if len(p.Polluted) > 0 {
 			slog.Warn(fmt.Sprintf("⚠️  [Cloudflare] 本机 DNS 解析 argotunnel.com 返回了非 Cloudflare 地址 %v (疑似 DNS 污染)，已自动规避；可设置 CF_DNS_RESOLVERS 指定可信 DNS", p.Polluted))
 		}
-		c := *cfg
-		c.EdgeIPVersion = p.Chosen
-		cfg = &c
+		cfg.EdgeIPVersion = p.Chosen
+	}
+	return &cfg
+}
+
+func (t *CloudflareTunnel) launchProcessLocked(ctx context.Context, binPath string, launchCfg *config.CloudflareConfig) error {
+	cfg := launchCfg
+	if cfg == nil {
+		cfg = t.cfg
 	}
 	t.locMu.Lock()
 	t.locations = map[string]string{}
 	t.locMu.Unlock()
 	args := buildTunnelArgs(cfg)
 
-	cmd := exec.CommandContext(ctx, binPath, args...)
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, binPath, args...))
 	// SEC-AUDIT H-3: Pass TUNNEL_TOKEN via environment variable instead of CLI argument
 	// to prevent leaking the token in process listings (e.g. ps aux / tasklist).
 	cmd.Env = append(os.Environ(), "TUNNEL_TOKEN="+t.result.Token)
-	if t.cfg != nil && t.cfg.DNSResolvers != "" && !isDNSOverrideDisabled(t.cfg.DNSResolvers) {
-		cmd.Env = append(cmd.Env, "TUNNEL_DNS_RESOLVER_ADDRS="+t.cfg.DNSResolvers)
+	if cfg != nil && cfg.DNSResolvers != "" && !isDNSOverrideDisabled(cfg.DNSResolvers) {
+		cmd.Env = append(cmd.Env, "TUNNEL_DNS_RESOLVER_ADDRS="+cfg.DNSResolvers)
 	}
 
-	// Do not attach stdin. Divert stderr to logger with prefix
-	stderr, err := cmd.StderrPipe()
-	if err == nil {
-		go func() {
-			var readyOnce sync.Once
-			reader := bufio.NewReader(stderr)
-			for {
-				line, rErr := reader.ReadString('\n')
-				trimmed := strings.TrimSpace(line)
-				if trimmed != "" {
-					if strings.Contains(trimmed, "Registered tunnel connection") {
-						readyOnce.Do(func() {
-							slog.Info("✅ [Cloudflare] 专属隧道连接就绪")
-						})
-						if idx, colo, ok := parseRegisteredLine(trimmed); ok {
-							t.recordLocation(idx, colo)
-						}
-					} else if ip, ok := parseFailedEdgeIP(trimmed); ok && !IsCloudflareEdgeIP(ip) && !IsProxyFakeIP(ip) {
-						t.kickPolluted(cmd, ip)
-					} else if strings.Contains(trimmed, "TLS handshake with edge error") && strings.Contains(trimmed, "EOF") {
-						t.fallbackIPv6ToIPv4(cmd)
-					} else if isRevokedOrDeletedTunnelLog(trimmed) {
-						t.markStaleCredentials(cmd, trimmed)
-					} else if strings.Contains(trimmed, "ERR") || strings.Contains(trimmed, "error") ||
-						strings.Contains(trimmed, "Incorrect Usage") || strings.Contains(trimmed, "flag provided") {
-						if !isBenignCloudflareLog(trimmed) {
-							slog.Warn(fmt.Sprintf("⚠️  [Cloudflare] %s", trimmed))
-						}
+	// Use an explicit io.Pipe instead of cmd.StderrPipe() so cmd.Wait() never races with the
+	// reader goroutine; supervise() closes pw after cmd.Wait() and waits for stderrDone to drain.
+	pr, pw := io.Pipe()
+	cmd.Stderr = pw
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		defer pr.Close()
+		var readyOnce sync.Once
+		reader := bufio.NewReader(pr)
+		for {
+			line, rErr := reader.ReadString('\n')
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				if strings.Contains(trimmed, "Registered tunnel connection") {
+					readyOnce.Do(func() {
+						slog.Info("✅ [Cloudflare] 专属隧道连接就绪")
+					})
+					if idx, colo, ok := parseRegisteredLine(trimmed); ok {
+						t.recordLocation(idx, colo)
+					}
+				} else if ip, ok := parseFailedEdgeIP(trimmed); ok && !IsCloudflareEdgeIP(ip) && !IsProxyFakeIP(ip) {
+					t.kickPolluted(cmd, ip)
+				} else if strings.Contains(trimmed, "TLS handshake with edge error") && strings.Contains(trimmed, "EOF") {
+					t.fallbackIPv6ToIPv4(cmd)
+				} else if isRevokedOrDeletedTunnelLog(trimmed) {
+					t.markStaleCredentials(cmd, trimmed)
+				} else if strings.Contains(trimmed, "ERR") || strings.Contains(trimmed, "error") ||
+					strings.Contains(trimmed, "Incorrect Usage") || strings.Contains(trimmed, "flag provided") {
+					if !isBenignCloudflareLog(trimmed) {
+						slog.Warn(fmt.Sprintf("⚠️  [Cloudflare] %s", trimmed))
 					}
 				}
-				if rErr != nil {
-					return
-				}
 			}
-		}()
-	}
+			if rErr != nil {
+				return
+			}
+		}
+	}()
 
 	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		<-stderrDone
 		return fmt.Errorf("start cloudflared: %w", err)
 	}
 
 	t.cmd = cmd
 	t.cmdDone = make(chan struct{})
+	t.stderrPW = pw
+	t.stderrDone = stderrDone
 	t.running = true
 	return nil
 }
@@ -297,13 +344,21 @@ func (t *CloudflareTunnel) markStaleCredentials(cmd *exec.Cmd, reason string) {
 	}
 }
 
+var tunnelCacheMu sync.Mutex
+
 // InvalidateTunnelCache removes the locally cached cf_tunnel.json file.
 func InvalidateTunnelCache() error {
+	tunnelCacheMu.Lock()
+	defer tunnelCacheMu.Unlock()
 	cachePath := filepath.Join(config.GetDataDir(), "cf_tunnel.json")
 	if err := os.Remove(cachePath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
+}
+
+func writeTunnelCacheLocked(cachePath string, data []byte) error {
+	return securefile.WriteFileAtomic(cachePath, data)
 }
 
 const (
@@ -343,11 +398,19 @@ func (t *CloudflareTunnel) supervise(ctx context.Context, binPath string) {
 		t.mu.Lock()
 		cmd := t.cmd
 		doneCh := t.cmdDone
+		stderrPW := t.stderrPW
+		stderrDone := t.stderrDone
 		t.mu.Unlock()
 
 		startedAt := time.Now()
 		if cmd != nil {
 			_ = cmd.Wait()
+			if stderrPW != nil {
+				_ = stderrPW.Close()
+			}
+			if stderrDone != nil {
+				<-stderrDone
+			}
 			if doneCh != nil {
 				close(doneCh)
 			}
@@ -358,6 +421,18 @@ func (t *CloudflareTunnel) supervise(ctx context.Context, binPath string) {
 
 		t.mu.Lock()
 		t.running = false
+		if t.cmd == cmd {
+			t.cmd = nil
+		}
+		if t.cmdDone == doneCh {
+			t.cmdDone = nil
+		}
+		if t.stderrPW == stderrPW {
+			t.stderrPW = nil
+		}
+		if t.stderrDone == stderrDone {
+			t.stderrDone = nil
+		}
 		if t.stopping || ctx.Err() != nil {
 			t.mu.Unlock()
 			return
@@ -374,8 +449,11 @@ func (t *CloudflareTunnel) supervise(ctx context.Context, binPath string) {
 		failures++
 
 		if shouldRefresh {
-			_ = InvalidateTunnelCache()
-			if refreshed, err := RegisterOrFetchTunnel(ctx, workerURL, inviteCode); err == nil && refreshed != nil && refreshed.Token != "" {
+			refreshed, err := RegisterOrFetchTunnelWithOptions(ctx, workerURL, inviteCode, RegisterOptions{
+				Capabilities: []string{ModeCloudflare},
+				SkipCache:    true,
+			})
+			if err == nil && refreshed != nil && refreshed.Token != "" && refreshed.EffectiveMode() == ModeCloudflare {
 				t.mu.Lock()
 				t.result = refreshed
 				t.needsRefresh = false
@@ -383,7 +461,16 @@ func (t *CloudflareTunnel) supervise(ctx context.Context, binPath string) {
 				failures = 0
 				delay = minReconnectBackoff
 				slog.Info(fmt.Sprintf("✅ [Cloudflare] 专属隧道凭据已自动刷新: %s", refreshed.URL))
+			} else if err != nil && (strings.Contains(err.Error(), "HTTP 410") || strings.Contains(err.Error(), "cloudflare_tunnel_deprecated")) {
+				slog.Warn("⚠️  [Cloudflare] 调度端已停用新 Cloudflare Tunnel 分配，停止 cloudflared 自动刷新", "err", err)
+				t.mu.Lock()
+				t.needsRefresh = false
+				t.mu.Unlock()
+				return
 			} else {
+				if err == nil && refreshed != nil && refreshed.EffectiveMode() != ModeCloudflare {
+					err = fmt.Errorf("dispatcher returned incompatible mode %q for cloudflared refresh", refreshed.EffectiveMode())
+				}
 				slog.Warn("⚠️  [Cloudflare] 重新申请专属隧道凭据失败，稍后退避重试", "err", err, "retry_in", delay.Round(100*time.Millisecond))
 			}
 		} else {
@@ -402,14 +489,30 @@ func (t *CloudflareTunnel) supervise(ctx context.Context, binPath string) {
 			t.mu.Unlock()
 			return
 		}
-		if err := t.launchProcessLocked(ctx, binPath); err != nil {
+		var cfgCopy *config.CloudflareConfig
+		if t.cfg != nil {
+			cp := *t.cfg
+			cfgCopy = &cp
+		}
+		t.mu.Unlock()
+
+		launchCfg := t.prepareLaunchConfig(ctx, cfgCopy)
+
+		t.mu.Lock()
+		if t.stopping || ctx.Err() != nil {
+			t.mu.Unlock()
+			return
+		}
+		if err := t.launchProcessLocked(ctx, binPath, launchCfg); err != nil {
 			slog.Warn("⚠️  [Cloudflare] 自动恢复穿透失败", "err", err)
 		}
 		t.mu.Unlock()
 	}
 }
 
-// Stop terminates the running cloudflared process gracefully with fallback to Kill.
+// Stop terminates the running cloudflared process and waits briefly for it to exit so
+// self-restart (Unix syscall.Exec or Windows Task Scheduler Job Object handoff) never leaves
+// an orphaned cloudflared child holding the tunnel or blocking scheduled task completion.
 func (t *CloudflareTunnel) Stop() {
 	t.mu.Lock()
 	t.stopping = true
@@ -425,21 +528,41 @@ func (t *CloudflareTunnel) Stop() {
 	t.running = false
 	t.mu.Unlock()
 
-	_ = proc.Signal(os.Interrupt)
-	go func() {
+	// Windows does not support os.Process.Signal(os.Interrupt) (returns EWINDOWS); terminate directly.
+	if runtime.GOOS == "windows" {
+		_ = proc.Kill()
 		if doneCh != nil {
-			timer := time.NewTimer(2500 * time.Millisecond)
+			timer := time.NewTimer(2 * time.Second)
 			defer timer.Stop()
 			select {
 			case <-doneCh:
-				return
 			case <-timer.C:
 			}
-		} else {
-			time.Sleep(2500 * time.Millisecond)
+		}
+		return
+	}
+
+	if err := proc.Signal(os.Interrupt); err != nil {
+		_ = proc.Kill()
+	}
+	if doneCh != nil {
+		timer := time.NewTimer(2500 * time.Millisecond)
+		select {
+		case <-doneCh:
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 		_ = proc.Kill()
-	}()
+		killTimer := time.NewTimer(500 * time.Millisecond)
+		defer killTimer.Stop()
+		select {
+		case <-doneCh:
+		case <-killTimer.C:
+		}
+		return
+	}
+	_ = proc.Kill()
 }
 
 // isValidCloudflared checks whether a cloudflared executable exists, is >= 5MB, and can execute `--version`.
@@ -457,7 +580,7 @@ func isValidCloudflared(binPath string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, binPath, "--version")
+	cmd := procutil.HideWindow(exec.CommandContext(ctx, binPath, "--version"))
 	if err := cmd.Run(); err != nil {
 		return false
 	}
@@ -575,7 +698,7 @@ func createDownloadHTTPClient(downloadURL string) *http.Client {
 	if isOfficialGitHub {
 		// 官方源：尝试使用环境变量或本地探测到的代理
 		if proxyURL := detectLocalProxy(); proxyURL != nil {
-			slog.Info(fmt.Sprintf("⚡ 官方 GitHub 源将使用代理加速连接: %s", proxyURL.String()))
+			slog.Info(fmt.Sprintf("⚡ 官方 GitHub 源将使用代理加速连接: %s", proxyURL.Redacted()))
 			transport.Proxy = http.ProxyURL(proxyURL)
 		} else {
 			transport.Proxy = http.ProxyFromEnvironment
@@ -738,7 +861,7 @@ func GetStableMachineID() string {
 	if data, err := os.ReadFile(idFile); err == nil {
 		str := strings.TrimSpace(string(data))
 		if len(str) >= 16 {
-			_ = os.Chmod(idFile, 0600)
+			_ = securefile.Restrict(idFile)
 			return str
 		}
 	}
@@ -757,22 +880,18 @@ func GetStableMachineID() string {
 		rawID = hex.EncodeToString(h.Sum(nil))
 	}
 
-	_ = os.MkdirAll(dataDir, 0700)
-	tmpFile := idFile + ".tmp"
-	if err := os.WriteFile(tmpFile, []byte(rawID+"\n"), 0600); err == nil {
-		if rErr := os.Rename(tmpFile, idFile); rErr != nil {
-			_ = os.Remove(tmpFile)
-			_ = os.WriteFile(idFile, []byte(rawID+"\n"), 0600)
-		}
-	} else {
-		_ = os.WriteFile(idFile, []byte(rawID+"\n"), 0600)
-	}
+	_ = securefile.WriteFileAtomic(idFile, []byte(rawID+"\n"))
 	return rawID
 }
 
 // LoadCachedTunnelResult reads locally cached Cloudflare Tunnel credentials without network I/O.
 func LoadCachedTunnelResult() *CFTunnelResult {
-	cachePath := filepath.Join(config.GetDataDir(), "cf_tunnel.json")
+	tunnelCacheMu.Lock()
+	defer tunnelCacheMu.Unlock()
+	return loadCachedTunnelResultLocked(filepath.Join(config.GetDataDir(), "cf_tunnel.json"))
+}
+
+func loadCachedTunnelResultLocked(cachePath string) *CFTunnelResult {
 	data, err := os.ReadFile(cachePath)
 	if err != nil {
 		return nil
@@ -783,6 +902,78 @@ func LoadCachedTunnelResult() *CFTunnelResult {
 	}
 	cached.Reused = true
 	return &cached
+}
+
+// UpdateCachedRelayPool atomically updates cf_tunnel.json with the active connected relay_v1
+// node and/or refreshed relay_nodes pool so subsequent startups reuse the fastest active VPS
+// instead of printing a stale initial relay_nodes[0] domain.
+// Never overwrites an existing non-relay_v1 (Cloudflare) tunnel cache unless base is relay_v1.
+func UpdateCachedRelayPool(active *relay.NodeConfig, nodes []relay.NodeConfig, base *CFTunnelResult) error {
+	tunnelCacheMu.Lock()
+	defer tunnelCacheMu.Unlock()
+
+	cachePath := filepath.Join(config.GetDataDir(), "cf_tunnel.json")
+	var res CFTunnelResult
+	if base != nil {
+		if base.EffectiveMode() != ModeRelayV1 {
+			return nil
+		}
+		res = *base
+		if len(base.RelayNodes) > 0 {
+			res.RelayNodes = append([]relay.NodeConfig(nil), base.RelayNodes...)
+		}
+	} else if existing := loadCachedTunnelResultLocked(cachePath); existing != nil {
+		if existing.EffectiveMode() != ModeRelayV1 {
+			return nil
+		}
+		res = *existing
+	} else {
+		res = CFTunnelResult{
+			Success: true,
+			Mode:    ModeRelayV1,
+		}
+	}
+
+	if len(nodes) > 0 {
+		res.RelayNodes = append([]relay.NodeConfig(nil), nodes...)
+	}
+
+	if active != nil {
+		u := strings.TrimSpace(active.URL)
+		tok := strings.TrimSpace(active.Token)
+		ep := strings.TrimSpace(active.Endpoint)
+		if u != "" && tok != "" && ep != "" {
+			res.Success = true
+			res.Mode = ModeRelayV1
+			res.URL = u
+			res.Token = tok
+			res.RelayEndpoint = ep
+			sub := strings.TrimSpace(active.Subdomain)
+			if sub == "" {
+				if parsed, err := url.Parse(u); err == nil {
+					sub = strings.TrimSpace(parsed.Hostname())
+				}
+			}
+			res.Subdomain = sub
+			if reg := strings.TrimSpace(active.Region); reg != "" {
+				res.Region = reg
+			}
+			if len(res.RelayNodes) == 0 {
+				res.RelayNodes = []relay.NodeConfig{*active}
+			}
+		}
+	}
+
+	if res.EffectiveMode() != ModeRelayV1 || strings.TrimSpace(res.Token) == "" || strings.TrimSpace(res.URL) == "" {
+		return nil
+	}
+	res.Reused = false
+
+	encoded, err := json.Marshal(&res)
+	if err != nil {
+		return err
+	}
+	return writeTunnelCacheLocked(cachePath, encoded)
 }
 
 func hasCapability(caps []string, mode string) bool {
@@ -854,14 +1045,32 @@ func RegisterOrFetchTunnelWithOptions(ctx context.Context, workerURL, inviteCode
 		req.Header.Set("X-Invite-Code", inviteCode)
 	}
 
-	client := &http.Client{Timeout: 15 * time.Second}
+	origURL, _ := url.Parse(registerURL)
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		CheckRedirect: func(nextReq *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if origURL == nil || nextReq == nil || nextReq.URL == nil {
+				return fmt.Errorf("invalid redirect")
+			}
+			if strings.EqualFold(origURL.Scheme, "https") && !strings.EqualFold(nextReq.URL.Scheme, "https") {
+				return fmt.Errorf("refusing HTTPS to %s redirect", nextReq.URL.Scheme)
+			}
+			if !strings.EqualFold(nextReq.URL.Host, origURL.Host) {
+				return fmt.Errorf("refusing cross-origin redirect to %s", nextReq.URL.Host)
+			}
+			return nil
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request worker failed: %w", err)
 	}
 	defer resp.Body.Close()
 
-	respData, err := io.ReadAll(resp.Body)
+	respData, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return nil, fmt.Errorf("read worker response: %w", err)
 	}
@@ -898,7 +1107,9 @@ func RegisterOrFetchTunnelWithOptions(ctx context.Context, workerURL, inviteCode
 
 	// 2. Cache result locally (unless SkipCache is set for dual-track or pool refresh calls)
 	if !opts.SkipCache {
-		_ = os.WriteFile(cachePath, respData, 0600)
+		tunnelCacheMu.Lock()
+		_ = writeTunnelCacheLocked(cachePath, respData)
+		tunnelCacheMu.Unlock()
 	}
 	return &result, nil
 }

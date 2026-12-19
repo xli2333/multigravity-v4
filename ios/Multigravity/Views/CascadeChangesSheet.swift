@@ -2,23 +2,51 @@ import SwiftUI
 
 /// 「本会话改动」：Agent 在当前会话里累计改动了哪些文件，点开可看正向 diff。
 public struct CascadeChangesSheet: View {
+    public enum SheetTab: String, CaseIterable, Sendable {
+        case changes = "本会话改动"
+        case code = "代码"
+        case files = "文件"
+    }
+
     @Bindable var viewModel: ChatViewModel
+    @State private var selectedTab: SheetTab
     @State private var viewingDiffFile: RevertPreviewFile? = nil
 
-    public init(viewModel: ChatViewModel) {
+    public init(viewModel: ChatViewModel, initialTab: SheetTab? = nil) {
         self.viewModel = viewModel
+        let tab = initialTab ?? viewModel.changesSheet?.initialTab ?? .changes
+        self._selectedTab = State(initialValue: tab)
     }
 
     public var body: some View {
         NavigationStack {
-            Group {
-                if let state = viewModel.changesSheet {
-                    content(state)
-                } else {
-                    Color.clear
+            VStack(spacing: 0) {
+                Picker("视图", selection: $selectedTab) {
+                    Text("本会话改动").tag(SheetTab.changes)
+                    Text("搜索代码").tag(SheetTab.code)
+                    Text("搜索文件").tag(SheetTab.files)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .padding(.bottom, 6)
+
+                Group {
+                    switch selectedTab {
+                    case .changes:
+                        if let state = viewModel.changesSheet {
+                            content(state)
+                        } else {
+                            Color.clear
+                        }
+                    case .code:
+                        WorkspaceSearchTabView(cascadeId: viewModel.cascadeId, mode: .code)
+                    case .files:
+                        WorkspaceSearchTabView(cascadeId: viewModel.cascadeId, mode: .files)
+                    }
                 }
             }
-            .navigationTitle("本会话改动")
+            .navigationTitle("工作区改动与搜索")
             .navigationBarTitleDisplayMode(.inline)
         }
         .sheet(item: $viewingDiffFile) { file in
@@ -42,20 +70,46 @@ public struct CascadeChangesSheet: View {
             notice(err, icon: "exclamationmark.triangle.fill", tint: .orange)
         } else if let data = state.data, data.hasChanges {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Text("\(data.files.count) 个文件")
+                        Text("\(data.effectiveTotalFileCount) 个文件")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
-                        Text("+\(data.additions)")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.green)
-                        Text("-\(data.deletions)")
-                            .font(.system(size: 13, weight: .bold, design: .monospaced))
-                            .foregroundColor(.red)
+                        HStack(spacing: 8) {
+                            Text(verbatim: "+\(data.additions)")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.green)
+                            Text(verbatim: "-\(data.deletions)")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.red)
+                        }
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                     ForEach(data.files) { file in
                         fileCard(file)
+                    }
+                    if data.effectiveHasMore {
+                        Button {
+                            viewModel.loadMoreCascadeChanges()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if state.isLoadingMore {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
+                                Text(state.isLoadingMore
+                                    ? String(localized: "加载中...")
+                                    : "\(String(localized: "加载更多")) (\(data.files.count)/\(data.effectiveTotalFileCount))")
+                                    .font(.system(size: 13, weight: .medium))
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 10)
+                            .background(Color(uiColor: .secondarySystemBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(state.isLoadingMore)
+                        .padding(.top, 2)
                     }
                 }
                 .padding(16)
@@ -94,20 +148,23 @@ public struct CascadeChangesSheet: View {
                         .lineLimit(1)
                     HStack(spacing: 6) {
                         actionBadge(file.actionType)
-                        if file.additions > 0 {
-                            Text("+\(file.additions)")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(.green)
+                        HStack(spacing: 6) {
+                            if file.additions > 0 {
+                                Text(verbatim: "+\(file.additions)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.green)
+                            }
+                            if file.deletions > 0 {
+                                Text(verbatim: "-\(file.deletions)")
+                                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.red)
+                            }
                         }
-                        if file.deletions > 0 {
-                            Text("-\(file.deletions)")
-                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                .foregroundColor(.red)
-                        }
+                        .environment(\.layoutDirection, .leftToRight)
                     }
                 }
                 Spacer()
-                Image(systemName: "chevron.right")
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(.secondary)
             }

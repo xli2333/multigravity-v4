@@ -1,20 +1,159 @@
 import Foundation
 import os
 
-private struct CachedMessagesETagEntry: Sendable {
+private nonisolated struct CachedMessagesETagEntry: Sendable {
     let etag: String
     let result: FetchMessagesResult
 }
 
-private let cascadeMessagesETagCache = OSAllocatedUnfairLock(initialState: [String: CachedMessagesETagEntry]())
+private nonisolated let cascadeMessagesETagCache = OSAllocatedUnfairLock(initialState: [String: CachedMessagesETagEntry]())
 
 extension APIClient {
-    // Fast lightweight paginated messages endpoint served by Go gateway
+    public func invalidateMessagesETagCache(for cascadeId: String) {
+        guard !cascadeId.isEmpty else { return }
+        let token = "cascadeId=\(cascadeId)"
+        cascadeMessagesETagCache.withLock { store in
+            store = store.filter { !$0.key.contains(token) }
+        }
+    }
+
+    internal nonisolated func decodeFetchMessagesResult(from data: Data, baseURL: URL, cascadeId: String? = nil) throws -> FetchMessagesResult {
+        let decoded = try JSONDecoder().decode(PaginatedMessagesResponse.self, from: data)
+        let chatMessages = (decoded.messages ?? []).map { item -> ChatMessage in
+            let sender = ChatMessage.MessageSender.resolve(
+                type: item.type,
+                text: item.text,
+                artifacts: item.artifacts,
+                toolCount: item.toolCount,
+                toolNames: item.toolNames,
+                toolDetails: item.toolDetails
+            )
+
+            let imgDataList = (item.media ?? []).compactMap { Data(base64Encoded: $0) }
+
+            let resolvedImageUrls: [String] = {
+                let rawList = item.imageUrls ?? []
+                return rawList
+                    .filter { FileIconResolver.isImage(for: $0) }
+                    .map { self.resolveMediaURL($0, baseURL: baseURL, cascadeId: cascadeId) }
+            }()
+
+            return ChatMessage(
+                id: item.id,
+                sender: sender,
+                content: item.text,
+                thinking: item.thinking,
+                toolCount: item.toolCount ?? 0,
+                toolNames: item.toolNames ?? [],
+                imageDataList: imgDataList,
+                imageUrls: resolvedImageUrls,
+                artifacts: item.artifacts ?? [],
+                stepIndex: item.stepIndex,
+                attemptCount: item.attemptCount,
+                maxAttempts: item.maxAttempts,
+                model: item.model,
+                modelName: item.modelName,
+                subagent: item.subagent,
+                workflow: item.workflow,
+                stepPlan: item.stepPlan,
+                answeredQuestion: item.answeredQuestion,
+                focusText: item.focusText,
+                startedAt: item.startedAt,
+                timestamp: item.timestamp,
+                durationMs: item.durationMs,
+                slashCommands: item.slashCommands,
+                quotes: item.quotes,
+                clientMessageId: item.clientMessageId,
+                errorKind: item.errorKind,
+                isOverflow: item.isOverflow,
+                thinkingDuration: item.thinkingDuration,
+                thinkingBlocks: item.thinkingBlocks,
+                toolDetails: item.toolDetails,
+                isScheduledTask: item.isScheduledTask,
+                voiceChat: item.voiceChat
+            )
+        }
+
+        let lastUserIdx = chatMessages.lastIndex(where: { $0.isUser }) ?? -1
+        let latestTurnMessages = lastUserIdx >= 0 ? chatMessages.suffix(from: lastUserIdx + 1) : chatMessages[...]
+        let latestTurnHasErr = latestTurnMessages.contains(where: { $0.isError }) && !(latestTurnMessages.last?.isAgent == true)
+        let isErr = decoded.hasError ?? (decoded.status == "CASCADE_RUN_STATUS_ERROR" || latestTurnHasErr)
+        let errMsg = decoded.errorMessage ?? latestTurnMessages.last(where: { $0.isError })?.content
+
+        let sanitizedQueuedMessages: [QueuedMessageItem] = (decoded.queuedMessages ?? []).map { qm in
+            let resolvedURLs: [String]? = qm.imageUrls.map { list in
+                list
+                    .filter { FileIconResolver.isImage(for: $0) }
+                    .map { self.resolveMediaURL($0, baseURL: baseURL, cascadeId: cascadeId) }
+            }
+            return QueuedMessageItem(
+                id: qm.id,
+                text: qm.text,
+                createdAt: qm.createdAt,
+                media: qm.media,
+                imageUrls: (resolvedURLs?.isEmpty == false) ? resolvedURLs : nil,
+                clientMessageId: qm.clientMessageId
+            )
+        }
+
+        return FetchMessagesResult(
+            status: isErr ? "CASCADE_RUN_STATUS_ERROR" : decoded.status,
+            messages: chatMessages,
+            totalSteps: decoded.totalSteps,
+            totalTools: decoded.totalTools,
+            duration: decoded.duration,
+            hasMore: decoded.hasMore,
+            nextOffset: decoded.nextOffset,
+            historyEpoch: decoded.historyEpoch,
+            incremental: decoded.incremental ?? false,
+            deltaFromOffset: decoded.deltaFromOffset ?? 0,
+            truncated: decoded.truncated ?? false,
+            turnOutline: decoded.turnOutline,
+            cascadeConfigRaw: decoded.cascadeConfigRaw,
+            title: decoded.title,
+            canProceed: decoded.canProceed ?? false,
+            proceedDismissed: decoded.proceedDismissed ?? false,
+            proceedArtifactUri: decoded.proceedArtifactUri,
+            pendingInteraction: decoded.pendingInteraction,
+            queuedMessages: sanitizedQueuedMessages,
+            queueMode: decoded.queueMode,
+            managedQueueEnabled: decoded.managedQueueEnabled,
+            deliveryStrategy: decoded.deliveryStrategy,
+            runningTasks: decoded.runningTasks ?? [],
+            activeModel: decoded.activeModel,
+            activeModelName: decoded.activeModelName,
+            modelDisplayName: decoded.modelDisplayName,
+            desktopActiveModel: decoded.desktopActiveModel,
+            desktopActiveModelName: decoded.desktopActiveModelName,
+            startedAt: decoded.startedAt,
+            hasError: isErr,
+            errorMessage: errMsg,
+            swarm: decoded.swarm,
+            contextMeter: decoded.contextMeter,
+            subagents: decoded.subagents,
+            parentConversationId: decoded.parentConversationId,
+            subagentRole: decoded.subagentRole,
+            subagentModel: decoded.subagentModel,
+            suggestedResponses: decoded.suggestedResponses,
+            suggestedResponseSource: decoded.suggestedResponseSource,
+            activeFocus: decoded.activeFocus,
+            activeFocusStartedAt: decoded.activeFocusStartedAt,
+            activePlan: decoded.activePlan,
+            branchOrigin: decoded.branchOrigin,
+            sideQuestions: decoded.sideQuestions,
+            isScheduledTask: decoded.isScheduledTask
+        )
+    }
+
+    // Fast lightweight paginated / incremental messages endpoint served by Go gateway
+    @concurrent
     public func fetchMessages(
         cascadeId: String,
         limit: Int = 10,
         offset: Int? = nil,
         fromOffset: Int? = nil,
+        afterOffset: Int? = nil,
+        knownEpoch: String? = nil,
         baseURL: URL
     ) async throws -> FetchMessagesResult {
         var comps = URLComponents(url: baseURL.appendingPathComponent("gateway/cascade/messages"), resolvingAgainstBaseURL: true)
@@ -27,6 +166,12 @@ extension APIClient {
         }
         if let fo = fromOffset {
             queryItems.append(URLQueryItem(name: "fromOffset", value: "\(fo)"))
+        }
+        if let ao = afterOffset {
+            queryItems.append(URLQueryItem(name: "afterOffset", value: "\(ao)"))
+        }
+        if let ke = knownEpoch, !ke.isEmpty {
+            queryItems.append(URLQueryItem(name: "knownEpoch", value: ke))
         }
         comps?.queryItems = queryItems
         
@@ -48,99 +193,7 @@ extension APIClient {
                     return cached.result
                 }
                 if httpResp.statusCode == 200 {
-                    let decoded = try JSONDecoder().decode(PaginatedMessagesResponse.self, from: data)
-                    let chatMessages = (decoded.messages ?? []).map { item -> ChatMessage in
-                        let sender: ChatMessage.MessageSender = {
-                            switch item.type {
-                            case "user": return .user
-                            case "agent": return .agent
-                            case "error": return .error
-                            case "subagent": return .subagent
-                            case "workflow": return .workflow
-                            case "step_plan": return .stepPlan
-                            default: return .toolBatch(count: item.toolCount ?? 1, tools: item.toolNames ?? [])
-                            }
-                        }()
-                        
-                        let imgDataList = (item.media ?? []).compactMap { Data(base64Encoded: $0) }
-                        
-                        let resolvedImageUrls: [String] = {
-                            let rawList = item.imageUrls ?? []
-                            return rawList
-                                .filter { FileIconResolver.isImage(for: $0) }
-                                .map { self.resolveMediaURL($0, baseURL: baseURL) }
-                        }()
-                        
-                        return ChatMessage(
-                            id: item.id,
-                            sender: sender,
-                            content: item.text,
-                            thinking: item.thinking,
-                            toolCount: item.toolCount ?? 0,
-                            toolNames: item.toolNames ?? [],
-                            imageDataList: imgDataList,
-                            imageUrls: resolvedImageUrls,
-                            artifacts: item.artifacts ?? [],
-                            stepIndex: item.stepIndex,
-                            attemptCount: item.attemptCount,
-                            maxAttempts: item.maxAttempts,
-                            model: item.model,
-                            modelName: item.modelName,
-                            subagent: item.subagent,
-                            workflow: item.workflow,
-                            stepPlan: item.stepPlan,
-                            focusText: item.focusText,
-                            startedAt: item.startedAt,
-                            timestamp: item.timestamp,
-                            slashCommands: item.slashCommands,
-                            clientMessageId: item.clientMessageId,
-                            errorKind: item.errorKind,
-                            isOverflow: item.isOverflow,
-                            thinkingDuration: item.thinkingDuration,
-                            toolDetails: item.toolDetails
-                        )
-                    }
-                    
-                    let lastUserIdx = chatMessages.lastIndex(where: { $0.isUser }) ?? -1
-                    let latestTurnMessages = lastUserIdx >= 0 ? chatMessages.suffix(from: lastUserIdx + 1) : chatMessages[...]
-                    let latestTurnHasErr = latestTurnMessages.contains(where: { $0.isError }) && !(latestTurnMessages.last?.isAgent == true)
-                    let isErr = decoded.hasError ?? (decoded.status == "CASCADE_RUN_STATUS_ERROR" || latestTurnHasErr)
-                    let errMsg = decoded.errorMessage ?? latestTurnMessages.last(where: { $0.isError })?.content
-                    
-                    let result = FetchMessagesResult(
-                        status: isErr ? "CASCADE_RUN_STATUS_ERROR" : decoded.status,
-                        messages: chatMessages,
-                        totalSteps: decoded.totalSteps,
-                        totalTools: decoded.totalTools,
-                        duration: decoded.duration,
-                        hasMore: decoded.hasMore,
-                        nextOffset: decoded.nextOffset,
-                        turnOutline: decoded.turnOutline,
-                        cascadeConfigRaw: decoded.cascadeConfigRaw,
-                        title: decoded.title,
-                        canProceed: decoded.canProceed ?? false,
-                        proceedArtifactUri: decoded.proceedArtifactUri,
-                        pendingInteraction: decoded.pendingInteraction,
-                        queuedMessages: decoded.queuedMessages ?? [],
-                        runningTasks: decoded.runningTasks ?? [],
-                        activeModel: decoded.activeModel,
-                        activeModelName: decoded.activeModelName,
-                        modelDisplayName: decoded.modelDisplayName,
-                        desktopActiveModel: decoded.desktopActiveModel,
-                        desktopActiveModelName: decoded.desktopActiveModelName,
-                        startedAt: decoded.startedAt,
-                        hasError: isErr,
-                        errorMessage: errMsg,
-                        swarm: decoded.swarm,
-                        contextMeter: decoded.contextMeter,
-                        subagents: decoded.subagents,
-                        parentConversationId: decoded.parentConversationId,
-                        subagentRole: decoded.subagentRole,
-                        suggestedResponses: decoded.suggestedResponses,
-                        activeFocus: decoded.activeFocus,
-                        activeFocusStartedAt: decoded.activeFocusStartedAt,
-                        activePlan: decoded.activePlan
-                    )
+                    let result = try decodeFetchMessagesResult(from: data, baseURL: baseURL, cascadeId: cascadeId)
                     if let respETag = httpResp.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines), !respETag.isEmpty {
                         cascadeMessagesETagCache.withLock { store in
                             if store.count >= 32 && store[cacheKey] == nil {
@@ -151,9 +204,24 @@ extension APIClient {
                     }
                     return result
                 }
+                if httpResp.statusCode == 404 || httpResp.statusCode == 501 {
+                    // Truly legacy gateway without /gateway/cascade/messages: allow fallback below
+                } else {
+                    if let upstreamErr = APIError.upstreamUnavailableIfMatched(
+                        statusCode: httpResp.statusCode,
+                        headers: httpResp.allHeaderFields,
+                        data: data
+                    ) {
+                        throw upstreamErr
+                    }
+                    throw APIError.serverError(statusCode: httpResp.statusCode, message: "HTTP \(httpResp.statusCode)")
+                }
             }
+        } catch let apiErr as APIError {
+            throw apiErr
         } catch {
-            // Fallback to full trajectory fetch if gateway custom endpoint fails
+            // Do NOT silently fall back to heavy full-history GetCascadeTrajectory RPC on timeouts/network drops.
+            throw error
         }
         
         let (status, msgs, steps, tools, dur, title, hasErr, errMsg) = try await fetchTrajectory(cascadeId: cascadeId, baseURL: baseURL)
@@ -165,13 +233,21 @@ extension APIClient {
             duration: dur,
             hasMore: false,
             nextOffset: 0,
+            historyEpoch: nil,
+            incremental: false,
+            deltaFromOffset: 0,
+            truncated: false,
             turnOutline: nil,
             cascadeConfigRaw: nil,
             title: title,
             canProceed: false,
+            proceedDismissed: false,
             proceedArtifactUri: nil,
             pendingInteraction: nil,
             queuedMessages: [],
+            queueMode: nil,
+            managedQueueEnabled: nil,
+            deliveryStrategy: nil,
             runningTasks: [],
             activeModel: nil,
             activeModelName: nil,
@@ -186,10 +262,15 @@ extension APIClient {
             subagents: nil,
             parentConversationId: nil,
             subagentRole: nil,
+            subagentModel: nil,
             suggestedResponses: nil,
+            suggestedResponseSource: nil,
             activeFocus: nil,
             activeFocusStartedAt: nil,
-            activePlan: nil
+            activePlan: nil,
+            branchOrigin: nil,
+            sideQuestions: nil,
+            isScheduledTask: nil
         )
     }
     
@@ -219,7 +300,7 @@ extension APIClient {
             messages.append(ChatMessage(
                 id: toolId,
                 sender: .toolBatch(count: count, tools: allTools),
-                content: String(localized: "已执行 \(count) 次工具调用"),
+                content: String(localized: "已执行 \(count) 次工具调用", locale: AppUILanguage.westernDigitLocale),
                 toolCount: count,
                 toolNames: allTools
             ))
@@ -234,6 +315,7 @@ extension APIClient {
                 let extracted = step.userInput?.extractTextAndSlashCommands() ?? (text: "", slashCommands: [])
                 let text = extracted.text
                 let slashCommands = extracted.slashCommands
+                let quotes = step.userInput?.extractQuotes() ?? []
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let isSystemApproval = trimmed.hasPrefix("Comments on artifact URI:") || trimmed.contains("The user has approved this document")
                 
@@ -244,7 +326,7 @@ extension APIClient {
                     for media in mediaList {
                         if let u = media.uri, !u.isEmpty {
                             if FileIconResolver.isImage(for: u) {
-                                imageUrls.append(resolveMediaURL(u, baseURL: baseURL))
+                                imageUrls.append(resolveMediaURL(u, baseURL: baseURL, cascadeId: cascadeId))
                             } else {
                                 nonImageMediaFiles.append(u)
                             }
@@ -267,8 +349,8 @@ extension APIClient {
                 }
                 
                 var effectiveText = text
-                if !nonImageMediaFiles.isEmpty && !effectiveText.contains(AttachmentRules.blockHeader) {
-                    var lines: [String] = [AttachmentRules.blockHeader]
+                if !nonImageMediaFiles.isEmpty && !AttachmentRules.hasAttachmentBlock(in: effectiveText) {
+                    var lines: [String] = [AttachmentRules.localizedBlockHeader]
                     for rawURI in nonImageMediaFiles {
                         let path = rawURI.hasPrefix("file://") ? String(rawURI.dropFirst(7)) : rawURI
                         let ext = (path as NSString).pathExtension.lowercased()
@@ -290,13 +372,13 @@ extension APIClient {
                 }
                 
                 for u in extractImageURLs(from: effectiveText) {
-                    let resolved = resolveMediaURL(u, baseURL: baseURL)
+                    let resolved = resolveMediaURL(u, baseURL: baseURL, cascadeId: cascadeId)
                     if !imageUrls.contains(resolved) {
                         imageUrls.append(resolved)
                     }
                 }
                 
-                if (!trimmed.isEmpty && !isSystemApproval) || !images.isEmpty || !imageUrls.isEmpty || !nonImageMediaFiles.isEmpty {
+                if (!trimmed.isEmpty && !isSystemApproval) || !images.isEmpty || !imageUrls.isEmpty || !nonImageMediaFiles.isEmpty || !quotes.isEmpty {
                     messages.append(ChatMessage(
                         id: "step-\(idx)",
                         sender: .user,
@@ -304,7 +386,8 @@ extension APIClient {
                         imageDataList: images,
                         imageUrls: imageUrls,
                         stepIndex: idx,
-                        slashCommands: slashCommands.isEmpty ? nil : slashCommands
+                        slashCommands: slashCommands.isEmpty ? nil : slashCommands,
+                        quotes: quotes.isEmpty ? nil : quotes
                     ))
                 }
             } else if type == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" {
@@ -316,7 +399,7 @@ extension APIClient {
                     flushTools()
                     
                     let extracted = extractImageURLs(from: response)
-                    let resolved = extracted.map { resolveMediaURL($0, baseURL: baseURL) }
+                    let resolved = extracted.map { resolveMediaURL($0, baseURL: baseURL, cascadeId: cascadeId) }
                     
                     messages.append(ChatMessage(
                         id: "step-\(idx)",
@@ -366,7 +449,7 @@ extension APIClient {
                     if parsed.isAttempt && prevParsed.isAttempt && Self.normalizeErrKey(prevParsed.baseError) == Self.normalizeErrKey(parsed.baseError) {
                         let newAttempt = max(parsed.attempt, (last.attemptCount ?? prevParsed.attempt) + 1)
                         let maxAttempts = parsed.maxAttempts > 0 ? parsed.maxAttempts : (last.maxAttempts ?? 9)
-                        let retried = String(localized: "已重试 \(newAttempt) 次")
+                        let retried = String(localized: "已重试 \(newAttempt) 次", locale: AppUILanguage.westernDigitLocale)
                         let formatted = "\(parsed.prefix) (attempt \(newAttempt)/\(maxAttempts) · \(retried)): \(parsed.baseError)"
                         messages[messages.count - 1] = ChatMessage(
                             id: last.id,
@@ -379,7 +462,7 @@ extension APIClient {
                         continue
                     } else if !parsed.isAttempt && !prevParsed.isAttempt && Self.normalizeErrKey(last.content) == Self.normalizeErrKey(trimmed) {
                         let count = (last.attemptCount ?? 1) + 1
-                        let retried = String(localized: "已重试 \(count) 次")
+                        let retried = String(localized: "已重试 \(count) 次", locale: AppUILanguage.westernDigitLocale)
                         let formatted = "\(trimmed) (\(retried))"
                         messages[messages.count - 1] = ChatMessage(
                             id: last.id,
@@ -495,12 +578,7 @@ extension APIClient {
         let lastCreated = steps.last(where: { $0.metadata?.createdAt != nil })?.metadata?.createdAt
         
         if let firstStr = firstCreated, let lastStr = lastCreated {
-            let fmtWithFraction = ISO8601DateFormatter()
-            fmtWithFraction.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let fmtStandard = ISO8601DateFormatter()
-            
-            let startDate = fmtWithFraction.date(from: firstStr) ?? fmtStandard.date(from: firstStr)
-            let endDate = fmtWithFraction.date(from: lastStr) ?? fmtStandard.date(from: lastStr)
+            let (startDate, endDate) = Self.parseTrajectoryISODatePair(firstStr, lastStr)
             
             if let start = startDate, let end = endDate {
                 let diff = max(0, Int(end.timeIntervalSince(start)))
@@ -508,11 +586,11 @@ extension APIClient {
                 let minutes = (diff % 3600) / 60
                 let secs = diff % 60
                 if hours > 0 {
-                    durationString = String(localized: "\(hours)小时\(minutes)分")
+                    durationString = String(localized: "\(hours)小时\(minutes)分", locale: AppUILanguage.westernDigitLocale)
                 } else if minutes > 0 {
-                    durationString = String(localized: "\(minutes)分\(secs)秒")
+                    durationString = String(localized: "\(minutes)分\(secs)秒", locale: AppUILanguage.westernDigitLocale)
                 } else {
-                    durationString = String(localized: "\(secs)秒")
+                    durationString = String(localized: "\(secs)秒", locale: AppUILanguage.westernDigitLocale)
                 }
             }
         }
@@ -526,9 +604,41 @@ extension APIClient {
         return (runStatus, messages, steps.count, totalToolsCount, durationString, title, latestTurnHasError, latestTurnErrorMessage)
     }
     
+    private nonisolated struct TrajectoryISOFormatters: @unchecked Sendable {
+        let withFraction: ISO8601DateFormatter
+        let standard: ISO8601DateFormatter
+        init() {
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            self.withFraction = f
+            self.standard = ISO8601DateFormatter()
+        }
+    }
+
+    private nonisolated static let trajectoryISOFormattersLock = OSAllocatedUnfairLock(initialState: TrajectoryISOFormatters())
+    private nonisolated static let attemptErrorRegex = try? NSRegularExpression(
+        pattern: #"(?i)^(.*?)\s*\(attempt\s+(\d+)(?:\s*(?:of|/)\s*(\d+))?(?:\s*[·,]\s*[^)]*)?\)\s*[:：\-]?\s*(.*)$"#,
+        options: .dotMatchesLineSeparators
+    )
+    private nonisolated static let systemMessagePreambleRegex = try? NSRegularExpression(
+        pattern: "(?is)The following is a <SYSTEM_MESSAGE> not actually sent by the user.*?(?:<SYSTEM_MESSAGE>|\\z)",
+        options: []
+    )
+    private nonisolated static let systemMessageBlockRegex = try? NSRegularExpression(
+        pattern: "(?is)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>",
+        options: []
+    )
+
+    private nonisolated static func parseTrajectoryISODatePair(_ firstStr: String, _ lastStr: String) -> (Date?, Date?) {
+        trajectoryISOFormattersLock.withLock { fmts in
+            let s = fmts.withFraction.date(from: firstStr) ?? fmts.standard.date(from: firstStr)
+            let e = fmts.withFraction.date(from: lastStr) ?? fmts.standard.date(from: lastStr)
+            return (s, e)
+        }
+    }
+
     static func parseAttemptError(_ text: String) -> (isAttempt: Bool, prefix: String, attempt: Int, maxAttempts: Int, baseError: String) {
-        let pattern = #"(?i)^(.*?)\s*\(attempt\s+(\d+)(?:\s*(?:of|/)\s*(\d+))?(?:\s*[·,]\s*[^)]*)?\)\s*[:：\-]?\s*(.*)$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .dotMatchesLineSeparators) else {
+        guard let regex = attemptErrorRegex else {
             return (false, "API error", 0, 0, text)
         }
         let ns = text as NSString
@@ -563,13 +673,13 @@ extension APIClient {
         if t.isEmpty { return "" }
         
         // Remove "The following is a <SYSTEM_MESSAGE>..." preamble first
-        if let regex = try? NSRegularExpression(pattern: "(?is)The following is a <SYSTEM_MESSAGE> not actually sent by the user.*?(?:<SYSTEM_MESSAGE>|\\z)", options: []) {
+        if let regex = systemMessagePreambleRegex {
             let range = NSRange(t.startIndex..<t.endIndex, in: t)
             t = regex.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
         }
         
         // Remove <SYSTEM_MESSAGE>...</SYSTEM_MESSAGE> blocks
-        if let regex = try? NSRegularExpression(pattern: "(?is)<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", options: []) {
+        if let regex = systemMessageBlockRegex {
             let range = NSRange(t.startIndex..<t.endIndex, in: t)
             t = regex.stringByReplacingMatches(in: t, options: [], range: range, withTemplate: "")
         }

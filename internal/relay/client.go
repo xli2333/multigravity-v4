@@ -146,6 +146,7 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		HandshakeTimeout:  15 * time.Second,
 		ReadBufferSize:    32 << 10,
 		WriteBufferSize:   32 << 10,
+		WriteBufferPool:   relayClientWSWriteBufferPool,
 		EnableCompression: false,
 	}
 	hdr := http.Header{}
@@ -162,7 +163,14 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		return fmt.Errorf("dial relay: %w", err)
 	}
 
-	wsc := newWSNetConn(ws)
+	wsc := newWSNetConnWithOptions(ws, wsConnOptions{
+		enableWakeDetect: true,
+		onWake: func(gap time.Duration) {
+			if c.logger != nil {
+				c.logger.Info("⏰ [Relay] 检测到主机休眠唤醒，立即探活中继隧道", "sleep_gap", gap.Round(time.Second))
+			}
+		},
+	})
 	sess, err := yamux.Client(wsc, defaultYamuxConfig())
 	if err != nil {
 		_ = wsc.Close()
@@ -182,9 +190,14 @@ func (c *Client) connectAndServe(ctx context.Context) error {
 		c.mu.Unlock()
 	}()
 
+	sessionDone := make(chan struct{})
+	defer close(sessionDone)
 	go func() {
-		<-ctx.Done()
-		_ = sess.Close()
+		select {
+		case <-ctx.Done():
+			_ = sess.Close()
+		case <-sessionDone:
+		}
 	}()
 
 	c.logger.Info("✅ [Relay] 专属中继隧道连接就绪", "url", c.cfg.PublicURL)

@@ -9,6 +9,7 @@ final class SingleImagePreviewController: UIViewController, UIScrollViewDelegate
     let imageView = UIImageView()
     let spinner = UIActivityIndicatorView(style: .large)
     private var loadTask: Task<Void, Never>?
+    private var lastLayoutSize: CGSize = .zero
     
     init(item: IdentifiableImage, onSingleTap: @escaping () -> Void) {
         self.item = item
@@ -67,34 +68,99 @@ final class SingleImagePreviewController: UIViewController, UIScrollViewDelegate
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         spinner.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
-        updateImageFrame()
+        let size = view.bounds.size
+        guard size.width > 0, size.height > 0 else { return }
+        if size != lastLayoutSize {
+            lastLayoutSize = size
+            if scrollView.zoomScale != 1.0 {
+                scrollView.setZoomScale(1.0, animated: false)
+            }
+            updateImageFrame()
+        } else if scrollView.zoomScale <= 1.01 {
+            updateImageFrame()
+        }
     }
     
     private func loadImage() {
-        if let img = item.image {
-            imageView.image = img
-            updateImageFrame()
+        if let url = item.url {
+            if url.isFileURL {
+                if let fallback = item.image {
+                    imageView.image = fallback
+                    updateImageFrame()
+                } else {
+                    spinner.startAnimating()
+                }
+                loadTask?.cancel()
+                loadTask = Task { @MainActor [weak self] in
+                    let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return nil }
+                        return MarkdownImageCache.downsampleSync(data: data, maxPixelSize: 3200)
+                    }.value
+                    guard let self, !Task.isCancelled else { return }
+                    self.spinner.stopAnimating()
+                    if let img = decoded {
+                        self.imageView.image = img
+                        self.updateImageFrame()
+                    }
+                }
+                return
+            }
+
+            let fullURL = APIClient.shared.previewMediaURL(url, mode: .full)
+            let bubbleURL = APIClient.shared.previewMediaURL(url, mode: .thumb)
+
+            // Hit fullscreen preview cache immediately (zero spinner, zero network).
+            if let cachedFull = MarkdownImageCache.shared.image(for: fullURL) {
+                imageView.image = cachedFull
+                updateImageFrame()
+                return
+            }
+
+            // Show instant placeholder (prefer already-loaded bubble preview over L0 thumbnail).
+            let placeholder = MarkdownImageCache.shared.image(for: bubbleURL) ?? item.image
+            if let placeholder {
+                imageView.image = placeholder
+                updateImageFrame()
+            } else {
+                spinner.startAnimating()
+            }
+
+            loadTask?.cancel()
+            loadTask = Task { @MainActor [weak self] in
+                let loaded = await ImageActions.loadImage(url: fullURL)
+                guard let self, !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+                if let img = loaded {
+                    self.imageView.image = img
+                    self.updateImageFrame()
+                }
+            }
+            return
         }
-        
-        guard let url = item.url else { return }
-        
-        if url.isFileURL, let data = try? Data(contentsOf: url), let img = UIImage(data: data) {
+
+        if let img = item.image {
             imageView.image = img
             updateImageFrame()
             return
         }
-        
-        if item.image == nil {
+
+        if let data = item.imageData {
+            if let cached = MarkdownImageCache.shared.cachedInlineImage(for: data) {
+                imageView.image = cached
+                updateImageFrame()
+                return
+            }
             spinner.startAnimating()
-        }
-        loadTask?.cancel()
-        loadTask = Task { @MainActor [weak self] in
-            let loaded = await ImageActions.loadImage(url: url)
-            guard let self, !Task.isCancelled else { return }
-            self.spinner.stopAnimating()
-            if let img = loaded {
-                self.imageView.image = img
-                self.updateImageFrame()
+            loadTask?.cancel()
+            loadTask = Task { @MainActor [weak self] in
+                let decoded = await MarkdownImageCache.decodeOffMainThread(data: data)
+                guard let self, !Task.isCancelled else { return }
+                self.spinner.stopAnimating()
+                if let img = decoded {
+                    MarkdownImageCache.shared.insertInlineImage(img, for: data)
+                    self.imageView.image = img
+                    self.updateImageFrame()
+                }
             }
         }
     }
@@ -205,13 +271,15 @@ final class SingleImagePreviewController: UIViewController, UIScrollViewDelegate
     }
     
     private func saveToPhotosAlbum() {
-        guard let image = imageView.image else {
-            showToast(message: String(localized: "图片正在加载，请稍后重试"), isError: true)
-            return
-        }
-        let fileURL = item.url
+        let fallback = imageView.image
+        let targetItem = item
         Task { @MainActor [weak self] in
-            switch await ImageActions.saveToPhotos(image, fileURL: fileURL) {
+            let resolved = await ImageActions.loadImage(targetItem) ?? fallback
+            guard let image = resolved else {
+                self?.showToast(message: String(localized: "图片正在加载，请稍后重试"), isError: true)
+                return
+            }
+            switch await ImageActions.saveToPhotos(image, fileURL: targetItem.url) {
             case .saved:
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
                 self?.showToast(message: String(localized: "已保存到相册"), isError: false)
@@ -225,11 +293,17 @@ final class SingleImagePreviewController: UIViewController, UIScrollViewDelegate
     }
     
     private func shareImage() {
-        guard let image = imageView.image else {
-            showToast(message: String(localized: "图片正在加载，请稍后重试"), isError: true)
-            return
+        let fallback = imageView.image
+        let targetItem = item
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolved = await ImageActions.loadImage(targetItem) ?? fallback
+            guard let image = resolved else {
+                self.showToast(message: String(localized: "图片正在加载，请稍后重试"), isError: true)
+                return
+            }
+            ImageActions.share(image, from: self, sourceView: self.view)
         }
-        ImageActions.share(image, from: self, sourceView: view)
     }
     
     private func copyImage() {

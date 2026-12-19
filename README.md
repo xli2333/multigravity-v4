@@ -44,7 +44,11 @@
 - **旁问多轮追问与大文件直出优化**：新增 `POST /gateway/btw/reply` 多轮追问接口并在 `GET /gateway/btw/status` 返回隔离父会话历史的 `turns` 数组；`GzipHandler` 跳过 `HEAD` 探测以及 `.docx/.xlsx/.pptx` / 二进制文件，保留原始 `Content-Length` 以完整支持移动端并发 `Range` 分片下载。
 - **适配 Antigravity 2.42+ 纯 HTTP 上游与隧道稳态**：支持 `httpsPort: 0` / `httpPort` 自动探测与全链路动态 `http/https`、`ws/wss` 代理，补齐 2.42+ 桌面端 `?v=` 哈希资源与 `/workers/*`、`/i18n/*`、提示音代理，并修复 Windows WinGet `cloudflared` 符号链接校验超时。
 
-### 近期版本更新日志（v4.0.2 – v4.0.11 + Gateway）
+### 近期版本更新日志（v4.0.2 – v4.0.12 + Gateway v1.3.7）
+- **v4.0.12（上游 v1.3.7 / iOS 1.3.8 精选桥接）**：在 100% 保留 v4 四栏纯矢量架构、双主题、多轮 `/btw`、4 路分片下载、永久磁盘缓存、静默保活、组合小组件与 Watch 工程的前提下，桥接了上游核心升级：
+  - **Gateway（v1.3.7）**：Antigravity `2.42.0+` 原生下一句预测（`GetSuggestedUserInput`）、智能翻译与多翻译后端、压缩后自动回灌（`git diff` + 按项目作用域过滤）、网关内存瘦身与 `Inspector` 缓存、以及 `agy CLI 1.6.0` 托管与 `-dual` 双上游支持。
+  - **对话交互与渲染**：对话内关键词搜索定位、大爆炸分词自由选词与原生 `Quote` 引用、行内代码轻点复制与外部链接操作菜单、`/btw` 升级为独立会话 + 单旁问轻量模型切换、审批卡片可折叠 MCP `toolArguments`、单对话只读访客分享、超长对话滚动稳态（`ChatMessageWindow`）、离线 `KaTeX / LaTeX` 公式渲染与 iOS 27 `ActivityKit` 防死锁加固。
+  - **附件、系统扩展与驾驶舱**：PencilKit 图片标注编辑器 + iOS 系统分享扩展 `ShareExtension`（支持重签后 `embedded.mobileprovision` App Group 动态识别）、驾驶舱 **3D 备用重置券金库**、**iPad 可选完整桌面工作台视图**、远程按需一键唤醒电脑端 Antigravity、双向已读未读同步、Native Memory、项目归档 / 会话移至项目与只读生命周期 Hooks 审阅。
 - **Gateway（Antigravity 2.42 适配）**：适配 Antigravity `2.42.0+` 纯 HTTP 本地端口（`httpsPort: 0` / `httpPort`）与动态 `http`/`ws` 代理、桌面端哈希静态资源与 `/workers/*`、Windows 统一凭据槽清理，以及 WinGet `cloudflared` 符号链接探测超时修复。
 - **v4.0.9**：修复 `/btw` 旁路快问回复时误开新旁问的问题，支持单旁问内多轮对话并新增右上角 **`+`** / **`＋ 新旁问`** 新建按钮（iOS / Web / Gateway 同步）；新增 iOS 大文件（`≥ 4 MB`）4 路并发 2 MB `Range` 分片下载与单分片自动重试，并优化网关 `HEAD`/Office/二进制文件的 gzip 跳过逻辑。
 - **Gateway 稳定性更新**：解除本地超长对话 64 MB 截断上限（改为 >8 MB 流式解码 + 无硬上限），修复客户端断连 `readBodyToPool` 空指针 Panic 与汇总 Map 并发竞态，新增单元测试覆盖。
@@ -76,7 +80,7 @@ go build -o mgy ./cmd/gateway
 
 ### 2. iOS 无签名包（GitHub Actions 自动构建）
 本仓库通过 [.github/workflows/build_ios_ipa.yml](.github/workflows/build_ios_ipa.yml) 自动编译产出无签名测试包（发布于本仓库 [Releases](../../releases)），仅供个人自签或本地开发测试：
-- `Multigravity-v4.0-ios-only-unsigned.ipa` / `Multigravity-v4.0.9-build409-ios.ipa`：纯手机端 + 桌面小组件扩展（适用于常规个人证书自签工具导入安装）。
+- `Multigravity-v4.0-ios-only-unsigned.ipa` / `Multigravity-v4.0.12-build412-ios.ipa`：纯手机端 + 桌面小组件 + 系统分享扩展（适用于常规个人证书自签工具导入安装）。
 - `Multigravity-v4.0-unsigned.ipa`：完整包（额外内嵌 `MultigravityWatch.app` 手表端，需配合包含手表设备 UDID 的开发证书或 Mac Xcode 真机签名方可同步至 Apple Watch）。
 
 ---

@@ -40,9 +40,10 @@ jobs:
       - name: Package Full IPA (iOS + Apple Watch) & iOS-Only Fallback IPA
         run: |
           cd ios/build_ipa/Build/Products/Release-iphoneos
+          ls -la Multigravity.app/PlugIns || true
           ls -la Multigravity.app/Watch || true
 
-          # 1. Full IPA (iPhone + ActivityExtension + MultigravityWatch + WatchWidgets)
+          # 1. Full IPA (iPhone + ActivityExtension + ShareExtension + MultigravityWatch + WatchWidgets)
           rm -rf Payload
           mkdir -p Payload
           cp -R Multigravity.app Payload/
@@ -51,7 +52,7 @@ jobs:
           # 2. Fallback iOS-only IPA (for signers without watchOS provisioning profile support)
           rm -rf Payload/Multigravity.app/Watch
           ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/Multigravity-v4.0-ios-only-unsigned.ipa"
-          cp "$GITHUB_WORKSPACE/Multigravity-v4.0-ios-only-unsigned.ipa" "$GITHUB_WORKSPACE/Multigravity-v4.0.11-build411-ios.ipa"
+          cp "$GITHUB_WORKSPACE/Multigravity-v4.0-ios-only-unsigned.ipa" "$GITHUB_WORKSPACE/Multigravity-v4.0.12-build412-ios.ipa"
 
           ls -lh "$GITHUB_WORKSPACE"/*.ipa
 
@@ -76,5 +77,5 @@ jobs:
           files: |
             Multigravity-v4.0-unsigned.ipa
             Multigravity-v4.0-ios-only-unsigned.ipa
-            Multigravity-v4.0.11-build411-ios.ipa
+            Multigravity-v4.0.12-build412-ios.ipa
           prerelease: false

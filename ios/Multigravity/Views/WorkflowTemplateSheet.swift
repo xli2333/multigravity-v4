@@ -99,7 +99,7 @@ enum WorkflowTemplateStyle {
         ColorOption(key: "indigo", color: .indigo, label: String(localized: "靛蓝")),
         ColorOption(key: "green", color: .green, label: String(localized: "翠绿")),
         ColorOption(key: "blue", color: .blue, label: String(localized: "湛蓝")),
-        ColorOption(key: "purple", color: .purple, label: String(localized: "亮紫")),
+        ColorOption(key: "cyan", color: .cyan, label: String(localized: "天青")),
         ColorOption(key: "orange", color: .orange, label: String(localized: "活力橙")),
         ColorOption(key: "red", color: .red, label: String(localized: "珊瑚红")),
         ColorOption(key: "teal", color: .teal, label: String(localized: "青碧"))
@@ -107,7 +107,28 @@ enum WorkflowTemplateStyle {
 
     static func normalizedIconKey(_ key: String) -> String {
         if key == "star" { return "build" }
+        if let slashKey = WorkflowTemplateDefaults.slashIconKey(from: key) {
+            return "\(WorkflowTemplateDefaults.slashIconPrefix)\(slashKey)"
+        }
         return icons.contains(where: { $0.key == key }) ? key : "workflow"
+    }
+
+    static func slashIconLabel(for slashKey: String) -> String {
+        switch slashKey {
+        case "swarm_bee": return "/swarm"
+        case "chat_add_on": return "/btw"
+        case "ballot": return "/plan"
+        case "forum": return "/grill-me"
+        case "timer": return "/goal"
+        case "collapse_all": return "/compact"
+        case "schedule": return "/automation"
+        case "language": return "/browser"
+        case "graph_2": return "/teamwork"
+        case "lightbulb_2": return "/learn"
+        case "bolt": return "/boost"
+        case "code_blocks": return String(localized: "技能")
+        default: return String(localized: "系统")
+        }
     }
 
     static func pathData(for key: String) -> String {
@@ -217,16 +238,32 @@ struct WorkflowVectorIconView: View {
     var color: Color = .primary
 
     var body: some View {
-        WorkflowVectorIconShape(iconKey: iconKey)
-            .stroke(
-                color,
-                style: StrokeStyle(
-                    lineWidth: max(1.4, size * (2.1 / 24.0)),
-                    lineCap: .round,
-                    lineJoin: .round
+        if let slashKey = WorkflowTemplateDefaults.slashIconKey(from: iconKey) {
+            if slashKey == "swarm_bee" {
+                SwarmPixelBeeSpriteView(
+                    name: "coordinator",
+                    pose: .landed,
+                    width: size * 1.22,
+                    height: size
                 )
-            )
-            .frame(width: size, height: size)
+            } else {
+                SlashCommandShape(iconKey: slashKey)
+                    .fill(style: FillStyle(eoFill: false))
+                    .foregroundColor(color)
+                    .frame(width: size, height: size)
+            }
+        } else {
+            WorkflowVectorIconShape(iconKey: iconKey)
+                .stroke(
+                    color,
+                    style: StrokeStyle(
+                        lineWidth: max(1.4, size * (2.1 / 24.0)),
+                        lineCap: .round,
+                        lineJoin: .round
+                    )
+                )
+                .frame(width: size, height: size)
+        }
     }
 }
 
@@ -242,7 +279,7 @@ public final class WorkflowTemplateStore {
     public var syncError: String?
 
     private init() {
-        let cached = Self.loadCache() ?? WorkflowTemplateDefaults.all
+        let cached = Self.loadCache() ?? WorkflowTemplateDefaults.canonicalAll
         self.templates = WorkflowTemplateRecord.partitioned(cached)
     }
 
@@ -311,7 +348,7 @@ public final class WorkflowTemplateStore {
     }
 
     public func resetToDefaults() {
-        let defaults = WorkflowTemplateRecord.partitioned(WorkflowTemplateDefaults.all)
+        let defaults = WorkflowTemplateRecord.partitioned(WorkflowTemplateDefaults.canonicalAll)
         templates = defaults
         Self.saveCache(defaults)
         syncError = nil
@@ -372,6 +409,8 @@ public struct WorkflowTemplateSheet: View {
     @State private var swipedId: String?
     @State private var horizontalSwipingId: String?
     @State private var guideDismissed: Bool = UserDefaults.standard.bool(forKey: guideDismissedKey)
+    @State private var availableSlashCommands: [SlashCommandOption]
+    @State private var isLoadingSlashCommands = false
 
     // Cross-section drag-and-drop state
     @State private var draggingId: String?
@@ -390,8 +429,13 @@ public struct WorkflowTemplateSheet: View {
 
     public let onSelectTemplate: (String) -> Void
 
-    public init(initialEditing: Bool = false, onSelectTemplate: @escaping (String) -> Void) {
+    public init(
+        initialEditing: Bool = false,
+        slashCommands: [SlashCommandOption] = [],
+        onSelectTemplate: @escaping (String) -> Void
+    ) {
         self._isEditing = State(initialValue: initialEditing)
+        self._availableSlashCommands = State(initialValue: slashCommands)
         self.onSelectTemplate = onSelectTemplate
     }
 
@@ -596,7 +640,9 @@ public struct WorkflowTemplateSheet: View {
             .sheet(item: $editorDraft) { draft in
                 WorkflowTemplateEditorSheet(
                     isNew: draft.isNew,
-                    initial: draft.record
+                    initial: draft.record,
+                    slashCommands: availableSlashCommands,
+                    isLoadingSlashCommands: isLoadingSlashCommands
                 ) { saved in
                     store.upsert(saved)
                 }
@@ -610,7 +656,15 @@ public struct WorkflowTemplateSheet: View {
                 Text("将恢复为系统初始的 4 个模板，当前自定义模板、快捷菜单配置和排序会被替换。")
             }
             .task {
-                await store.refresh()
+                async let refreshTask: Void = store.refresh()
+                if availableSlashCommands.isEmpty, let url = AppSettings.shared.serverURL {
+                    isLoadingSlashCommands = true
+                    if let fetched = try? await APIClient.shared.fetchSlashCommands(baseURL: url), !fetched.isEmpty {
+                        availableSlashCommands = fetched
+                    }
+                    isLoadingSlashCommands = false
+                }
+                await refreshTask
             }
         }
         .presentationDetents([.large])
@@ -623,6 +677,8 @@ public struct WorkflowTemplateSheet: View {
             Text(title)
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundColor(.primary)
+                .lineLimit(1)
+                .layoutPriority(1)
             Text("\(count)")
                 .font(.system(size: 11.5, weight: .semibold))
                 .foregroundColor(.secondary)
@@ -630,11 +686,13 @@ public struct WorkflowTemplateSheet: View {
                 .padding(.vertical, 1)
                 .background(Color(uiColor: .tertiarySystemFill))
                 .clipShape(Capsule())
+                .layoutPriority(1)
             Spacer(minLength: 8)
             Text(subtitle)
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
         .padding(.horizontal, 2)
     }
@@ -727,7 +785,7 @@ public struct WorkflowTemplateSheet: View {
             onSelect: {
                 swipedId = nil
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                onSelectTemplate(item.templatePrompt)
+                onSelectTemplate(item.localizedTemplatePrompt)
                 dismiss()
             },
             onEdit: {
@@ -1004,7 +1062,7 @@ private struct WorkflowQuickGuideBanner: View {
                     .font(.system(size: 8.5, weight: .bold))
                     .foregroundColor(.indigo)
 
-                Text("Workflow")
+                Text("工作流")
                     .font(.system(size: 7.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .padding(.horizontal, 6)
@@ -1096,7 +1154,8 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
 
     var body: some View {
         let iconColor = WorkflowTemplateStyle.color(for: item.color)
-        let displaySubtitle = item.subtitle.isEmpty ? item.templatePrompt : item.subtitle
+        let displayTitle = item.localizedTitle
+        let displaySubtitle = item.localizedSubtitle.isEmpty ? item.localizedTemplatePrompt : item.localizedSubtitle
 
         ZStack(alignment: .trailing) {
             Button(action: onDelete) {
@@ -1115,7 +1174,7 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
             .opacity(deleteRevealProgress)
             .scaleEffect(0.72 + 0.28 * deleteRevealProgress)
             .allowsHitTesting(isSwiped)
-            .accessibilityLabel("删除 \(item.title)")
+            .accessibilityLabel("删除 \(displayTitle)")
 
             HStack(spacing: 12) {
                 if isEditing {
@@ -1135,7 +1194,7 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title)
+                    Text(displayTitle)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundColor(.primary)
                         .lineLimit(1)
@@ -1149,7 +1208,7 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
                 Spacer(minLength: 4)
 
                 if !isEditing {
-                    Image(systemName: "chevron.right")
+                    Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(Color(uiColor: .tertiaryLabel))
                 }
@@ -1217,6 +1276,8 @@ private struct WorkflowTemplateEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let isNew: Bool
+    let slashCommands: [SlashCommandOption]
+    let isLoadingSlashCommands: Bool
     let onSave: (WorkflowTemplateRecord) -> Void
 
     @State private var id: String
@@ -1226,22 +1287,83 @@ private struct WorkflowTemplateEditorSheet: View {
     @State private var color: String
     @State private var templatePrompt: String
     @State private var inQuickMenu: Bool
+    @State private var showAllSlashPicker = false
 
-    init(isNew: Bool, initial: WorkflowTemplateRecord, onSave: @escaping (WorkflowTemplateRecord) -> Void) {
+    init(
+        isNew: Bool,
+        initial: WorkflowTemplateRecord,
+        slashCommands: [SlashCommandOption] = [],
+        isLoadingSlashCommands: Bool = false,
+        onSave: @escaping (WorkflowTemplateRecord) -> Void
+    ) {
         self.isNew = isNew
+        self.slashCommands = slashCommands
+        self.isLoadingSlashCommands = isLoadingSlashCommands
         self.onSave = onSave
         _id = State(initialValue: initial.id)
-        _title = State(initialValue: initial.title)
-        _subtitle = State(initialValue: initial.subtitle)
+        _title = State(initialValue: initial.localizedTitle)
+        _subtitle = State(initialValue: initial.localizedSubtitle)
         _icon = State(initialValue: WorkflowTemplateStyle.normalizedIconKey(initial.icon))
         _color = State(initialValue: initial.color)
-        _templatePrompt = State(initialValue: initial.templatePrompt)
+        _templatePrompt = State(initialValue: initial.localizedTemplatePrompt)
         _inQuickMenu = State(initialValue: initial.inQuickMenu)
     }
 
     private var canSave: Bool {
         !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !templatePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var quickSlashItems: [SlashCommandOption] {
+        WorkflowTemplateDefaults.quickSlashCandidates(
+            from: slashCommands,
+            localUsageCounts: SlashUsageLocalStore.counts(),
+            limit: 6
+        )
+    }
+
+    private var displayedIcons: [WorkflowTemplateStyle.IconOption] {
+        var dynamicKeys: [String] = []
+        if let currentSlash = WorkflowTemplateDefaults.slashIconKey(from: icon) {
+            dynamicKeys.append("\(WorkflowTemplateDefaults.slashIconPrefix)\(currentSlash)")
+        }
+        if let promptSlash = WorkflowTemplateDefaults.leadingSlashIconKey(
+            from: templatePrompt,
+            availableCommands: slashCommands
+        ), !dynamicKeys.contains(promptSlash) {
+            dynamicKeys.append(promptSlash)
+        }
+        guard !dynamicKeys.isEmpty else { return WorkflowTemplateStyle.icons }
+        let prefix = dynamicKeys.compactMap { fullKey -> WorkflowTemplateStyle.IconOption? in
+            guard let slashKey = WorkflowTemplateDefaults.slashIconKey(from: fullKey) else { return nil }
+            return WorkflowTemplateStyle.IconOption(
+                key: fullKey,
+                pathData: "",
+                label: WorkflowTemplateStyle.slashIconLabel(for: slashKey)
+            )
+        }
+        return prefix + WorkflowTemplateStyle.icons
+    }
+
+    private func applyQuickSlash(_ cmd: SlashCommandOption) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let updated = WorkflowTemplateDefaults.applyQuickSlashToDraft(
+            command: cmd,
+            isNew: isNew,
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            color: color,
+            templatePrompt: templatePrompt,
+            inQuickMenu: inQuickMenu
+        )
+        title = updated.title
+        subtitle = updated.subtitle
+        icon = WorkflowTemplateStyle.normalizedIconKey(updated.icon)
+        color = updated.color
+        templatePrompt = updated.templatePrompt
+        inQuickMenu = updated.inQuickMenu
     }
 
     var body: some View {
@@ -1289,7 +1411,7 @@ private struct WorkflowTemplateEditorSheet: View {
 
                     let selectedColor = WorkflowTemplateStyle.color(for: color)
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 5), spacing: 10) {
-                        ForEach(WorkflowTemplateStyle.icons) { ic in
+                        ForEach(displayedIcons) { ic in
                             let active = icon == ic.key
                             Button {
                                 icon = ic.key
@@ -1299,6 +1421,7 @@ private struct WorkflowTemplateEditorSheet: View {
                                     size: 20,
                                     color: active ? selectedColor : .secondary
                                 )
+                                .opacity(ic.key == "slash:swarm_bee" && !active ? 0.72 : 1.0)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 40)
                                 .background(active ? selectedColor.opacity(0.16) : Color(uiColor: .tertiarySystemFill))
@@ -1316,6 +1439,50 @@ private struct WorkflowTemplateEditorSheet: View {
                 }
 
                 Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ForEach(quickSlashItems) { cmd in
+                                Button {
+                                    applyQuickSlash(cmd)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        SlashCommandIconView(name: cmd.name, icon: cmd.icon, kind: cmd.kind, size: 12)
+                                        Text("/\(cmd.name)")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(.indigo)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.indigo.opacity(0.11))
+                                    .overlay(
+                                        Capsule().strokeBorder(Color.indigo.opacity(0.22), lineWidth: 0.6)
+                                    )
+                                    .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            Button {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showAllSlashPicker = true
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("全部")
+                                        .font(.system(size: 12, weight: .medium))
+                                }
+                                .foregroundColor(.secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(Color(uiColor: .tertiarySystemFill))
+                                .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.vertical, 2)
+                    }
+
                     ZStack(alignment: .topLeading) {
                         if templatePrompt.isEmpty {
                             Text("输入提示词或 /workflow、/plan 等命令模板...")
@@ -1336,6 +1503,15 @@ private struct WorkflowTemplateEditorSheet: View {
             }
             .navigationTitle(isNew ? String(localized: "新增 Workflow") : String(localized: "编辑 Workflow"))
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showAllSlashPicker) {
+                WorkflowAllSlashPickerSheet(
+                    commands: slashCommands,
+                    isLoading: isLoadingSlashCommands
+                ) { picked in
+                    applyQuickSlash(picked)
+                    showAllSlashPicker = false
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
@@ -1344,7 +1520,7 @@ private struct WorkflowTemplateEditorSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存") {
-                        let saved = WorkflowTemplateRecord(
+                        let saved = WorkflowTemplateDefaults.canonicalizeForPersistence(WorkflowTemplateRecord(
                             id: id,
                             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
                             subtitle: subtitle.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1352,7 +1528,7 @@ private struct WorkflowTemplateEditorSheet: View {
                             color: color,
                             templatePrompt: templatePrompt.trimmingCharacters(in: .whitespacesAndNewlines),
                             inQuickMenu: inQuickMenu
-                        )
+                        ))
                         onSave(saved)
                         dismiss()
                     }
@@ -1363,5 +1539,116 @@ private struct WorkflowTemplateEditorSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+private struct WorkflowAllSlashPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let commands: [SlashCommandOption]
+    let isLoading: Bool
+    let onPick: (SlashCommandOption) -> Void
+
+    @State private var query: String = ""
+
+    private var filteredAll: [SlashCommandOption] {
+        let base = WorkflowTemplateDefaults.allSlashPickerCommands(
+            from: commands,
+            localUsageCounts: SlashUsageLocalStore.counts()
+        )
+        return SlashCommandFilter.filter(base, query: query)
+    }
+
+    private var systemItems: [SlashCommandOption] {
+        filteredAll.filter { $0.kind.lowercased() != "skill" }
+    }
+
+    private var skillItems: [SlashCommandOption] {
+        filteredAll.filter { $0.kind.lowercased() == "skill" }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isLoading && commands.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在读取命令与技能...")
+                            .font(.system(size: 14))
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.vertical, 8)
+                } else if filteredAll.isEmpty {
+                    Text("没有匹配的命令或技能")
+                        .font(.system(size: 14))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                        .padding(.vertical, 20)
+                } else {
+                    if !systemItems.isEmpty {
+                        Section("系统") {
+                            ForEach(systemItems) { cmd in
+                                slashRow(cmd)
+                            }
+                        }
+                    }
+                    if !skillItems.isEmpty {
+                        Section("技能") {
+                            ForEach(skillItems) { cmd in
+                                slashRow(cmd)
+                            }
+                        }
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: Text("搜索"))
+            .navigationTitle("斜杠命令与技能")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private func slashRow(_ cmd: SlashCommandOption) -> some View {
+        Button {
+            onPick(cmd)
+        } label: {
+            HStack(spacing: 10) {
+                SlashCommandIconView(name: cmd.name, icon: cmd.icon, kind: cmd.kind, size: 16)
+                    .foregroundColor(.indigo)
+                    .frame(width: 24, height: 24)
+                    .background(Color.indigo.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("/\(cmd.name)")
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundColor(.primary)
+                        if !cmd.title.isEmpty && cmd.title.lowercased() != cmd.name.lowercased() {
+                            Text(cmd.title)
+                                .font(.system(size: 12))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    if !cmd.description.isEmpty {
+                        Text(cmd.description)
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }

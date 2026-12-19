@@ -8,22 +8,33 @@ public struct AudioRecordingActivityWidget: Widget {
     public var body: some WidgetConfiguration {
         ActivityConfiguration(for: AudioRecordingActivityAttributes.self) { context in
             AudioRecordingLockScreenView(context: context)
+                .environment(\.layoutDirection, isWidgetRTLLocale() ? .rightToLeft : .leftToRight)
+                .applyWidgetWesternDigits()
                 .widgetURL(URL(string: "antigravity://cascade/\(context.attributes.cascadeId)"))
         } dynamicIsland: { context in
-            DynamicIsland {
+            let widgetDirection: LayoutDirection = isWidgetRTLLocale() ? .rightToLeft : .leftToRight
+            return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     expandedLeadingView(context: context)
+                        .environment(\.layoutDirection, widgetDirection)
+                        .applyWidgetWesternDigits()
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     expandedTrailingView(context: context)
+                        .environment(\.layoutDirection, .leftToRight)
+                        .applyWidgetWesternDigits()
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     expandedBottomView(context: context)
+                        .environment(\.layoutDirection, widgetDirection)
+                        .applyWidgetWesternDigits()
                 }
             } compactLeading: {
                 compactLeadingView(context: context)
             } compactTrailing: {
                 compactTrailingView(context: context)
+                    .environment(\.layoutDirection, .leftToRight)
+                    .applyWidgetWesternDigits()
             } minimal: {
                 minimalView(context: context)
             }
@@ -60,7 +71,8 @@ public struct AudioRecordingActivityWidget: Widget {
                     Text(context.state.recordingStartDate, style: .timer)
                         .font(.system(size: 13, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(.white),
+                        .foregroundColor(.white)
+                        .applyWidgetWesternDigits(),
                     alignment: .trailing
                 )
                 .frame(width: isOverHour ? 62 : 44, alignment: .trailing)
@@ -90,7 +102,8 @@ public struct AudioRecordingActivityWidget: Widget {
             }
             .frame(width: 28, height: 28)
             
-            Text(resolvedRecordingTitle(context.state.conversationTitle))
+            let hideTitle = QuotaWidgetStore.shared.loadLiveActivitySummaryVisibility().hidesDynamicIslandDetails
+            Text(hideTitle ? String(localized: "录音中") : resolvedRecordingTitle(context.state.conversationTitle))
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(1)
@@ -111,6 +124,7 @@ public struct AudioRecordingActivityWidget: Widget {
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(Color.white.opacity(0.95))
+                    .applyWidgetWesternDigits()
             }
         }
         .padding(.trailing, 4)
@@ -119,7 +133,7 @@ public struct AudioRecordingActivityWidget: Widget {
     @ViewBuilder
     private func expandedBottomView(context: ActivityViewContext<AudioRecordingActivityAttributes>) -> some View {
         HStack(spacing: 12) {
-            Link(destination: URL(string: "antigravity://recording?action=stop&cascadeId=\(context.state.cascadeId)")!) {
+            Link(destination: recordingActionURL(action: "stop", cascadeId: context.state.cascadeId, actionToken: context.state.actionToken)) {
                 HStack(spacing: 6) {
                     Image(systemName: "stop.circle.fill")
                         .font(.system(size: 15, weight: .semibold))
@@ -133,7 +147,7 @@ public struct AudioRecordingActivityWidget: Widget {
                 .clipShape(Capsule())
             }
             
-            Link(destination: URL(string: "antigravity://recording?action=send&cascadeId=\(context.state.cascadeId)")!) {
+            Link(destination: recordingActionURL(action: "send", cascadeId: context.state.cascadeId, actionToken: context.state.actionToken)) {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.up.circle.fill")
                         .font(.system(size: 15, weight: .semibold))
@@ -153,10 +167,15 @@ public struct AudioRecordingActivityWidget: Widget {
     }
 }
 
-// MARK: - Lock Screen Live Activity View
+// MARK: - Lock Screen Live Activity View (Unified Pure Liquid Glass)
 
 public struct AudioRecordingLockScreenView: View {
     let context: ActivityViewContext<AudioRecordingActivityAttributes>
+    @Environment(\.isLuminanceReduced) private var isLuminanceReduced
+
+    private var textShadowColor: Color {
+        Color.black.opacity(0.28)
+    }
     
     public init(context: ActivityViewContext<AudioRecordingActivityAttributes>) {
         self.context = context
@@ -168,10 +187,10 @@ public struct AudioRecordingLockScreenView: View {
             HStack(alignment: .center, spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white.opacity(0.12))
+                        .fill(Color.black.opacity(0.28))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.white.opacity(0.1), lineWidth: 0.8)
+                                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
                         )
                     Image("AppLogoTransparent")
                         .renderingMode(.original)
@@ -181,10 +200,12 @@ public struct AudioRecordingLockScreenView: View {
                 }
                 .frame(width: 36, height: 36)
                 
-                Text(resolvedRecordingTitle(context.state.conversationTitle))
+                let hideTitle = QuotaWidgetStore.shared.loadLiveActivitySummaryVisibility().hidesLockScreenDetails
+                Text(hideTitle ? String(localized: "录音中") : resolvedRecordingTitle(context.state.conversationTitle))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(.white)
+                    .foregroundColor(isLuminanceReduced ? Color.white.opacity(0.88) : .white)
                     .lineLimit(1)
+                    .shadow(color: textShadowColor, radius: 1.5, x: 0, y: 0.5)
                 
                 Spacer(minLength: 8)
                 
@@ -192,18 +213,23 @@ public struct AudioRecordingLockScreenView: View {
                     Text(formatRecordingDuration(context.state.pausedDuration))
                         .font(.system(size: 16, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(.orange)
+                        .foregroundColor(Color(red: 1.0, green: 0.78, blue: 0.42))
+                        .shadow(color: textShadowColor, radius: 1.5, x: 0, y: 0.5)
+                        .environment(\.layoutDirection, .leftToRight)
                 } else {
                     Text(context.state.recordingStartDate, style: .timer)
                         .font(.system(size: 16, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundColor(Color.white.opacity(0.9))
+                        .foregroundColor(isLuminanceReduced ? Color.white.opacity(0.82) : Color.white.opacity(0.95))
+                        .shadow(color: textShadowColor, radius: 1.5, x: 0, y: 0.5)
+                        .applyWidgetWesternDigits()
+                        .environment(\.layoutDirection, .leftToRight)
                 }
             }
             
-            // Bottom Row: Two buttons side by side
+            // Bottom Row: Two buttons side by side (Dark-glass + Indigo-glass capsules for crisp Clear Liquid Glass legibility)
             HStack(spacing: 12) {
-                Link(destination: URL(string: "antigravity://recording?action=stop&cascadeId=\(context.state.cascadeId)")!) {
+                Link(destination: recordingActionURL(action: "stop", cascadeId: context.state.cascadeId, actionToken: context.state.actionToken)) {
                     HStack(spacing: 6) {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 16, weight: .semibold))
@@ -213,11 +239,15 @@ public struct AudioRecordingLockScreenView: View {
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
-                    .background(Color.white.opacity(0.18))
+                    .background(Color.black.opacity(0.32))
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.white.opacity(0.20), lineWidth: 0.8)
+                    )
                     .clipShape(Capsule())
                 }
                 
-                Link(destination: URL(string: "antigravity://recording?action=send&cascadeId=\(context.state.cascadeId)")!) {
+                Link(destination: recordingActionURL(action: "send", cascadeId: context.state.cascadeId, actionToken: context.state.actionToken)) {
                     HStack(spacing: 6) {
                         Image(systemName: "arrow.up.circle.fill")
                             .font(.system(size: 16, weight: .semibold))
@@ -227,15 +257,19 @@ public struct AudioRecordingLockScreenView: View {
                     .foregroundColor(.white)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
-                    .background(Color.white.opacity(0.24))
+                    .background(Color(red: 0.22, green: 0.42, blue: 0.94).opacity(0.76))
+                    .overlay(
+                        Capsule()
+                            .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                    )
                     .clipShape(Capsule())
                 }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .activityBackgroundTint(Color(red: 0.12, green: 0.12, blue: 0.13))
-        .activitySystemActionForegroundColor(.white)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .mgyLiveActivityLiquidGlassPlatter()
     }
 }
 
@@ -249,13 +283,29 @@ private func resolvedRecordingTitle(_ title: String) -> String {
     return String(localized: "录音中 · \(trimmed)")
 }
 
+private func recordingActionURL(action: String, cascadeId: String, actionToken: String?) -> URL {
+    var comps = URLComponents()
+    comps.scheme = "antigravity"
+    comps.host = "recording"
+    var items = [
+        URLQueryItem(name: "action", value: action),
+        URLQueryItem(name: "cascadeId", value: cascadeId)
+    ]
+    if let token = actionToken, !token.isEmpty {
+        items.append(URLQueryItem(name: "token", value: token))
+    }
+    comps.queryItems = items
+    return comps.url ?? URL(string: "antigravity://recording")!
+}
+
 private func formatRecordingDuration(_ duration: TimeInterval) -> String {
     let totalSeconds = max(0, Int(duration))
-    let minutes = totalSeconds / 60
     let seconds = totalSeconds % 60
     if totalSeconds >= 3600 {
         let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
         return String(format: "%02d:%02d:%02d", hours, minutes, seconds)
     }
+    let minutes = totalSeconds / 60
     return String(format: "%02d:%02d", minutes, seconds)
 }

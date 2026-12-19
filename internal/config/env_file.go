@@ -1,24 +1,26 @@
 package config
 
 import (
-	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"antigravity-mobile/internal/securefile"
 )
 
-// GetActiveEnvPath finds the most appropriate .env file to update.
+// GetActiveEnvPath returns the active .env file path to update.
 // Priority:
-// 1. Current working directory .env (if exists)
-// 2. Global user ~/.multigravity/.env (default and created if needed)
+// 1. Explicit MULTIGRAVITY_ENV environment variable (if non-empty)
+// 2. Global user data directory (~/.multigravity/.env or MULTIGRAVITY_DATA_DIR/.env)
+// Never falls back to CWD ./.env to avoid polluting or trusting arbitrary workspace files.
 func GetActiveEnvPath() string {
-	// Check current directory first
-	if fi, err := os.Stat(".env"); err == nil && !fi.IsDir() {
-		if abs, err := filepath.Abs(".env"); err == nil {
+	if custom := strings.TrimSpace(os.Getenv("MULTIGRAVITY_ENV")); custom != "" {
+		if abs, err := filepath.Abs(custom); err == nil {
 			return abs
 		}
-		return ".env"
+		return custom
 	}
 
 	// Global data dir
@@ -34,6 +36,19 @@ func UpdateEnvVariables(updates map[string]string) (string, error) {
 		return "", nil
 	}
 
+	// SEC: Reject CR/LF/NUL injection in keys or values (and '=' or blank keys) before touching disk.
+	for k, v := range updates {
+		if strings.TrimSpace(k) == "" {
+			return "", fmt.Errorf("invalid env variable key: must not be empty")
+		}
+		if strings.ContainsAny(k, "=\r\n\x00") {
+			return "", fmt.Errorf("invalid env variable key %q: contains forbidden characters", k)
+		}
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return "", fmt.Errorf("invalid env variable value for %q: contains forbidden newline or NUL character", k)
+		}
+	}
+
 	targetPath := GetActiveEnvPath()
 	targetDir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(targetDir, 0700); err != nil {
@@ -44,11 +59,14 @@ func UpdateEnvVariables(updates map[string]string) (string, error) {
 	var existingContent []byte
 	if b, err := os.ReadFile(targetPath); err == nil {
 		existingContent = b
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return targetPath, fmt.Errorf("failed to read existing env file: %w", err)
 	}
 
-	scanner := bufio.NewScanner(strings.NewReader(string(existingContent)))
-	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+	if len(existingContent) > 0 {
+		raw := strings.ReplaceAll(string(existingContent), "\r\n", "\n")
+		raw = strings.TrimSuffix(raw, "\n")
+		lines = strings.Split(raw, "\n")
 	}
 
 	handled := make(map[string]bool)
@@ -97,18 +115,17 @@ func UpdateEnvVariables(updates map[string]string) (string, error) {
 		output += "\n"
 	}
 
-	tmpFile := targetPath + ".tmp"
-	if err := os.WriteFile(tmpFile, []byte(output), 0600); err != nil {
-		return targetPath, fmt.Errorf("failed to write tmp env file: %w", err)
-	}
-	if err := os.Rename(tmpFile, targetPath); err != nil {
-		return targetPath, fmt.Errorf("failed to rename env file: %w", err)
+	if err := securefile.WriteFileAtomic(targetPath, []byte(output)); err != nil {
+		return targetPath, fmt.Errorf("failed to write env file: %w", err)
 	}
 
 	// Update current runtime environment
 	for k, v := range updates {
-		_ = os.Setenv(k, v)
+		if !isLegacyUnprefixedPushEnvKey(k) {
+			_ = os.Setenv(k, v)
+		}
 	}
+	syncLoadedDotEnvUpdates(updates)
 
 	return targetPath, nil
 }
