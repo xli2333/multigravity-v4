@@ -563,6 +563,12 @@ public struct ChatView: View {
                         viewModel.selectModel(modelId)
                     }
                 }
+                .onAppear {
+                    modelPickerState.persistsFamilyVariantMemory = !viewModel.isSideQuestionSession
+                }
+                .onChange(of: viewModel.isSideQuestionSession) { _, isSide in
+                    modelPickerState.persistsFamilyVariantMemory = !isSide
+                }
                 PermissionSlidePickerOverlay(state: permissionPickerState, isRunning: viewModel.isRunning) { chosen in
                     markChatToolsPermissionTipSeen()
                     Task {

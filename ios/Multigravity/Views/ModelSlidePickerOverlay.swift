@@ -30,6 +30,8 @@ public final class ModelSlidePickerState {
     public var maxImpactTrigger: Int = 0
     /// 每个模型家族独立记忆各自的思考等级 variant ID（互不串改，持久化在本地 UserDefaults）。
     public var rememberedVariantIDByRow: [String: String] = [:]
+    /// 旁路快问（/btw）场景下置为 false，切换旁问模型与智慧等级时绝不覆写主会话的家族默认档位记忆。
+    public var persistsFamilyVariantMemory: Bool = true
 
     private static let perFamilyVariantDefaultsKey = "mgy.perFamilySelectedVariantID.v1"
 
@@ -115,11 +117,15 @@ public final class ModelSlidePickerState {
             matchedVarIdx = min(max(0, builtRows[matchedRowIdx].defaultVariantIndex), max(0, builtRows[matchedRowIdx].variantsOrdered.count - 1))
         }
 
-        var storedMap = (UserDefaults.standard.dictionary(forKey: Self.perFamilyVariantDefaultsKey) as? [String: String]) ?? self.rememberedVariantIDByRow
+        var storedMap: [String: String] = persistsFamilyVariantMemory
+            ? ((UserDefaults.standard.dictionary(forKey: Self.perFamilyVariantDefaultsKey) as? [String: String]) ?? self.rememberedVariantIDByRow)
+            : self.rememberedVariantIDByRow
         let activeRowObj = builtRows[matchedRowIdx]
         if activeRowObj.variantsOrdered.indices.contains(matchedVarIdx) {
             storedMap[activeRowObj.id] = activeRowObj.variantsOrdered[matchedVarIdx].id
-            UserDefaults.standard.set(storedMap, forKey: Self.perFamilyVariantDefaultsKey)
+            if persistsFamilyVariantMemory {
+                UserDefaults.standard.set(storedMap, forKey: Self.perFamilyVariantDefaultsKey)
+            }
         }
 
         self.rememberedVariantIDByRow = storedMap
@@ -179,7 +185,9 @@ public final class ModelSlidePickerState {
 
     private func persistRememberedVariant(rowID: String, variantID: String) {
         rememberedVariantIDByRow[rowID] = variantID
-        UserDefaults.standard.set(rememberedVariantIDByRow, forKey: Self.perFamilyVariantDefaultsKey)
+        if persistsFamilyVariantMemory {
+            UserDefaults.standard.set(rememberedVariantIDByRow, forKey: Self.perFamilyVariantDefaultsKey)
+        }
     }
 
     public func selectRow(_ rowIndex: Int, onSelect: (String) -> Void) {

@@ -404,6 +404,12 @@ public struct BtwSideQuestionSheet: View {
     @State private var isPromoting: Bool = false
     @State private var selectedModelId: String? = nil
     @State private var modelCatalog = ModelCatalogStore.shared
+    @State private var btwModelPickerState: ModelSlidePickerState = {
+        let state = ModelSlidePickerState()
+        state.persistsFamilyVariantMemory = false
+        return state
+    }()
+    @State private var sheetDetent: PresentationDetent = .large
     @State private var errorMsg: String? = nil
     @State private var expandedThinkingTurns: Set<Int> = []
     @State private var pollNonce: Int = 0
@@ -458,6 +464,51 @@ public struct BtwSideQuestionSheet: View {
     private var effectiveCompactModelName: String {
         let name = ModelDefaultsLogic.compactDisplayName(forID: effectiveModelId, options: modelCatalog.allOptions)
         return name.isEmpty ? effectiveModelId : name
+    }
+
+    private var effectiveProviderKind: ModelProviderKind {
+        ModelDefaultsLogic.providerKind(forID: effectiveModelId)
+    }
+
+    private var effectiveModelChipForegroundColor: Color {
+        switch effectiveProviderKind {
+        case .claude:
+            return AGPalette.claudeBrandText(colorScheme)
+        case .gemini:
+            return AGPalette.geminiBrandText(colorScheme)
+        default:
+            return isModelOverridden ? AGPalette.accentText(colorScheme) : AGPalette.textPrimary(colorScheme)
+        }
+    }
+
+    private var effectiveEffortAccentColor: Color {
+        switch effectiveProviderKind {
+        case .claude:
+            return AGPalette.claudeBrandText(colorScheme)
+        case .gemini:
+            return AGPalette.geminiBrandText(colorScheme)
+        default:
+            return AGPalette.accentFill(colorScheme)
+        }
+    }
+
+    private var activeModelFamily: ModelFamily? {
+        let families = modelCatalog.modelFamilies()
+        return families.first { family in
+            family.variants.contains { $0.id.caseInsensitiveCompare(effectiveModelId) == .orderedSame }
+        }
+    }
+
+    private func applyBtwModelSelection(_ modelId: String) {
+        let trimmed = modelId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            if trimmed.caseInsensitiveCompare(activeModel) == .orderedSame {
+                selectedModelId = nil
+            } else {
+                selectedModelId = trimmed
+            }
+        }
     }
 
     private func startNewBtwDraft() {
@@ -778,69 +829,110 @@ public struct BtwSideQuestionSheet: View {
 
                 let canSubmit = !isStarting && (!questionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !quoteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 let inputPlaceholder = activeSideId != nil ? "在当前旁问中继续追问..." : "输入旁路快问（/btw）..."
-                VStack(spacing: 6) {
-                    // Per-branch lightweight model quick-switcher (does not alter parent conversation's model)
-                    HStack(spacing: 6) {
-                        Menu {
-                            Button {
-                                selectedModelId = nil
-                            } label: {
-                                let parentName = ModelDefaultsLogic.compactDisplayName(forID: activeModel, options: modelCatalog.allOptions)
-                                let label = "\(parentName.isEmpty ? activeModel : parentName) (\(String(localized: "跟随主会话")))"
-                                if !isModelOverridden {
-                                    Label(label, systemImage: "checkmark")
-                                } else {
-                                    Text(label)
+                let effortFamily = activeModelFamily
+                let effortVariants: [ModelVariant] = {
+                    guard let fam = effortFamily, fam.hasEffortVariants else { return [] }
+                    return fam.variantsTopToBottom
+                }()
+                VStack(spacing: 7) {
+                    // Per-branch v4 Model + Reasoning Effort (智慧等级) quick control strip (never mutates parent conversation)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 7) {
+                            ModelSwitchChipButton(
+                                displayName: effectiveCompactModelName,
+                                foregroundColor: effectiveModelChipForegroundColor,
+                                backgroundColor: isModelOverridden ? AGPalette.accentSoft(colorScheme) : AGPalette.recessedWell(colorScheme),
+                                borderColor: isModelOverridden ? AGPalette.accentFill(colorScheme).opacity(0.45) : AGPalette.border(colorScheme),
+                                providerKind: effectiveProviderKind,
+                                activeModelID: effectiveModelId,
+                                pickerState: btwModelPickerState,
+                                onToggle: {},
+                                onSelectModel: { chosenId in
+                                    applyBtwModelSelection(chosenId)
+                                },
+                                onChipInteracted: {
+                                    isInputFocused = false
+                                    if sheetDetent != .large {
+                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                            sheetDetent = .large
+                                        }
+                                    }
+                                },
+                                onLongPressUsed: {
+                                    isInputFocused = false
+                                    if sheetDetent != .large {
+                                        sheetDetent = .large
+                                    }
                                 }
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+
+                            if effortVariants.count > 1 {
+                                HStack(spacing: 2) {
+                                    ForEach(Array(effortVariants.enumerated()), id: \.element.id) { idx, variant in
+                                        let isCurrentTier = variant.id.caseInsensitiveCompare(effectiveModelId) == .orderedSame
+                                        let isMaxTier = idx == effortVariants.count - 1
+                                        Button {
+                                            if isMaxTier && !isCurrentTier {
+                                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                            } else {
+                                                UISelectionFeedbackGenerator().selectionChanged()
+                                            }
+                                            applyBtwModelSelection(variant.id)
+                                        } label: {
+                                            Text(variant.effortDisplayLabel)
+                                                .font(.system(size: 11, weight: isCurrentTier ? .bold : .medium))
+                                                .foregroundColor(isCurrentTier ? .white : AGPalette.textSecondary(colorScheme))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: 24)
+                                                .background(
+                                                    Capsule()
+                                                        .fill(isCurrentTier ? effectiveEffortAccentColor : Color.clear)
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                        .accessibilityLabel("旁路快问智慧等级：\(variant.effortDisplayLabel)")
+                                    }
+                                }
+                                .padding(2)
+                                .background(Capsule().fill(AGPalette.recessedWell(colorScheme)))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+                                )
                             }
-                            Divider()
-                            ForEach(modelCatalog.allOptions) { opt in
-                                let isPicked = isModelOverridden && selectedModelId?.caseInsensitiveCompare(opt.id) == .orderedSame
-                                let label = ModelDefaultsLogic.displayName(forID: opt.id, options: modelCatalog.allOptions)
+
+                            if isModelOverridden {
                                 Button {
-                                    if opt.id.caseInsensitiveCompare(activeModel) == .orderedSame {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    withAnimation(.easeInOut(duration: 0.15)) {
                                         selectedModelId = nil
-                                    } else {
-                                        selectedModelId = opt.id
                                     }
                                 } label: {
-                                    if isPicked {
-                                        Label(label, systemImage: "checkmark")
-                                    } else {
-                                        Text(label)
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.uturn.backward")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                        Text("跟随主会话")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .lineLimit(1)
                                     }
+                                    .foregroundColor(AGPalette.textSecondary(colorScheme))
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 26)
+                                    .background(Capsule().fill(AGPalette.recessedWell(colorScheme)))
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(AGPalette.borderSubtle(colorScheme), lineWidth: 1)
+                                    )
                                 }
+                                .buttonStyle(.plain)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "cpu")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(effectiveCompactModelName)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                            }
-                            .foregroundColor(isModelOverridden ? AGPalette.accentText(colorScheme) : AGPalette.textSecondary(colorScheme))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(isModelOverridden ? AGPalette.accentSoft(colorScheme) : AGPalette.recessedWell(colorScheme))
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule()
-                                    .stroke(isModelOverridden ? AGPalette.accentFill(colorScheme).opacity(0.4) : AGPalette.borderSubtle(colorScheme), lineWidth: 1)
-                            )
                         }
-
-                        if isModelOverridden {
-                            Text("仅当前旁问生效")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(AGPalette.textTertiary(colorScheme))
-                        }
-
-                        Spacer()
+                        .padding(.horizontal, 14)
                     }
-                    .padding(.horizontal, 14)
                     .padding(.top, 8)
 
                     HStack(spacing: 8) {
@@ -909,6 +1001,9 @@ public struct BtwSideQuestionSheet: View {
             }
             .task(id: parentCascadeId) {
                 guard let baseURL = AppSettings.shared.gatewayURL, !parentCascadeId.isEmpty else { return }
+                if modelCatalog.allOptions.isEmpty {
+                    await modelCatalog.refresh(settings: AppSettings.shared, baseURL: baseURL, force: false)
+                }
                 if let list = try? await APIClient.shared.listBtwSideQuestions(cascadeId: parentCascadeId, baseURL: baseURL) {
                     entries = list
                     let hasInitialQuote = !(initialQuote?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -1000,7 +1095,24 @@ public struct BtwSideQuestionSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .coordinateSpace(name: "chatRoot")
+        .onGeometryChange(for: CGSize.self) { proxy in
+            CGSize(width: proxy.size.width.rounded(), height: proxy.size.height.rounded())
+        } action: { newSize in
+            if btwModelPickerState.containerSize != newSize {
+                DispatchQueue.main.async {
+                    if btwModelPickerState.containerSize != newSize {
+                        btwModelPickerState.containerSize = newSize
+                    }
+                }
+            }
+        }
+        .overlay {
+            ModelSlidePickerOverlay(state: btwModelPickerState, isRunning: resolvedSideRunning) { chosenId in
+                applyBtwModelSelection(chosenId)
+            }
+        }
+        .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationDragIndicator(.visible)
     }
 
