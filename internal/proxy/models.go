@@ -479,7 +479,7 @@ func (r *modelRegistry) endRefresh() {
 
 // fetchUpstreamModels queries GetAvailableModels.
 func (p *Proxy) fetchUpstreamModels(ctx context.Context, port int, token string) (*upstreamModelList, error) {
-	apiURL := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetAvailableModels", port)
+	apiURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetAvailableModels")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader("{}"))
 	if err != nil {
 		return nil, err

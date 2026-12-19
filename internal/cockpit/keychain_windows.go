@@ -12,6 +12,7 @@ import (
 const (
 	credTypeGeneric         = 1
 	credPersistLocalMachine = 2
+	winErrNotFound          = syscall.Errno(1168)
 )
 
 type winCredentialW struct {
@@ -30,8 +31,9 @@ type winCredentialW struct {
 }
 
 var (
-	modAdvapi32    = syscall.NewLazyDLL("advapi32.dll")
-	procCredWriteW = modAdvapi32.NewProc("CredWriteW")
+	modAdvapi32     = syscall.NewLazyDLL("advapi32.dll")
+	procCredWriteW  = modAdvapi32.NewProc("CredWriteW")
+	procCredDeleteW = modAdvapi32.NewProc("CredDeleteW")
 )
 
 func writeWindowsGenericCredential(target, user, secret string) error {
@@ -65,6 +67,29 @@ func writeWindowsGenericCredential(target, user, secret string) error {
 			return fmt.Errorf("CredWriteW failed: %w", e1)
 		}
 		return fmt.Errorf("CredWriteW returned 0")
+	}
+	return nil
+}
+
+func deleteWindowsGenericCredential(target string) error {
+	targetPtr, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return err
+	}
+	r1, _, e1 := procCredDeleteW.Call(
+		uintptr(unsafe.Pointer(targetPtr)),
+		uintptr(credTypeGeneric),
+		0,
+	)
+	runtime.KeepAlive(targetPtr)
+	if r1 == 0 {
+		if e1 == winErrNotFound {
+			return nil
+		}
+		if e1 != nil && e1 != syscall.Errno(0) {
+			return fmt.Errorf("CredDeleteW failed: %w", e1)
+		}
+		return fmt.Errorf("CredDeleteW returned 0")
 	}
 	return nil
 }

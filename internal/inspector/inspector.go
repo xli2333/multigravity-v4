@@ -23,12 +23,31 @@ import (
 type InstanceInfo struct {
 	PID          int       `json:"pid"`
 	Port         int       `json:"port"`
+	Scheme       string    `json:"scheme,omitempty"`
 	CSRFToken    string    `json:"-"`
 	DiscoveredAt time.Time `json:"discovered_at"`
 	IsHealthy    bool      `json:"is_healthy"`
 	// Version is the Antigravity version when the discovery source reports it (daemon files); otherwise
 	// callers can look it up from the process with LookupProcessDetails.
 	Version string `json:"version,omitempty"`
+}
+
+// NormalizeScheme canonicalizes an upstream transport scheme to "http" or "https" (default "https").
+func NormalizeScheme(scheme string) string {
+	if strings.EqualFold(strings.TrimSpace(scheme), "http") {
+		return "http"
+	}
+	return "https"
+}
+
+// UpstreamScheme returns the canonical transport scheme ("https" or "http") for this instance.
+func (info InstanceInfo) UpstreamScheme() string {
+	return NormalizeScheme(info.Scheme)
+}
+
+// UpstreamBaseURL returns "https://127.0.0.1:<port>" or "http://127.0.0.1:<port>" for this instance.
+func (info InstanceInfo) UpstreamBaseURL() string {
+	return fmt.Sprintf("%s://127.0.0.1:%d", info.UpstreamScheme(), info.Port)
 }
 
 // UpstreamDiscoverer defines the contract for discovering and monitoring Antigravity language_server instances.
@@ -155,7 +174,7 @@ func (i *Inspector) Scan() *InstanceInfo {
 	i.mu.RUnlock()
 
 	if curr != nil && curr.IsHealthy && curr.Port > 0 {
-		if i.verifyPort(curr.Port, curr.CSRFToken) {
+		if i.verifyPortWithScheme(curr.Port, curr.CSRFToken, curr.UpstreamScheme()) {
 			return curr
 		}
 	}
@@ -182,11 +201,15 @@ func (i *Inspector) Scan() *InstanceInfo {
 		return nil
 	}
 
-	// Verify candidate ports with health check
-	var activePort int
+	// Verify candidate ports with health check (HTTPS first, plain HTTP fallback for Antigravity 2.42+)
+	var (
+		activePort   int
+		activeScheme string
+	)
 	for _, port := range ports {
-		if i.verifyPort(port, csrfToken) {
+		if scheme, ok := i.verifyEndpoint(port, csrfToken, ""); ok {
 			activePort = port
+			activeScheme = scheme
 			break
 		}
 	}
@@ -205,6 +228,7 @@ func (i *Inspector) Scan() *InstanceInfo {
 	info := &InstanceInfo{
 		PID:          pid,
 		Port:         activePort,
+		Scheme:       activeScheme,
 		CSRFToken:    csrfToken,
 		DiscoveredAt: time.Now(),
 		IsHealthy:    true,
@@ -248,10 +272,11 @@ func (i *Inspector) update(newInfo *InstanceInfo) {
 	if i.current == nil ||
 		i.current.PID != newInfo.PID ||
 		i.current.Port != newInfo.Port ||
+		i.current.UpstreamScheme() != newInfo.UpstreamScheme() ||
 		i.current.CSRFToken != newInfo.CSRFToken ||
 		!i.current.IsHealthy {
 		if i.current != nil {
-			slog.Info(fmt.Sprintf("[Inspector] ✅ 已连接 Antigravity 实例 (PID %d, 端口 %d)", newInfo.PID, newInfo.Port))
+			slog.Info(fmt.Sprintf("[Inspector] ✅ 已连接 Antigravity 实例 (PID %d, %s://127.0.0.1:%d)", newInfo.PID, newInfo.UpstreamScheme(), newInfo.Port))
 		}
 		notify = true
 		listeners = append([]func(InstanceInfo){}, i.listeners...)
@@ -266,9 +291,35 @@ func (i *Inspector) update(newInfo *InstanceInfo) {
 	}
 }
 
-// verifyPort checks if the port responds positively to GetStatus RPC with the CSRF token.
+// verifyEndpoint probes GetStatus on port with csrfToken. When preferredScheme is non-empty
+// ("https" or "http"), only that scheme is probed; when empty, HTTPS is attempted first with
+// plain HTTP fallback for Antigravity 2.42+ / CLI v1.5.32+ HTTP-only upstreams.
+func (i *Inspector) verifyEndpoint(port int, csrfToken, preferredScheme string) (string, bool) {
+	if strings.TrimSpace(preferredScheme) != "" {
+		scheme := NormalizeScheme(preferredScheme)
+		if i.verifyPortWithScheme(port, csrfToken, scheme) {
+			return scheme, true
+		}
+		return "", false
+	}
+	if i.verifyPortWithScheme(port, csrfToken, "https") {
+		return "https", true
+	}
+	if i.verifyPortWithScheme(port, csrfToken, "http") {
+		return "http", true
+	}
+	return "", false
+}
+
+// verifyPort checks if the port responds positively to HTTPS GetStatus RPC with the CSRF token.
 func (i *Inspector) verifyPort(port int, csrfToken string) bool {
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetStatus", port)
+	return i.verifyPortWithScheme(port, csrfToken, "https")
+}
+
+// verifyPortWithScheme checks if the port responds positively to GetStatus RPC over the given
+// scheme ("https" or "http") with the CSRF token.
+func (i *Inspector) verifyPortWithScheme(port int, csrfToken, scheme string) bool {
+	url := fmt.Sprintf("%s://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetStatus", NormalizeScheme(scheme), port)
 
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewBufferString("{}"))
 	if err != nil {
@@ -292,12 +343,13 @@ func (i *Inspector) verifyPort(port int, csrfToken string) bool {
 }
 
 type daemonDiscoveryInfo struct {
-	PID       int    `json:"pid"`
-	HTTPSPort int    `json:"httpsPort"`
-	HTTPPort  int    `json:"httpPort"`
-	LSPPort   int    `json:"lspPort"`
-	LSVersion string `json:"lsVersion"`
-	CSRFToken string `json:"csrfToken"`
+	PID           int    `json:"pid"`
+	HTTPSPort     int    `json:"httpsPort"`
+	HTTPPort      int    `json:"httpPort"`
+	LSPPort       int    `json:"lspPort"`
+	LSVersion     string `json:"lsVersion"`
+	CSRFToken     string `json:"csrfToken"`
+	SubclientType string `json:"subclientType,omitempty"`
 }
 
 var daemonDirOverride string
@@ -356,10 +408,22 @@ func (i *Inspector) findFromDaemon() *InstanceInfo {
 		if err := json.Unmarshal(data, &d); err != nil {
 			continue
 		}
-		if d.HTTPSPort > 0 && i.verifyPort(d.HTTPSPort, d.CSRFToken) {
+		if d.HTTPSPort > 0 && d.HTTPSPort <= 65535 && i.verifyPortWithScheme(d.HTTPSPort, d.CSRFToken, "https") {
 			return &InstanceInfo{
 				PID:          d.PID,
 				Port:         d.HTTPSPort,
+				Scheme:       "https",
+				CSRFToken:    d.CSRFToken,
+				DiscoveredAt: time.Now(),
+				IsHealthy:    true,
+				Version:      d.LSVersion,
+			}
+		}
+		if d.HTTPPort > 0 && d.HTTPPort <= 65535 && d.HTTPPort != d.HTTPSPort && i.verifyPortWithScheme(d.HTTPPort, d.CSRFToken, "http") {
+			return &InstanceInfo{
+				PID:          d.PID,
+				Port:         d.HTTPPort,
+				Scheme:       "http",
 				CSRFToken:    d.CSRFToken,
 				DiscoveredAt: time.Now(),
 				IsHealthy:    true,

@@ -72,7 +72,7 @@ func (p *Proxy) HandleGetPlugins(w http.ResponseWriter, r *http.Request) {
 		hasEnabled bool
 	}
 	fetchUpstreamJSON := func(method string) ([]byte, bool) {
-		u := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/%s", port, method)
+		u := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/"+method)
 		reqUp, err := http.NewRequestWithContext(r.Context(), http.MethodPost, u, strings.NewReader("{}"))
 		if err != nil {
 			return nil, false
@@ -405,7 +405,7 @@ func (p *Proxy) HandleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 	}
 	bodyBytes, _ := json.Marshal(installPayload)
 
-	installURL := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/InstallCascadePlugin", port)
+	installURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/InstallCascadePlugin")
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, installURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSONError(w, "failed to build request: "+err.Error(), http.StatusInternalServerError)

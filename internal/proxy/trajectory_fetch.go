@@ -30,7 +30,7 @@ func (p *Proxy) CancelCascadeStep(cascadeID string, stepIndex int, port int, tok
 	buf.WriteString(strconv.Itoa(stepIndex))
 	buf.WriteString(`]}`)
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/CancelCascadeSteps", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/CancelCascadeSteps")
 	req, err := http.NewRequest(http.MethodPost, url, buf)
 	if err != nil {
 		return err
@@ -192,7 +192,7 @@ func (p *Proxy) LoadTrajectory(cascadeID string, port int, token string) error {
 		return fmt.Errorf("invalid cascadeId or port")
 	}
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/LoadTrajectory", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/LoadTrajectory")
 	payload, _ := json.Marshal(map[string]string{"cascadeId": cascadeID})
 	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
@@ -464,7 +464,7 @@ func (p *Proxy) fetchUpstreamTrajectoryUncached(ctx context.Context, cascadeID s
 	buf.WriteString(`{"cascadeId":`)
 	buf.WriteString(strconv.Quote(cascadeID))
 	buf.WriteString(`}`)
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectory")
 
 	if ctx == nil {
 		ctx = context.Background()
@@ -697,7 +697,7 @@ func (p *Proxy) fetchUpstreamGeneratorMetadata(cascadeID string, port int, token
 		buf.WriteString(strconv.Itoa(offset))
 		buf.WriteString(`,"includeMessages":false}`)
 
-		url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata", port)
+		url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetCascadeTrajectoryGeneratorMetadata")
 		req, err := http.NewRequest(http.MethodPost, url, buf)
 		if err != nil {
 			return nil, generatorMetaSummary{}, false

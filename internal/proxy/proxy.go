@@ -93,11 +93,12 @@ type Proxy struct {
 	longClient   *http.Client // 60s timeout, for large data transfers
 	streamClient *http.Client // 0 timeout, for long-lived ConnectRPC streaming subscriptions
 
-	mu          sync.RWMutex
-	activeProxy *httputil.ReverseProxy
-	activePort  int
-	activeToken string
-	notifier    NotificationSink
+	mu           sync.RWMutex
+	activeProxy  *httputil.ReverseProxy
+	activePort   int
+	activeScheme string
+	activeToken  string
+	notifier     NotificationSink
 
 	slashCache slashCommandCache
 	compat     compatState
@@ -223,10 +224,67 @@ func (p *Proxy) ActiveUpstream() (int, string) {
 	return p.activePort, p.activeToken
 }
 
-// SetTestUpstream configures active port and token for testing.
+// ActiveUpstreamScheme returns the negotiated transport scheme ("https" or "http") of the active upstream.
+func (p *Proxy) ActiveUpstreamScheme() string {
+	if p == nil {
+		return "https"
+	}
+	p.mu.RLock()
+	scheme := p.activeScheme
+	p.mu.RUnlock()
+	return inspector.NormalizeScheme(scheme)
+}
+
+func (p *Proxy) upstreamSchemeForPort(port int) string {
+	if p == nil {
+		return "https"
+	}
+	p.mu.RLock()
+	activePort := p.activePort
+	activeScheme := p.activeScheme
+	p.mu.RUnlock()
+	if port > 0 && port == activePort && activeScheme != "" {
+		return inspector.NormalizeScheme(activeScheme)
+	}
+	if activeScheme != "" {
+		return inspector.NormalizeScheme(activeScheme)
+	}
+	return "https"
+}
+
+// UpstreamBaseURL returns "https://127.0.0.1:<port>" or "http://127.0.0.1:<port>" matching the
+// negotiated transport scheme of the upstream language_server.
+func (p *Proxy) UpstreamBaseURL(port int) string {
+	return fmt.Sprintf("%s://127.0.0.1:%d", p.upstreamSchemeForPort(port), port)
+}
+
+func (p *Proxy) upstreamURL(port int, path string) string {
+	return p.UpstreamBaseURL(port) + path
+}
+
+func (p *Proxy) upstreamWSURL(port int, path string) string {
+	wsScheme := "wss"
+	if p.upstreamSchemeForPort(port) == "http" {
+		wsScheme = "ws"
+	}
+	return fmt.Sprintf("%s://127.0.0.1:%d%s", wsScheme, port, path)
+}
+
+// SetTestUpstream configures active port and token for testing (HTTPS default).
 func (p *Proxy) SetTestUpstream(port int, token string) {
 	p.updateUpstream(inspector.InstanceInfo{
 		Port:      port,
+		Scheme:    "https",
+		CSRFToken: token,
+		IsHealthy: true,
+	})
+}
+
+// SetTestUpstreamWithScheme configures active port, scheme ("http"/"https"), and token for testing.
+func (p *Proxy) SetTestUpstreamWithScheme(port int, scheme, token string) {
+	p.updateUpstream(inspector.InstanceInfo{
+		Port:      port,
+		Scheme:    scheme,
 		CSRFToken: token,
 		IsHealthy: true,
 	})
@@ -247,7 +305,7 @@ func (p *Proxy) GetActiveUserStatus() (email string, name string, err error) {
 	}
 	p.userStatusMu.RUnlock()
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetUserStatus", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetUserStatus")
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
 	if err != nil {
 		return "", "", err
@@ -412,7 +470,8 @@ func (p *Proxy) updateUpstream(info inspector.InstanceInfo) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	targetURL, _ := url.Parse(fmt.Sprintf("https://127.0.0.1:%d", info.Port))
+	scheme := info.UpstreamScheme()
+	targetURL, _ := url.Parse(fmt.Sprintf("%s://127.0.0.1:%d", scheme, info.Port))
 	rp := httputil.NewSingleHostReverseProxy(targetURL)
 	rp.Transport = p.transport
 	rp.FlushInterval = -1 // Flush immediately to deliver streaming responses without buffering
@@ -482,11 +541,12 @@ func (p *Proxy) updateUpstream(info inspector.InstanceInfo) {
 		return nil
 	}
 
-	prevPort, prevToken := p.activePort, p.activeToken
-	upstreamSwitched := prevPort != 0 && (prevPort != port || prevToken != token)
+	prevPort, prevScheme, prevToken := p.activePort, p.activeScheme, p.activeToken
+	upstreamSwitched := prevPort != 0 && (prevPort != port || inspector.NormalizeScheme(prevScheme) != scheme || prevToken != token)
 
 	p.activeProxy = rp
 	p.activePort = port
+	p.activeScheme = scheme
 	p.activeToken = token
 	p.userStatusMu.Lock()
 	p.cachedUserEmail = ""
@@ -507,7 +567,7 @@ func (p *Proxy) updateUpstream(info inspector.InstanceInfo) {
 		}(port)
 	}
 	if verboseRPC {
-		slog.Info(fmt.Sprintf("[Proxy] Updated upstream proxy to 127.0.0.1:%d", port))
+		slog.Info(fmt.Sprintf("[Proxy] Updated upstream proxy to %s://127.0.0.1:%d", scheme, port))
 	}
 
 	// 升级自检：读取这个实例的二进制方法清单，判断哪些功能可用（后台执行，不阻塞切换）

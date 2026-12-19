@@ -831,7 +831,7 @@ func (p *Proxy) fetchUpstreamPendingMessages(cascadeID string, port int, token s
 	payloadLen := buf.Len() - 5
 	binary.BigEndian.PutUint32(buf.Bytes()[1:5], uint32(payloadLen))
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

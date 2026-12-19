@@ -962,7 +962,7 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/HandleCascadeUserInteraction")
 	upstreamReq, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(bodyBytes))
 	if err != nil {
 		writeJSONError(w, "failed to create upstream request: "+err.Error(), http.StatusInternalServerError)

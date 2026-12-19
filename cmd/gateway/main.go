@@ -433,7 +433,7 @@ func runGatewayServer(args []string) {
 				var live *cockpit.AccountQuota
 				var liveEmail string
 				if port, token := p.ActiveUpstream(); port > 0 {
-					if acc, err := cockpit.FetchLiveQuota(cockpit.LiveQuotaClient(), fmt.Sprintf("https://127.0.0.1:%d", port), token); err == nil && acc != nil {
+					if acc, err := cockpit.FetchLiveQuota(cockpit.LiveQuotaClient(), p.UpstreamBaseURL(port), token); err == nil && acc != nil {
 						live = acc
 						liveEmail = acc.Email
 					}
@@ -1451,7 +1451,7 @@ func buildRouterWithWSAddr(
 		if port == 0 {
 			return nil, "", false
 		}
-		acc, err := cockpit.FetchLiveQuota(cockpit.LiveQuotaClient(), fmt.Sprintf("https://127.0.0.1:%d", port), token)
+		acc, err := cockpit.FetchLiveQuota(cockpit.LiveQuotaClient(), p.UpstreamBaseURL(port), token)
 		if err != nil {
 			slog.Warn("[Cockpit] live quota unavailable", "err", err)
 			return nil, "", true
@@ -1603,7 +1603,11 @@ func buildRouterWithWSAddr(
 	rootMux.HandleFunc("GET /diff_worker.js", p.HandleDesktopStatic)
 	rootMux.HandleFunc("GET /audio_processor.js", p.HandleDesktopStatic)
 	rootMux.HandleFunc("GET /icon.png", p.HandleDesktopStatic)
+	rootMux.HandleFunc("GET /antigravityCascadeDone.mp3", p.HandleDesktopStatic)
+	rootMux.HandleFunc("GET /antigravityActionRequired.mp3", p.HandleDesktopStatic)
+	rootMux.Handle("/workers/", http.HandlerFunc(p.HandleDesktopStatic))
 	rootMux.Handle("/symbols-icons/", http.HandlerFunc(p.HandleDesktopStatic))
+	rootMux.Handle("/i18n/", http.HandlerFunc(p.HandleDesktopStatic))
 
 	// Dedicated direct endpoints for Desktop and PWA
 	rootMux.HandleFunc("GET /desktop", func(w http.ResponseWriter, r *http.Request) {

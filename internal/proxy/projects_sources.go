@@ -376,7 +376,7 @@ func (p *Proxy) fetchOfficialProjects(port int, token string, sessionStats map[s
 
 	// If upstream connected, call ReadProjects RPC
 	if port > 0 {
-		readURL := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/ReadProjects", port)
+		readURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/ReadProjects")
 		reqBody, _ := json.Marshal(map[string]interface{}{"ids": order})
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

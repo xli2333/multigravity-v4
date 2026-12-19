@@ -447,11 +447,15 @@ func isValidCloudflared(binPath string) bool {
 	if binPath == "" {
 		return false
 	}
-	fi, err := os.Stat(binPath)
+	statPath := binPath
+	if resolved, err := filepath.EvalSymlinks(binPath); err == nil && resolved != "" {
+		statPath = resolved
+	}
+	fi, err := os.Stat(statPath)
 	if err != nil || fi.IsDir() || fi.Size() < 5*1024*1024 {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binPath, "--version")
 	if err := cmd.Run(); err != nil {

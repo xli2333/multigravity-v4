@@ -214,7 +214,7 @@ func (p *Proxy) subagentLiveSignature(raw *upstreamTrajectoryResp) string {
 // callForceStopCascadeTree stops a conversation and everything it spawned, returning the ids actually stopped.
 func (p *Proxy) callForceStopCascadeTree(conversationID string, port int, token string) ([]string, error) {
 	body, _ := json.Marshal(map[string]string{"conversationId": conversationID})
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/ForceStopCascadeTree", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/ForceStopCascadeTree")
 	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err

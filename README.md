@@ -42,8 +42,10 @@
 - **解除本地大对话体积截断上限**：`GetCascadeTrajectory` 超过 8 MB 时自动切换为 `json.NewDecoder` 流式解码（解码后即时压缩大媒体字段，避免整包缓存在内存中），彻底移除原先 64 MB 截断上限与 10 秒短超时限制，并同步移除 `GetAllCascadeTrajectories` 的 64 MB 截断，修复超长会话返回 `502 Bad Gateway` 导致移动端无法刷新的问题。
 - **修复断连空指针 Panic 与并发竞态**：`readBodyToPool` 读取失败时返回安全空回调，避免客户端中途断连触发 `defer cleanup()` 空指针崩溃；为 `handleGetAllCascadeTrajectories` 超时汇总阶段的 `actionMap` / `errorMap` / `clearedErrorMap` 补齐互斥锁保护。
 - **旁问多轮追问与大文件直出优化**：新增 `POST /gateway/btw/reply` 多轮追问接口并在 `GET /gateway/btw/status` 返回隔离父会话历史的 `turns` 数组；`GzipHandler` 跳过 `HEAD` 探测以及 `.docx/.xlsx/.pptx` / 二进制文件，保留原始 `Content-Length` 以完整支持移动端并发 `Range` 分片下载。
+- **适配 Antigravity 2.42+ 纯 HTTP 上游与隧道稳态**：支持 `httpsPort: 0` / `httpPort` 自动探测与全链路动态 `http/https`、`ws/wss` 代理，补齐 2.42+ 桌面端 `?v=` 哈希资源与 `/workers/*`、`/i18n/*`、提示音代理，并修复 Windows WinGet `cloudflared` 符号链接校验超时。
 
-### 近期版本更新日志（v4.0.2 – v4.0.9 + Gateway）
+### 近期版本更新日志（v4.0.2 – v4.0.11 + Gateway）
+- **Gateway（Antigravity 2.42 适配）**：适配 Antigravity `2.42.0+` 纯 HTTP 本地端口（`httpsPort: 0` / `httpPort`）与动态 `http`/`ws` 代理、桌面端哈希静态资源与 `/workers/*`、Windows 统一凭据槽清理，以及 WinGet `cloudflared` 符号链接探测超时修复。
 - **v4.0.9**：修复 `/btw` 旁路快问回复时误开新旁问的问题，支持单旁问内多轮对话并新增右上角 **`+`** / **`＋ 新旁问`** 新建按钮（iOS / Web / Gateway 同步）；新增 iOS 大文件（`≥ 4 MB`）4 路并发 2 MB `Range` 分片下载与单分片自动重试，并优化网关 `HEAD`/Office/二进制文件的 gzip 跳过逻辑。
 - **Gateway 稳定性更新**：解除本地超长对话 64 MB 截断上限（改为 >8 MB 流式解码 + 无硬上限），修复客户端断连 `readBodyToPool` 空指针 Panic 与汇总 Map 并发竞态，新增单元测试覆盖。
 - **v4.0.8**：修复 Windows 网关上传附件时产生无效 `file://` 媒体 URI 的问题。

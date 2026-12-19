@@ -132,6 +132,11 @@ func writeGeminiKeychainOAuth(tok *parsedOAuth) error {
 		if err := writeWindowsGenericCredential("gemini:antigravity", "antigravity", secret); err != nil {
 			return fmt.Errorf("windows credential write: %w", err)
 		}
+		// Antigravity 2.41+ unified credential slot cleanup so legacy OAuth switch isn't shadowed.
+		if err := deleteWindowsGenericCredential("gemini:antigravity-unified"); err != nil {
+			slog.Warn("[Cockpit] failed to clear Windows gemini:antigravity-unified credential", "err", err)
+		}
+		clearUnifiedSessionFallbackFiles()
 		slog.Info(fmt.Sprintf("[Cockpit] updated Windows Credential Manager gemini/antigravity for %s", tok.Email))
 		return nil
 	}
@@ -146,6 +151,8 @@ func writeGeminiKeychainOAuth(tok *parsedOAuth) error {
 			cleanOut := strings.ReplaceAll(strings.TrimSpace(string(out)), secret, "[REDACTED]")
 			return fmt.Errorf("%w: %s", err, cleanOut)
 		}
+		_, _ = runCmdTimeout(5*time.Second, "security", "delete-generic-password", "-s", "gemini", "-a", "antigravity-unified")
+		clearUnifiedSessionFallbackFiles()
 		slog.Info(fmt.Sprintf("[Cockpit] updated keychain gemini/antigravity for %s", tok.Email))
 		return nil
 	}
@@ -155,9 +162,26 @@ func writeGeminiKeychainOAuth(tok *parsedOAuth) error {
 	// Primary credential store for language_server is jetski-standalone-oauth-token and google_accounts.json.
 	if _, err := exec.LookPath("secret-tool"); err == nil {
 		_, _ = runCmdStdinTimeout(5*time.Second, secret, "secret-tool", "store", "--label=antigravity", "service", "gemini", "account", "antigravity")
+		_, _ = runCmdTimeout(5*time.Second, "secret-tool", "clear", "service", "gemini", "account", "antigravity-unified")
 		slog.Info(fmt.Sprintf("[Cockpit] updated secret-tool gemini/antigravity for %s", tok.Email))
 	}
+	clearUnifiedSessionFallbackFiles()
 	return nil
+}
+
+func clearUnifiedSessionFallbackFiles() {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return
+	}
+	for _, p := range []string{
+		filepath.Join(home, ".gemini", "antigravity-unified-session"),
+		filepath.Join(home, ".gemini", "jetski-standalone-oauth-token-unified"),
+	} {
+		if fi, statErr := os.Lstat(p); statErr == nil && fi.Mode().IsRegular() {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 func isSafeProxyURL(raw string) bool {
@@ -561,39 +585,52 @@ var liveUserHTTPClient = &http.Client{
 	},
 }
 
+func queryLiveUserEmail(port int, csrf string) (string, error) {
+	if port <= 0 {
+		return "", fmt.Errorf("invalid language_server port %d", port)
+	}
+	var lastErr error
+	for _, scheme := range []string{"https", "http"} {
+		endpoint := fmt.Sprintf("%s://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetUserStatus", scheme, port)
+		req, err := http.NewRequest(http.MethodPost, endpoint, strings.NewReader("{}"))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Connect-Protocol-Version", "1")
+		if csrf != "" {
+			req.Header.Set("x-codeium-csrf-token", csrf)
+		}
+		resp, err := liveUserHTTPClient.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return "", fmt.Errorf("GetUserStatus status %d", resp.StatusCode)
+		}
+		var data struct {
+			UserStatus struct {
+				Email string `json:"email"`
+			} `json:"userStatus"`
+		}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(data.UserStatus.Email), nil
+	}
+	return "", lastErr
+}
+
 func liveUserEmail() (string, error) {
 	port, csrf, err := lookupLanguageServer()
 	if err != nil {
 		return "", err
 	}
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/GetUserStatus", port)
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Connect-Protocol-Version", "1")
-	if csrf != "" {
-		req.Header.Set("x-codeium-csrf-token", csrf)
-	}
-	resp, err := liveUserHTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GetUserStatus status %d", resp.StatusCode)
-	}
-	var data struct {
-		UserStatus struct {
-			Email string `json:"email"`
-		} `json:"userStatus"`
-	}
-	if err := json.Unmarshal(body, &data); err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(data.UserStatus.Email), nil
+	return queryLiveUserEmail(port, csrf)
 }
 
 var (
@@ -647,14 +684,21 @@ func lookupLanguageServer() (int, string, error) {
 			})
 			type daemonInfo struct {
 				HTTPSPort int    `json:"httpsPort"`
+				HTTPPort  int    `json:"httpPort"`
 				CSRFToken string `json:"csrfToken"`
 			}
 			for _, entry := range entries {
 				if data, err := os.ReadFile(entry.path); err == nil {
 					var d daemonInfo
-					if json.Unmarshal(data, &d) == nil && d.HTTPSPort > 0 && IsCockpitListening(d.HTTPSPort, 300*time.Millisecond) {
-						cacheFoundLS(d.HTTPSPort, d.CSRFToken)
-						return d.HTTPSPort, d.CSRFToken, nil
+					if json.Unmarshal(data, &d) == nil {
+						if d.HTTPSPort > 0 && IsCockpitListening(d.HTTPSPort, 300*time.Millisecond) {
+							cacheFoundLS(d.HTTPSPort, d.CSRFToken)
+							return d.HTTPSPort, d.CSRFToken, nil
+						}
+						if d.HTTPPort > 0 && d.HTTPPort != d.HTTPSPort && IsCockpitListening(d.HTTPPort, 300*time.Millisecond) {
+							cacheFoundLS(d.HTTPPort, d.CSRFToken)
+							return d.HTTPPort, d.CSRFToken, nil
+						}
 					}
 				}
 			}

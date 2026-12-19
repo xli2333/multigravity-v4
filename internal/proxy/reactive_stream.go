@@ -293,7 +293,7 @@ func (h *reactiveAgentStateHub) streamOnce(
 	reqBytes := append([]byte(nil), buf.Bytes()...)
 	PutSmallBuffer(buf)
 
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBytes))
 	if err != nil {
 		return 0, true
@@ -582,7 +582,7 @@ func (h *reactiveSummariesHub) run(ctx context.Context, p *Proxy) {
 
 func (h *reactiveSummariesHub) streamSummariesOnce(ctx context.Context, p *Proxy, port int, token string) (frames int, supported bool) {
 	reqBytes := encodeConnectEnvelope([]byte("{}"))
-	url := fmt.Sprintf("https://127.0.0.1:%d/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries", port)
+	url := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/JetboxSubscribeToSummaries")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBytes))
 	if err != nil {
 		return 0, true

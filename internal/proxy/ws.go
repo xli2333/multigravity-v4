@@ -311,10 +311,11 @@ func (p *Proxy) HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 	defer p.trackWSConn(clientConn)()
 
-	// Dial upstream language_server
-	upstreamURL := fmt.Sprintf("wss://127.0.0.1:%d/connect-websocket", cur.Port)
+	// Dial upstream language_server (wss:// for HTTPS upstreams, ws:// for plain-HTTP upstreams)
+	upstreamURL := p.upstreamWSURL(cur.Port, "/connect-websocket")
 	dialer := websocket.Dialer{
 		TLSClientConfig:   localtls.ClientConfig(),
+		NetDialContext:    localtls.DialContext,
 		NetDialTLSContext: localtls.DialTLSContext,
 		HandshakeTimeout:  5 * time.Second,
 		ReadBufferSize:    131072, // 128KB
@@ -584,13 +585,14 @@ func (p *Proxy) HandleVoiceWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 	defer p.trackWSConn(clientConn)()
 
-	upstreamURL := fmt.Sprintf("wss://127.0.0.1:%d/voice/ws", port)
+	upstreamURL := p.upstreamWSURL(port, "/voice/ws")
 	if cleanQuery := stripGatewayAuthQuery(r.URL.RawQuery); cleanQuery != "" {
 		upstreamURL += "?" + cleanQuery
 	}
 
 	dialer := websocket.Dialer{
 		TLSClientConfig:   localtls.ClientConfig(),
+		NetDialContext:    localtls.DialContext,
 		NetDialTLSContext: localtls.DialTLSContext,
 		HandshakeTimeout:  8 * time.Second,
 		ReadBufferSize:    32 * 1024,
