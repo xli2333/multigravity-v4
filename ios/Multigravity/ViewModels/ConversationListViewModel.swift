@@ -653,6 +653,7 @@ public final class ConversationListViewModel {
         var localArchived: [ConversationItem] = []
         for item in conversations {
             guard !item.isSubagent,
+                  !item.isSideQuestion,
                   !pendingDeletes.contains(item.id),
                   recentDeletes[item.id] == nil,
                   !deletedIDs.contains(item.id) else {
@@ -670,6 +671,7 @@ public final class ConversationListViewModel {
         if archivedServerCount != nil {
             archived = archivedPageItems.filter { item in
                 !item.isSubagent &&
+                !item.isSideQuestion &&
                 item.isArchived &&
                 !pendingDeletes.contains(item.id) &&
                 recentDeletes[item.id] == nil &&

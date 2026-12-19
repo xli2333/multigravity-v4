@@ -355,7 +355,7 @@ public struct ConversationListView: View {
         }) {
             ShareTargetSheet(
                 inbox: shareInbox,
-                conversations: viewModel.conversations,
+                conversations: viewModel.visibleConversations,
                 currentConversationId: navigationPath.last?.id,
                 onSelectProject: { project in
                     let session = CacheManager.shared.createLocalDraftSession(project: project)
@@ -744,11 +744,11 @@ public struct ConversationListView: View {
     }
 
     private var unreadSessionCount: Int {
-        viewModel.conversations.filter(\.isUnread).count
+        viewModel.visibleConversations.filter(\.isUnread).count
     }
 
     private var runningHubCount: Int {
-        viewModel.globalBackgroundTasks.count + viewModel.conversations.filter(\.isWorking).count
+        viewModel.globalBackgroundTasks.count + viewModel.visibleConversations.filter(\.isWorking).count
     }
 
     private var primaryQuotaPercent: Double? {
@@ -771,7 +771,7 @@ public struct ConversationListView: View {
             EmptyView()
         case .hub:
             CommandHubTabView(
-                conversations: viewModel.conversations,
+                conversations: viewModel.visibleConversations,
                 globalBackgroundTasks: viewModel.globalBackgroundTasks,
                 onTasksChanged: { updated in
                     viewModel.updateGlobalBackgroundTasks(updated)

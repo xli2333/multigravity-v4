@@ -48,7 +48,7 @@ struct ShareTargetSheet: View {
     private var filteredConversations: [ConversationItem] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
         return conversations
-            .filter { !$0.isSubagent && $0.id != currentConversationId }
+            .filter { !$0.isSubagent && !$0.isSideQuestion && $0.id != currentConversationId }
             .filter { q.isEmpty || $0.title.lowercased().contains(q) || $0.workspaceName.lowercased().contains(q) }
             .sorted { a, b in
                 if (a.status == .running) != (b.status == .running) { return a.status == .running }

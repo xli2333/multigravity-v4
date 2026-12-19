@@ -95,7 +95,7 @@ public final class WatchSyncManager: NSObject {
         var summaries: [WatchConversationSummary] = []
 
         if !latestConversations.isEmpty {
-            for item in latestConversations where !item.isSubagent && !item.isDraft {
+            for item in latestConversations where !item.isSubagent && !item.isSideQuestion && !item.isDraft {
                 summaries.append(makeSummary(from: item))
             }
         } else if let widgetConvs = QuotaWidgetStore.shared.loadConversationsSnapshot() {
@@ -540,7 +540,7 @@ public final class WatchSyncManager: NSObject {
                 async let quotaTask = try? APIClient.shared.fetchCockpitQuotas(baseURL: baseURL)
                 let (freshConvs, freshQuota) = await (convsTask, quotaTask)
                 if let freshConvs {
-                    let cleaned = freshConvs.filter { !$0.isSubagent && !$0.isDraft }
+                    let cleaned = freshConvs.filter { !$0.isSubagent && !$0.isSideQuestion && !$0.isDraft }
                     self.latestConversations = cleaned
                     QuotaWidgetStore.shared.publishConversationsFromApp(items: cleaned, isDemo: settings.isDemoMode)
                 }

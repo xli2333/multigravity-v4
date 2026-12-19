@@ -2073,7 +2073,7 @@ nonisolated public final class QuotaWidgetStore: Sendable {
 
         let mapped: [AgentWidgetConversationItem] = items.compactMap { item in
             let isDraft = item.id.hasPrefix("local_draft_") || item.id.hasPrefix("draft_") || item.draftProject != nil
-            guard !item.isSubagent, !item.isArchived, !isDraft else { return nil }
+            guard !item.isSubagent, !item.isSideQuestion, !item.isArchived, !isDraft else { return nil }
             let mappedStatus: AgentWidgetConversationStatus
             switch item.status {
             case .action: mappedStatus = .action
