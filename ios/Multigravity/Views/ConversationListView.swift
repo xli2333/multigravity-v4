@@ -520,9 +520,9 @@ public struct ConversationListView: View {
     private func handleNotificationRoute(_ route: PushNotificationManager.NotificationRoute) {
         PushNotificationManager.shared.clearPendingRouteIfMatching(route)
         switch route {
-        case .cascade(let targetId):
+        case .cascade(let targetId, _):
             openConversationById(targetId)
-        case .quota:
+        case .quota(_):
             openAccountQuotaSheet()
         case .deepLink(let url):
             handleDeepLink(url)
@@ -531,7 +531,7 @@ public struct ConversationListView: View {
 
     private func openAccountQuotaSheet() {
         guard settings.isPaired else { return }
-        PushNotificationManager.shared.clearPendingRouteIfMatching(.quota)
+        PushNotificationManager.shared.clearPendingRouteIfMatching(.quota())
         if !usesSplitLayout && navigationPath.isEmpty {
             _ = dismissAllModals(excludingQuota: false)
             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -574,7 +574,7 @@ public struct ConversationListView: View {
     private func openConversationById(_ targetId: String) {
         let trimmedId = targetId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedId.isEmpty, settings.isPaired else { return }
-        PushNotificationManager.shared.clearPendingRouteIfMatching(.cascade(trimmedId))
+        PushNotificationManager.shared.clearPendingRouteIfMatching(.cascade(cascadeId: trimmedId))
         dismissAllModals()
 
         if usesDesktopWorkbench {
