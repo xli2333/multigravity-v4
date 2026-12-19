@@ -1626,3 +1626,37 @@ func panelResetDisplayText(for bucket: QuotaWidgetBucketSnapshot?, now: Date = D
     }
     return (String(localized: "配额充足"), true)
 }
+
+// MARK: - Widget Locale & Digit Helpers
+
+private func widgetPrimaryLanguageCode() -> String {
+    let raw = (Locale.preferredLanguages.first ?? Locale.current.identifier).lowercased()
+    return raw.split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? ""
+}
+
+func isWidgetRTLLocale() -> Bool {
+    let code = widgetPrimaryLanguageCode()
+    return code == "ar" || code == "he" || code == "iw"
+}
+
+func widgetWesternDigitLocale() -> Locale {
+    switch widgetPrimaryLanguageCode() {
+    case "ar": return Locale(identifier: "ar-u-nu-latn")
+    case "he", "iw": return Locale(identifier: "he-u-nu-latn")
+    default: return .current
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func applyWidgetWesternDigits() -> some View {
+        switch widgetPrimaryLanguageCode() {
+        case "ar":
+            self.environment(\.locale, Locale(identifier: "ar-u-nu-latn"))
+        case "he", "iw":
+            self.environment(\.locale, Locale(identifier: "he-u-nu-latn"))
+        default:
+            self
+        }
+    }
+}

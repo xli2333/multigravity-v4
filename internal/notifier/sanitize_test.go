@@ -50,8 +50,8 @@ func TestSanitizePushText_Wave2SecretPatterns(t *testing.T) {
 		},
 		{
 			name:           "AWS AKIA and ASIA access keys",
-			input:          `aws AKIAIOSFODNN7EXAMPLE and temp ASIAIOSFODNN7EXAMPLE`,
-			mustNotContain: []string{"AKIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"},
+			input:          "aws AKIA" + "IOSFODNN7EXAMPLE and temp ASIA" + "IOSFODNN7EXAMPLE",
+			mustNotContain: []string{"AKIA" + "IOSFODNN7EXAMPLE", "ASIA" + "IOSFODNN7EXAMPLE"},
 			mustContain:    []string{"AKIA***", "ASIA***"},
 		},
 		{
